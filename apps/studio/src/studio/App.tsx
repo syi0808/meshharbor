@@ -37,7 +37,7 @@ import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
+import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from '@/components/ui/native-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
@@ -73,6 +73,11 @@ type AssetOriginFilter = 'all' | 'original' | 'derived';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
 const viewLabels: Record<GenerationViewMode, string> = { single: '1 view', four: '4 views', six: '6 views', custom: 'Custom views' };
 const inputModeLabels: Record<GenerationInputMode, string> = { image: 'Image', text: 'Text' };
+const generationModelGroups = [
+  { provider: undefined, label: 'Local' },
+  { provider: 'tripo', label: 'Tripo (cloud)' },
+  { provider: 'meshy', label: 'Meshy (cloud)' },
+] as const;
 const MAX_PROMPT_BYTES = 4096;
 interface AssetBrowserFilters {
   query: string;
@@ -1518,14 +1523,20 @@ export function App() {
               <NativeSelect className="w-full" id="generation-model" value={selectedGenerationProfile?.modelId ?? ''}
                 onChange={event => { setGenerationModelId(event.target.value); setPreferredViewMode('single'); }} disabled={busy || isRunning}>
                 {!selectedGenerationProfile && <NativeSelectOption value="" disabled>Select a model</NativeSelectOption>}
-                {generationProfiles.map(profile => <NativeSelectOption key={profile.modelId} value={profile.modelId}>
-                  {profile.label}{profile.cloud ? ' (cloud)' : !profile.ready ? ' (setup required)' : ''}
-                </NativeSelectOption>)}
+                {generationModelGroups.map(group => {
+                  const profiles = generationProfiles.filter(profile => profile.cloud?.provider === group.provider);
+                  return profiles.length > 0 && <NativeSelectOptGroup key={group.label} label={group.label}>
+                    {profiles.map(profile => <NativeSelectOption key={profile.modelId} value={profile.modelId}>
+                      {profile.label}{!profile.ready ? ' (setup required)' : ''}
+                    </NativeSelectOption>)}
+                  </NativeSelectOptGroup>;
+                })}
               </NativeSelect>
             </Field>
           }
           {selectedGenerationProfile && <>
             {cloudModel && <p className="text-muted-foreground">
+              {inputModes?.length === 1 && inputMode === 'image' && 'Image input only. '}
               Sends {inputMode === 'text' ? 'your prompt' : 'your reference image'} to {cloudModel.provider === 'tripo' ? 'Tripo' : 'Meshy'} and uses that account’s credits.
             </p>}
             {selectedGenerationProfile.output === 'geometry_glb' && <p className="text-muted-foreground">Output: geometry-only GLB (no textures).</p>}

@@ -75,7 +75,14 @@ The [LATO.2 profiles](lato2-experiment.md#image-to-3d) accept one image with `ba
 
 Connect your key in **Studio → Settings → Connections**. The engine verifies it with the provider's balance endpoint before saving it in the local data directory. The API never returns the key. Keep that directory private. Disconnecting removes the saved key, not remote tasks or stored models.
 
-`GET /api/v1/runtime` reports connection status in `cloud_models`. To generate through a connected provider, use `backend_id: "tripo-h31"` ([Tripo API v3](https://developers.tripo3d.com/en/docs/quick-start)) or `backend_id: "meshy-75"` ([Meshy API v2](https://docs.meshy.ai/en/api/v2/tasks)). Supply one stored PNG/JPEG or a text prompt. Use only the backend selector in `parameters`; local tuning and multiview do not apply. Text limits are 1,024 characters for Tripo and 800 for Meshy. No local model, Python environment, or Hugging Face account is needed. The selected input is sent to the provider using your account credits; `auto` never selects a cloud model.
+`GET /api/v1/runtime` lists `cloud_models` with each model's `backend_id`, provider model ID (`model`), `input_modes`, and connection status. Connect each provider once to enable all its models.
+
+| Provider | MeshHarbor backend IDs |
+| --- | --- |
+| [Tripo v3](https://developers.tripo3d.com/en/docs/models-and-versions) | `tripo-h35` ([H3.5 public preview](https://developers.tripo3d.ai/en/docs/h35-model)), `tripo-h31`, `tripo-h30`, `tripo-p2`, `tripo-p1` |
+| [Meshy v2](https://docs.meshy.ai/en/api/v2/models) | `meshy-75`, `meshy-71`, `meshy-6`, `meshy-6-lite`, `meshy-t25`, `meshy-t2`, and `meshy-7` (legacy Image to 3D only, until its [December 31, 2026 retirement](https://docs.meshy.ai/en/api/deprecations)) |
+
+Send one stored PNG/JPEG or a text prompt, as listed in the model's `input_modes`. Use only the backend selector in `parameters`; local tuning and multiview do not apply. Text limits are 1,024 characters for Tripo and 800 for Meshy. No local model, Python environment, or Hugging Face account is needed. The selected input is sent to the provider using your account credits; `auto` never selects a cloud model.
 
 The provider and remote task ID are stored in the local job, and the resulting GLB is downloaded into the local inventory. Stopping a running cloud job stops MeshHarbor from waiting; it does not cancel the provider task or guarantee a refund. Interrupted cloud tasks are not automatically resumed or resubmitted. Check the provider's dashboard before starting a new paid job if the outcome is unclear.
 

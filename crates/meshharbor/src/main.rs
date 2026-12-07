@@ -1715,7 +1715,7 @@ async fn api_retry_job(
     if saved.operation == MODEL_GENERATION_OPERATION
         && saved.parameters["backend_id"]
             .as_str()
-            .and_then(cloud_generation::Provider::for_backend)
+            .and_then(cloud_generation::Model::for_backend)
             .is_some()
     {
         return Err(CoreError::Conflict(
@@ -2049,12 +2049,15 @@ async fn start_generation_job(
     input: GenerationInput,
     options: GenerationOptions,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    let provider = cloud_generation::Provider::for_backend(&options.backend_id);
-    let cloud = provider
-        .map(|provider| provider.prepare(&core, &input, &options))
+    let cloud = cloud_generation::Model::for_backend(&options.backend_id)
+        .map(|model| {
+            model
+                .prepare(&core, &input, &options)
+                .map(|client| (model, client))
+        })
         .transpose()?;
-    let mut parameters = if let Some(provider) = provider {
-        json!({"backend_id": options.backend_id, "provider": provider})
+    let mut parameters = if let Some((model, _)) = &cloud {
+        json!({"backend_id": options.backend_id, "provider": model.provider, "model": model.version})
     } else {
         core.check_model_generation(&input, &options)?;
         serde_json::to_value(&options)?
@@ -2078,8 +2081,12 @@ async fn start_generation_job(
         let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
             return;
         };
-        if let Some(cloud) = cloud {
-            finish_job(&core, &job_id, Ok(cloud.run(&core, &job_id, &input).await));
+        if let Some((model, client)) = cloud {
+            finish_job(
+                &core,
+                &job_id,
+                Ok(client.run(&core, &job_id, model, &input).await),
+            );
             return;
         }
 

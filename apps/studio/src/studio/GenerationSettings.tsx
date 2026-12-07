@@ -42,7 +42,7 @@ export function selectableGenerationProfiles(runtime: RuntimeInfo | null): Gener
     cloud: model,
     ready: true,
     parameters: [],
-    input_modes: ['image', 'text'],
+    input_modes: model.input_modes ?? ['image', 'text'],
     view_modes: ['single'],
     max_views: 1,
     multiviewReady: false,
