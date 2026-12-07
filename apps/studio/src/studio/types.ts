@@ -119,7 +119,9 @@ export interface GenerationModel extends GenerationProfile {
 export interface CloudModel {
   provider: 'tripo' | 'meshy';
   backend_id: string;
+  model?: string;
   title: string;
+  input_modes?: GenerationInputMode[];
   prompt_max_chars: number;
   connected: boolean;
 }

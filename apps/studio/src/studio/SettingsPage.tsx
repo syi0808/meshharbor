@@ -94,6 +94,7 @@ export function SettingsPage({ api, section, backendId, runtime, connection, bus
     ? backendId : platformId;
   const connectionBackend = runtime?.model_backends.find(backend => backend.id === connectionId);
   const environmentReady = runtime?.environment?.ready === true;
+  const cloudConnections = Array.from(new Map((runtime?.cloud_models ?? []).map(model => [model.provider, model])).values());
   const browserBackend = browserLogin?.backend;
   const browserSessionId = browserLogin?.session.id;
   const browserActive = browserLogin && browserLoginIsActive(browserLogin.session);
@@ -314,12 +315,13 @@ export function SettingsPage({ api, section, backendId, runtime, connection, bus
         </Alert> : <>
           {section === 'environment' && <EnvironmentSetup
             environment={runtime?.environment} disabled={disabled} onSetup={onSetupEnvironment} onConnections={() => onVisit('connections')} />}
-          {section === 'connections' && !!runtime?.cloud_models?.length && <section className="grid gap-3" aria-labelledby="cloud-connections">
+          {section === 'connections' && cloudConnections.length > 0 && <section className="grid gap-3" aria-labelledby="cloud-connections">
             <h3 id="cloud-connections" className="font-semibold">Cloud generation</h3>
-            {runtime.cloud_models.map(model => <CloudConnection key={model.provider} model={model} api={api}
+            {cloudConnections.map(model => <CloudConnection key={model.provider} model={model} api={api}
               disabled={disabled} onChange={updated => onRuntimeChange(current => current && {
                 ...current,
-                cloud_models: current.cloud_models?.map(model => model.provider === updated.provider ? updated : model),
+                cloud_models: current.cloud_models?.map(model => model.provider === updated.provider
+                  ? { ...model, connected: updated.connected } : model),
               })} />)}
           </section>}
           {(section === 'models' || section === 'connections') && !environmentReady && <Alert className="justify-items-start gap-2">
@@ -474,7 +476,7 @@ function CloudConnection({ model, api, disabled, onChange }: {
 
   return <Card role="article" aria-labelledby={`${inputId}-title`} size="sm">
     <CardHeader>
-      <CardTitle id={`${inputId}-title`}>{model.title}</CardTitle>
+      <CardTitle id={`${inputId}-title`}>{provider}</CardTitle>
       <CardDescription>{model.connected ? 'Available in the generation model picker.' : 'Connect your own API key. No local model setup is needed.'}</CardDescription>
       {model.connected && <CardAction><Badge variant="secondary">Connected</Badge></CardAction>}
     </CardHeader>

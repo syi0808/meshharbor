@@ -38,7 +38,7 @@ Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do 
 
 - **Open and refine a GLB:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
 - **Generate with a local model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
-- **Generate with a cloud model:** Connect your API key in **Settings → Connections**, then choose **Tripo H3.1** or **Meshy 7.5** under **New model → Generation model**. This sends the chosen input to the provider and uses your account credits.
+- **Generate with a cloud model:** Connect your API key in **Settings → Connections**, then pick a Tripo or Meshy model under **New model → Generation model**. This sends the chosen input to the provider and uses your account credits.
 
 For the CLI, run `cargo run --locked --bin meshharbor -- --help`.
 

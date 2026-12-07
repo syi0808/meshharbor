@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -13,8 +13,9 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use meshharbor_core::{
-    Asset, AssetKind, CoreError, CoreResult, GenerationInput, GenerationOptions, MAX_ASSET_BYTES,
-    MAX_IMAGE_BYTES, MODEL_GENERATION_OPERATION, OperationCore, RuntimeDoctor, Store,
+    Asset, AssetKind, CoreError, CoreResult, GenerationInput, GenerationInputMode,
+    GenerationOptions, MAX_ASSET_BYTES, MAX_IMAGE_BYTES, MODEL_GENERATION_OPERATION, OperationCore,
+    RuntimeDoctor, Store,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header, multipart, redirect};
 use schemars::JsonSchema;
@@ -36,33 +37,107 @@ pub(crate) enum Provider {
     Meshy,
 }
 
-impl Provider {
-    const ALL: [Self; 2] = [Self::Tripo, Self::Meshy];
+#[derive(Clone, Copy)]
+pub(crate) struct Model {
+    pub(crate) provider: Provider,
+    backend: &'static str,
+    pub(crate) version: &'static str,
+    title: &'static str,
+    input_modes: &'static [GenerationInputMode],
+    retire_at: Option<Duration>,
+}
+
+const TRIPO_H31: Model = Model::new(Provider::Tripo, "tripo-h31", "v3.1-20260211", "Tripo H3.1");
+const MESHY_75: Model = Model::new(Provider::Meshy, "meshy-75", "meshy-7.5", "Meshy 7.5");
+// Meshy rejects new geometry requests with this model beginning December 31, 2026.
+// The same version remains available separately as a texture_model.
+const MESHY_7_RETIREMENT: Duration = Duration::from_secs(1_798_675_200);
+
+const MODELS: &[Model] = &[
+    Model::new(
+        Provider::Tripo,
+        "tripo-h35",
+        "v3.5-20261108",
+        "Tripo H3.5 (preview)",
+    ),
+    TRIPO_H31,
+    Model::new(Provider::Tripo, "tripo-h30", "v3.0-20250812", "Tripo H3.0"),
+    Model::new(Provider::Tripo, "tripo-p2", "P2-20260801", "Tripo P2"),
+    Model::new(Provider::Tripo, "tripo-p1", "P1-20260311", "Tripo P1"),
+    MESHY_75,
+    Model::new(Provider::Meshy, "meshy-71", "meshy-7.1", "Meshy 7.1"),
+    Model::new(Provider::Meshy, "meshy-6", "meshy-6", "Meshy 6"),
+    Model::new(
+        Provider::Meshy,
+        "meshy-6-lite",
+        "meshy-6-lite",
+        "Meshy 6 Lite",
+    ),
+    Model::new(Provider::Meshy, "meshy-t25", "meshy-t2.5", "Meshy T2.5"),
+    Model::new(Provider::Meshy, "meshy-t2", "meshy-t2", "Meshy T2"),
+    Model {
+        input_modes: &[GenerationInputMode::Image],
+        retire_at: Some(MESHY_7_RETIREMENT),
+        ..Model::new(Provider::Meshy, "meshy-7", "meshy-7", "Meshy 7 (legacy)")
+    },
+];
+
+impl Model {
+    const fn new(
+        provider: Provider,
+        backend: &'static str,
+        version: &'static str,
+        title: &'static str,
+    ) -> Self {
+        Self {
+            provider,
+            backend,
+            version,
+            title,
+            input_modes: &[GenerationInputMode::Image, GenerationInputMode::Text],
+            retire_at: None,
+        }
+    }
 
     pub(crate) fn for_backend(id: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|provider| provider.backend() == id)
+        MODELS.iter().copied().find(|model| model.backend == id)
     }
+
+    fn available_at(self, now: SystemTime) -> bool {
+        self.retire_at
+            .is_none_or(|retirement| now < SystemTime::UNIX_EPOCH + retirement)
+    }
+
+    fn check_availability(self) -> CoreResult<()> {
+        if !self.available_at(SystemTime::now()) {
+            return Err(CoreError::OperationUnavailable(format!(
+                "{} has been retired for 3D generation. Select another model.",
+                self.title
+            )));
+        }
+        Ok(())
+    }
+
+    fn status(self, connected: bool) -> CloudModel {
+        CloudModel {
+            provider: self.provider,
+            backend_id: self.backend,
+            model: self.version,
+            title: self.title,
+            input_modes: self.input_modes,
+            prompt_max_chars: self.provider.prompt_limit(),
+            connected,
+        }
+    }
+}
+
+impl Provider {
+    const ALL: [Self; 2] = [Self::Tripo, Self::Meshy];
 
     pub(crate) fn any_connected(root: &Path) -> bool {
         Self::ALL
             .into_iter()
-            .any(|provider| provider.model_status(root).connected)
-    }
-
-    fn backend(self) -> &'static str {
-        match self {
-            Self::Tripo => "tripo-h31",
-            Self::Meshy => "meshy-75",
-        }
-    }
-
-    fn model(self) -> &'static str {
-        match self {
-            Self::Tripo => "v3.1-20260211",
-            Self::Meshy => "meshy-7.5",
-        }
+            .any(|provider| provider.connected(root))
     }
 
     fn name(self) -> &'static str {
@@ -77,13 +152,6 @@ impl Provider {
             "tripo" => Ok(Self::Tripo),
             "meshy" => Ok(Self::Meshy),
             _ => Err(CoreError::NotFound("Unknown cloud provider.".into())),
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Tripo => "Tripo H3.1",
-            Self::Meshy => "Meshy 7.5",
         }
     }
 
@@ -109,14 +177,16 @@ impl Provider {
         root.join(CREDENTIALS_DIR).join(file)
     }
 
-    fn model_status(self, root: &Path) -> CloudModel {
-        CloudModel {
-            provider: self,
-            backend_id: self.backend(),
-            title: self.title(),
-            prompt_max_chars: self.prompt_limit(),
-            connected: matches!(self.read_key(root), Ok(Some(_))),
-        }
+    fn connected(self, root: &Path) -> bool {
+        matches!(self.read_key(root), Ok(Some(_)))
+    }
+
+    fn connection_status(self, root: &Path) -> CloudModel {
+        let model = match self {
+            Self::Tripo => TRIPO_H31,
+            Self::Meshy => MESHY_75,
+        };
+        model.status(self.connected(root))
     }
 
     fn error(self, detail: &str) -> CoreError {
@@ -162,15 +232,24 @@ impl Provider {
             Err(error) => Err(error.into()),
         }
     }
+}
 
+impl Model {
     pub(crate) fn prepare(
         self,
         core: &OperationCore,
         input: &GenerationInput,
         options: &GenerationOptions,
     ) -> CoreResult<CloudClient> {
+        self.check_availability()?;
+        if !self.input_modes.contains(&input.mode()) {
+            return Err(CoreError::InvalidInput(format!(
+                "{} only supports image input in MeshHarbor. For text, select another model.",
+                self.title
+            )));
+        }
         let defaults = GenerationOptions {
-            backend_id: self.backend().into(),
+            backend_id: self.backend.into(),
             ..GenerationOptions::default()
         };
         if serde_json::to_value(options)? != serde_json::to_value(defaults)? {
@@ -182,12 +261,12 @@ impl Provider {
             GenerationInput::Text { prompt }
                 if prompt.trim().is_empty()
                     || prompt.contains('\0')
-                    || prompt.trim().chars().count() > self.prompt_limit() =>
+                    || prompt.trim().chars().count() > self.provider.prompt_limit() =>
             {
                 return Err(CoreError::InvalidInput(format!(
                     "{} prompts must contain 1–{} characters and no NUL.",
-                    self.name(),
-                    self.prompt_limit()
+                    self.provider.name(),
+                    self.provider.prompt_limit()
                 )));
             }
             GenerationInput::Image { asset_id } => {
@@ -195,10 +274,14 @@ impl Provider {
             }
             GenerationInput::Text { .. } => {}
         }
-        let key = self.read_key(core.store().root())?.ok_or_else(|| {
-            self.error("Connect an API key in Studio → Settings → Connections first.")
-        })?;
-        CloudClient::new(self, key)
+        let key = self
+            .provider
+            .read_key(core.store().root())?
+            .ok_or_else(|| {
+                self.provider
+                    .error("Connect an API key in Studio → Settings → Connections first.")
+            })?;
+        CloudClient::new(self.provider, key)
     }
 }
 
@@ -206,7 +289,9 @@ impl Provider {
 pub(crate) struct CloudModel {
     provider: Provider,
     backend_id: &'static str,
+    model: &'static str,
     title: &'static str,
+    input_modes: &'static [GenerationInputMode],
     prompt_max_chars: usize,
     connected: bool,
 }
@@ -215,12 +300,23 @@ pub(crate) struct CloudModel {
 pub(crate) struct RuntimeReport {
     #[serde(flatten)]
     runtime: RuntimeDoctor,
-    cloud_models: [CloudModel; 2],
+    cloud_models: Vec<CloudModel>,
 }
 
 impl RuntimeReport {
     pub(crate) fn new(mut runtime: RuntimeDoctor, root: &Path) -> Self {
-        let cloud_models = Provider::ALL.map(|provider| provider.model_status(root));
+        let now = SystemTime::now();
+        let cloud_models: Vec<_> = Provider::ALL
+            .into_iter()
+            .flat_map(|provider| {
+                let connected = provider.connected(root);
+                MODELS
+                    .iter()
+                    .copied()
+                    .filter(move |model| model.provider == provider && model.available_at(now))
+                    .map(move |model| model.status(connected))
+            })
+            .collect();
         if cloud_models.iter().any(|model| model.connected)
             && !runtime
                 .operations
@@ -253,7 +349,7 @@ pub(crate) async fn connect(
     client.verify_key().await?;
     let root = state.core.store().root();
     provider.save_key(root, key)?;
-    Ok(Json(provider.model_status(root)))
+    Ok(Json(provider.connection_status(root)))
 }
 
 pub(crate) async fn disconnect(
@@ -263,7 +359,7 @@ pub(crate) async fn disconnect(
     let provider = Provider::from_path(&provider)?;
     let root = state.core.store().root();
     provider.remove_key(root)?;
-    Ok(Json(provider.model_status(root)))
+    Ok(Json(provider.connection_status(root)))
 }
 
 fn api_key(key: &str) -> CoreResult<header::HeaderValue> {
@@ -453,8 +549,12 @@ impl CloudClient {
             .ok_or_else(|| self.provider.error("No valid image token was returned."))
     }
 
-    async fn submit(&self, input: &str, image: bool) -> CoreResult<(String, Option<Duration>)> {
-        let model = self.provider.model();
+    async fn submit(
+        &self,
+        model: &str,
+        input: &str,
+        image: bool,
+    ) -> CoreResult<(String, Option<Duration>)> {
         let (path, body) = match (self.provider, image) {
             (Provider::Tripo, true) => (
                 "/generation/image-to-model",
@@ -614,16 +714,18 @@ impl CloudClient {
         self,
         core: &OperationCore,
         job_id: &str,
+        model: Model,
         input: &GenerationInput,
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let store = core.store();
         check_cancellation(store, job_id)?;
+        model.check_availability()?;
         self.check_connection(store)?;
         let (provider_input, name) = match input {
             GenerationInput::Text { prompt } => (
                 prompt.trim().to_owned(),
-                format!("{}-generated.glb", self.provider.backend()),
+                format!("{}-generated.glb", model.backend),
             ),
             GenerationInput::Image { asset_id } => {
                 store.update_running_job_stage(job_id, "prepare_references")?;
@@ -647,10 +749,11 @@ impl CloudClient {
             }
         };
         check_cancellation(store, job_id)?;
+        model.check_availability()?;
         self.check_connection(store)?;
         store.update_running_job_stage(job_id, "submit_cloud_task")?;
         let (task_id, poll_delay) = self
-            .submit(&provider_input, input.asset_id().is_some())
+            .submit(model.version, &provider_input, input.asset_id().is_some())
             .await?;
         store.record_cloud_generation_task(job_id, &task_id)?;
         drop(provider_input);
@@ -670,9 +773,9 @@ impl CloudClient {
         let metadata = json!({
             "operation": MODEL_GENERATION_OPERATION,
             "input_mode": input.mode(),
-            "backend": self.provider.backend(),
+            "backend": model.backend,
             "provider": self.provider,
-            "model": self.provider.model(),
+            "model": model.version,
             "cloud_task_id": task_id,
             "elapsed_ms": elapsed_ms,
         });
@@ -692,9 +795,9 @@ impl CloudClient {
         .map_err(|_| self.provider.error("Could not save the generated model."))??;
         Ok(json!({
             "asset_id": asset.id,
-            "backend_id": self.provider.backend(),
+            "backend_id": model.backend,
             "provider": self.provider,
-            "model": self.provider.model(),
+            "model": model.version,
             "cloud_task_id": task_id,
             "elapsed_ms": elapsed_ms,
         }))
@@ -764,7 +867,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockProvider {
-        provider: Provider,
+        model: Model,
         origin: String,
         image: bool,
         submissions: Arc<AtomicUsize>,
@@ -773,7 +876,7 @@ mod tests {
 
     impl MockProvider {
         fn payload(&self, data: Value) -> AxumResponse {
-            let body = match self.provider {
+            let body = match self.model.provider {
                 Provider::Tripo => json!({"code": 0, "data": data}),
                 Provider::Meshy => data,
             };
@@ -783,6 +886,7 @@ mod tests {
 
     async fn mock_provider(State(mock): State<MockProvider>, request: Request) -> AxumResponse {
         let path = request.uri().path().to_owned();
+        let provider = mock.model.provider;
         if path == "/signed.glb" {
             assert!(!request.headers().contains_key(header::AUTHORIZATION));
             return minimal_triangle_glb().into_response();
@@ -824,7 +928,7 @@ mod tests {
                 let json: Value = serde_json::from_slice(&bytes).unwrap();
                 if mock.image {
                     assert!(path.contains("image-to-"));
-                    if mock.provider == Provider::Tripo {
+                    if provider == Provider::Tripo {
                         assert_eq!(json["input"], "file_123");
                     } else {
                         let encoded = json["image_url"]
@@ -838,23 +942,27 @@ mod tests {
                     assert!(path.contains("text-to-"));
                     assert_eq!(json["prompt"], PROMPT);
                 }
-                if mock.provider == Provider::Tripo {
-                    assert_eq!(json["model"], "v3.1-20260211");
+                if provider == Provider::Tripo {
+                    assert_eq!(json["model"], mock.model.version);
+                    assert!(json.get("quad").is_none());
                     mock.payload(json!({"task_id": TASK_ID}))
                 } else {
-                    assert_eq!(json["ai_model"], "meshy-7.5");
+                    assert_eq!(json["ai_model"], mock.model.version);
                     assert_eq!(json["texture_model"], "meshy-7");
                     assert_eq!(json["target_formats"], json!(["glb"]));
+                    assert!(json.get("mode").is_none());
                     mock.payload(json!({"id": TASK_ID}))
                 }
             }
             "/v3/tasks/provider-task-123" | "/openapi/v2/tasks/provider-task-123" => {
-                if mock.image && mock.polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let poll = mock.polls.fetch_add(1, Ordering::Relaxed);
+                if mock.image && matches!(mock.model.backend, "tripo-h31" | "meshy-75") && poll == 0
+                {
                     return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")])
                         .into_response();
                 }
                 let url = format!("{}/signed.glb?signature=test", mock.origin);
-                if mock.provider == Provider::Tripo {
+                if provider == Provider::Tripo {
                     mock.payload(
                         json!({"task_id":TASK_ID,"status":"success","output":{"model_url":url}}),
                     )
@@ -867,24 +975,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_providers_generate_image_and_text_assets_without_a_local_model() {
+    async fn all_available_models_generate_assets_for_their_advertised_inputs() {
         let root = tempfile::tempdir().unwrap();
         let core = OperationCore::open(root.path()).unwrap();
         let imported = core.import_asset("example.png", &minimal_png()).unwrap();
         for provider in Provider::ALL {
             provider.save_key(root.path(), KEY).unwrap();
-            for input in [
-                GenerationInput::Text {
-                    prompt: PROMPT.into(),
-                },
-                GenerationInput::Image {
-                    asset_id: imported.id.clone(),
-                },
-            ] {
+        }
+        for model in MODELS
+            .iter()
+            .copied()
+            .filter(|model| model.available_at(SystemTime::now()))
+        {
+            for mode in model.input_modes {
+                let input = match mode {
+                    GenerationInputMode::Image => GenerationInput::Image {
+                        asset_id: imported.id.clone(),
+                    },
+                    GenerationInputMode::Text => GenerationInput::Text {
+                        prompt: PROMPT.into(),
+                    },
+                };
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
                 let mock = MockProvider {
-                    provider,
+                    model,
                     origin: origin.clone(),
                     image: input.asset_id().is_some(),
                     submissions: Arc::new(AtomicUsize::new(0)),
@@ -896,11 +1011,11 @@ mod tests {
                 let server =
                     tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
                 let options = GenerationOptions {
-                    backend_id: provider.backend().into(),
+                    backend_id: model.backend.into(),
                     ..Default::default()
                 };
-                let mut client = provider.prepare(&core, &input, &options).unwrap();
-                let base_path = match provider {
+                let mut client = model.prepare(&core, &input, &options).unwrap();
+                let base_path = match model.provider {
                     Provider::Tripo => "/v3",
                     Provider::Meshy => "/openapi/v2",
                 };
@@ -908,9 +1023,10 @@ mod tests {
                 client.mock_origin = Some(origin);
                 client.verify_key().await.unwrap();
                 let job = core.store().create_running_job(MODEL_GENERATION_OPERATION, input.asset_id(), &json!({
-                    "backend_id": provider.backend(), "provider": provider, "input_mode": input.mode(),
+                    "backend_id": model.backend, "provider": model.provider, "input_mode": input.mode(),
                 })).unwrap();
-                let result = client.run(&core, &job.id, &input).await.unwrap();
+                let result = client.run(&core, &job.id, model, &input).await.unwrap();
+                assert_eq!(result["backend_id"], model.backend);
                 let asset = core
                     .store()
                     .get_asset(result["asset_id"].as_str().unwrap())
@@ -922,14 +1038,16 @@ mod tests {
                 assert_eq!(saved.parameters["cloud_task_id"], TASK_ID);
                 assert_eq!(asset.metadata["origin"], "generated");
                 assert_eq!(asset.metadata["cloud_task_id"], TASK_ID);
-                assert_eq!(asset.metadata["model"], provider.model());
+                assert_eq!(asset.metadata["model"], model.version);
                 assert_eq!(asset.source_asset_id.as_deref(), input.asset_id());
                 assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
                 assert!(!serde_json::to_string(&saved).unwrap().contains(PROMPT));
                 assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
-                if mock.image {
-                    assert_eq!(mock.polls.load(Ordering::Relaxed), 2);
-                }
+                let rate_limited = mock.image && matches!(model.backend, "tripo-h31" | "meshy-75");
+                assert_eq!(
+                    mock.polls.load(Ordering::Relaxed),
+                    if rate_limited { 2 } else { 1 }
+                );
                 server.abort();
             }
         }
@@ -974,8 +1092,17 @@ mod tests {
         let body = to_bytes(runtime.into_body(), 1_000_000).await.unwrap();
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
         let runtime: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(runtime["cloud_models"][0]["connected"], false);
-        assert_eq!(runtime["cloud_models"][1]["connected"], true);
+        let models = runtime["cloud_models"].as_array().unwrap();
+        assert_eq!(
+            models.len(),
+            MODELS
+                .iter()
+                .filter(|model| model.available_at(SystemTime::now()))
+                .count()
+        );
+        for model in models {
+            assert_eq!(model["connected"], model["provider"] == "meshy");
+        }
         assert!(
             runtime["operations"]
                 .as_array()
@@ -1007,7 +1134,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(disconnected.status(), StatusCode::OK);
-        assert!(!Provider::Meshy.model_status(root.path()).connected);
+        assert!(!Provider::Meshy.connected(root.path()));
+    }
+
+    #[test]
+    fn legacy_meshy_7_is_image_only_and_leaves_the_catalog_at_retirement() {
+        let legacy = Model::for_backend("meshy-7").unwrap();
+        let retirement = SystemTime::UNIX_EPOCH + MESHY_7_RETIREMENT;
+        assert!(legacy.available_at(retirement - Duration::from_secs(1)));
+        assert!(!legacy.available_at(retirement));
+        assert_eq!(legacy.input_modes, &[GenerationInputMode::Image]);
+        assert!(MESHY_75.available_at(retirement));
+
+        let root = tempfile::tempdir().unwrap();
+        let core = OperationCore::open(root.path()).unwrap();
+        let text = GenerationInput::Text {
+            prompt: PROMPT.into(),
+        };
+        let options = GenerationOptions {
+            backend_id: legacy.backend.into(),
+            ..Default::default()
+        };
+        // Exercise input validation independently of the current test machine's date.
+        let legacy_before_retirement = Model {
+            retire_at: None,
+            ..legacy
+        };
+        assert!(
+            matches!(legacy_before_retirement.prepare(&core, &text, &options),
+            Err(CoreError::InvalidInput(message)) if message.contains("only supports image"))
+        );
     }
 
     #[test]
