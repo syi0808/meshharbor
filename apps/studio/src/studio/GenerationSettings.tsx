@@ -12,7 +12,7 @@ type Draft = Record<string, string>;
 
 export function selectableGenerationProfiles(runtime: RuntimeInfo | null): GenerationModel[] {
   if (!runtime) return [];
-  return (runtime.model_catalog ?? []).flatMap(model => {
+  const local: GenerationModel[] = (runtime.model_catalog ?? []).flatMap(model => {
     if (model.category === 'repart') return [];
     const backends = (runtime.model_backends ?? []).filter(backend =>
       model.backend_ids.includes(backend.id) && (backend.ready || model.id === 'lato2') && backend.generation?.id === backend.id);
@@ -35,6 +35,20 @@ export function selectableGenerationProfiles(runtime: RuntimeInfo | null): Gener
       multiviewInstallable: selected.optional_packages?.includes('multiview') === true,
     }];
   });
+  const cloud: GenerationModel[] = (runtime.cloud_models ?? []).filter(model => model.connected).map(model => ({
+    id: model.backend_id,
+    modelId: model.backend_id,
+    label: model.title,
+    cloud: model,
+    ready: true,
+    parameters: [],
+    input_modes: ['image', 'text'],
+    view_modes: ['single'],
+    max_views: 1,
+    multiviewReady: false,
+    multiviewInstallable: false,
+  }));
+  return [...local, ...cloud];
 }
 
 function parameterValue(parameter: GenerationParameter, draft: Draft): string {

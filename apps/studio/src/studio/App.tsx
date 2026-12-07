@@ -367,8 +367,11 @@ export function App() {
     }] : []),
   ];
   const generationProfiles = useMemo(() => selectableGenerationProfiles(runtime), [runtime]);
+  const hasCloudGeneration = generationProfiles.some(profile => profile.cloud);
   const selectedGenerationProfile = generationProfiles.find(profile => profile.modelId === generationModelId)
-    ?? generationProfiles.find(profile => profile.ready) ?? generationProfiles[0];
+    ?? generationProfiles.find(profile => !profile.cloud && profile.ready)
+    ?? (hasCloudGeneration ? undefined : generationProfiles[0]);
+  const cloudModel = selectedGenerationProfile?.cloud;
   const inputModes = selectedGenerationProfile?.input_modes;
   const inputMode = inputModes?.includes(preferredInputMode) ? preferredInputMode : inputModes?.[0] ?? 'image';
   const viewMode = inputMode === 'image' && selectedGenerationProfile?.multiviewReady && selectedGenerationProfile.view_modes.includes(preferredViewMode)
@@ -377,7 +380,9 @@ export function App() {
   const posedInput = viewMode === 'single' ? null : buildPosedInput(viewMode, posedViews, selectedGenerationProfile?.max_views ?? 1);
   const generationAssetId = viewMode === 'single' ? generationSource?.id : posedInput?.references[0].asset_id;
   const prompt = generationPrompt.trim();
-  const invalidPrompt = generationPrompt.includes('\0') || new TextEncoder().encode(generationPrompt).length > MAX_PROMPT_BYTES;
+  const invalidPrompt = generationPrompt.includes('\0') || (cloudModel
+    ? Array.from(prompt).length > cloudModel.prompt_max_chars
+    : new TextEncoder().encode(generationPrompt).length > MAX_PROMPT_BYTES);
   const generationInput: GenerationInput | null = inputMode === 'text'
     ? prompt && !invalidPrompt ? { kind: 'text', prompt } : null
     : generationAssetId ? { kind: 'image', asset_id: generationAssetId } : null;
@@ -1384,8 +1389,8 @@ export function App() {
   const validTriangleLimit = Number.isInteger(targetTriangles) && targetTriangles >= 1 && targetTriangles <= triangleInputMax;
   const canSimplify = selectedAsset?.kind === 'mesh' && validTriangleLimit && validMaxError
     && operations.some(operation => operation.id === 'mesh.simplify' && operation.implemented);
-  const canGenerate = !!operations.find((operation) => operation.id === 'model.generate')?.implemented
-    && selectedGenerationProfile?.ready === true;
+  const canGenerate = selectedGenerationProfile?.ready === true
+    && (cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
   const isComparingResult = selectedComparisonPair
     ? selectedComparisonPair.resultAssetId === selectedId
     : Boolean(selectedAsset?.source_asset_id || selectedAsset?.model?.generated);
@@ -1507,23 +1512,29 @@ export function App() {
       </div>}
 
       {openInspector === 'generation' && <section className="grid gap-4 p-4 text-xs/relaxed" id="model-generation">
-          {selectedGenerationProfile && <>
+          {generationProfiles.length > 0 &&
             <Field>
-              <div className="flex items-center gap-1">
-                <FieldLabel htmlFor="generation-model">Generation model</FieldLabel>
-                <HelpTip label="About generation models">LATO.2 can be selected before setup, but generation needs a configured local runtime.</HelpTip>
-              </div>
-              <NativeSelect className="w-full" id="generation-model" value={selectedGenerationProfile.modelId}
+              <FieldLabel htmlFor="generation-model">Generation model</FieldLabel>
+              <NativeSelect className="w-full" id="generation-model" value={selectedGenerationProfile?.modelId ?? ''}
                 onChange={event => { setGenerationModelId(event.target.value); setPreferredViewMode('single'); }} disabled={busy || isRunning}>
+                {!selectedGenerationProfile && <NativeSelectOption value="" disabled>Select a model</NativeSelectOption>}
                 {generationProfiles.map(profile => <NativeSelectOption key={profile.modelId} value={profile.modelId}>
-                  {profile.label}{!profile.ready ? ' (setup required)' : ''}
+                  {profile.label}{profile.cloud ? ' (cloud)' : !profile.ready ? ' (setup required)' : ''}
                 </NativeSelectOption>)}
               </NativeSelect>
             </Field>
+          }
+          {selectedGenerationProfile && <>
+            {cloudModel && <p className="text-muted-foreground">
+              Sends {inputMode === 'text' ? 'your prompt' : 'your reference image'} to {cloudModel.provider === 'tripo' ? 'Tripo' : 'Meshy'} and uses that account’s credits.
+            </p>}
             {selectedGenerationProfile.output === 'geometry_glb' && <p className="text-muted-foreground">Output: geometry-only GLB (no textures).</p>}
             {!selectedGenerationProfile.ready && <div className="grid gap-2">
               <p role="status" className="text-muted-foreground">{selectedGenerationProfile.setupMessage ?? 'The local runtime needs setup.'}</p>
-              <Button variant="outline" size="sm" className="self-start" onClick={() => openSettings('models')}>View model setup</Button>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" onClick={() => openSettings('models')}>View model setup</Button>
+                {!hasCloudGeneration && !!runtime?.cloud_models?.length && <Button variant="outline" size="sm" onClick={() => openSettings('connections')}>Connect cloud provider</Button>}
+              </div>
             </div>}
             {selectedGenerationProfile.input_modes.length > 1 && <Field>
               <FieldLabel htmlFor="generation-input-mode">Input type</FieldLabel>
@@ -1553,28 +1564,31 @@ export function App() {
               <FieldLabel htmlFor="generation-prompt">Text prompt</FieldLabel>
               <Textarea id="generation-prompt" value={generationPrompt} disabled={busy || isRunning}
                 aria-invalid={invalidPrompt} onChange={event => setGenerationPrompt(event.currentTarget.value)} />
-              {invalidPrompt && <p role="alert">Use at most {MAX_PROMPT_BYTES} UTF-8 bytes and no NUL characters.</p>}
+              {invalidPrompt && <p role="alert">Use at most {cloudModel ? `${cloudModel.prompt_max_chars} characters` : `${MAX_PROMPT_BYTES} UTF-8 bytes`} and no NUL characters.</p>}
             </Field> : viewMode === 'single'
               ? singleReferencePicker()
               : <PosedReferences mode={viewMode} views={posedViews} maxViews={selectedGenerationProfile.max_views} load={loadPreview} disabled={busy || isRunning}
                 onPick={(files, index) => void importFiles(files, { mode: viewMode, maxViews: selectedGenerationProfile.max_views, index })}
                 onDropImage={attachInventoryReference}
                 onChange={views => setPosedDrafts(previous => ({ ...previous, [viewMode]: views }))} />}
-            <section className="grid gap-3" aria-label="Model settings">
+            {selectedGenerationProfile.parameters.length > 0 && <section className="grid gap-3" aria-label="Model settings">
               <h3 className="font-medium">Model settings</h3>
               <GenerationParameterFields profile={selectedGenerationProfile} draft={generationDraft} posed={viewMode !== 'single'} disabled={busy || isRunning}
                 onChange={(id, value) => setGenerationDrafts(current => ({
                   ...current,
                   [selectedGenerationProfile.id]: { ...current[selectedGenerationProfile.id], [id]: value },
                 }))} />
-            </section>
+            </section>}
           </>}
-          {(!selectedGenerationProfile || selectedGenerationProfile.ready && !canGenerate) && <Empty className="border">
+          {(!selectedGenerationProfile && !hasCloudGeneration || selectedGenerationProfile?.ready && !canGenerate) && <Empty className="border">
             <EmptyHeader>
               <EmptyTitle>No generation model is ready.</EmptyTitle>
               <EmptyDescription>You can still open and edit existing GLBs.</EmptyDescription>
             </EmptyHeader>
-            <EmptyContent><Button variant="secondary" onClick={() => openSettings('models')}>Open model setup</Button></EmptyContent>
+            <EmptyContent className="flex flex-wrap gap-2">
+              <Button variant="secondary" onClick={() => openSettings('models')}>Open model setup</Button>
+              {!!runtime?.cloud_models?.length && <Button variant="outline" onClick={() => openSettings('connections')}>Connect cloud provider</Button>}
+            </EmptyContent>
           </Empty>}
           {!selectedGenerationProfile && singleReferencePicker()}
         </section>}
@@ -2055,7 +2069,8 @@ export function App() {
             <AlertDialogDescription>
               {stopTarget?.state === 'queued' ? 'Removes the job before it starts.'
                 : stopTarget?.operation.startsWith('runtime.') ? 'Downloaded files are kept for a retry.'
-                  : isGenerationOperation(stopTarget?.operation ?? '') ? 'Stops the worker without saving a result.'
+                  : stopTarget?.parameters?.provider ? 'Stops waiting in MeshHarbor. The provider may still finish and charge for the task.'
+                    : isGenerationOperation(stopTarget?.operation ?? '') ? 'Stops the worker without saving a result.'
                     : 'Stops at the next safe checkpoint without saving a result.'}
             </AlertDialogDescription>
           </AlertDialogHeader>

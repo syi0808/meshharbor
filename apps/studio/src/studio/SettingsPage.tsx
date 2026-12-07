@@ -1,5 +1,5 @@
 import { ArrowLeftIcon, ArrowsClockwiseIcon, CaretRightIcon, CopyIcon, CubeIcon, KeyIcon, ListChecksIcon, PaintBrushIcon, TerminalWindowIcon, TrashIcon } from '@phosphor-icons/react';
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
@@ -23,7 +23,7 @@ import { NotificationHistory } from './NotificationHistory';
 import { notify } from './notify';
 import type { MeshHarborApi } from './api';
 import { mergeJobRecords } from './job-activity';
-import type { HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, RuntimeBackendId, RuntimeInfo } from './types';
+import type { CloudModel, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, RuntimeBackendId, RuntimeInfo } from './types';
 import type { StudioTheme } from './theme';
 
 const sections = {
@@ -77,7 +77,7 @@ interface Props {
   onReconnect: () => void;
   onRefreshJobs: () => Promise<boolean>;
   onThemeChange: (theme: StudioTheme) => void;
-  onRuntimeChange: (runtime: RuntimeInfo) => void;
+  onRuntimeChange: Dispatch<SetStateAction<RuntimeInfo | null>>;
   onRuntimeAction: (backend: RuntimeBackendId, action: RuntimeAction) => void;
   onSetupEnvironment: () => void;
 }
@@ -314,8 +314,16 @@ export function SettingsPage({ api, section, backendId, runtime, connection, bus
         </Alert> : <>
           {section === 'environment' && <EnvironmentSetup
             environment={runtime?.environment} disabled={disabled} onSetup={onSetupEnvironment} onConnections={() => onVisit('connections')} />}
+          {section === 'connections' && !!runtime?.cloud_models?.length && <section className="grid gap-3" aria-labelledby="cloud-connections">
+            <h3 id="cloud-connections" className="font-semibold">Cloud generation</h3>
+            {runtime.cloud_models.map(model => <CloudConnection key={model.provider} model={model} api={api}
+              disabled={disabled} onChange={updated => onRuntimeChange(current => current && {
+                ...current,
+                cloud_models: current.cloud_models?.map(model => model.provider === updated.provider ? updated : model),
+              })} />)}
+          </section>}
           {(section === 'models' || section === 'connections') && !environmentReady && <Alert className="justify-items-start gap-2">
-            <AlertTitle>Shared environment required</AlertTitle>
+            <AlertTitle>{section === 'connections' ? 'Hugging Face needs the local environment' : 'Shared environment required'}</AlertTitle>
             <AlertDescription>Prepare or reuse the shared tools before connecting Hugging Face or installing models.</AlertDescription>
             <Button variant="outline" size="sm" onClick={() => onVisit('environment')}>Go to Environment</Button>
           </Alert>}
@@ -432,6 +440,58 @@ export function SettingsPage({ api, section, backendId, runtime, connection, bus
       </AlertDialogContent>
     </AlertDialog>
   </div>;
+}
+
+function CloudConnection({ model, api, disabled, onChange }: {
+  model: CloudModel;
+  api: MeshHarborApi;
+  disabled: boolean;
+  onChange: (model: CloudModel) => void;
+}) {
+  const inputId = useId();
+  const [key, setKey] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const provider = model.provider === 'tripo' ? 'Tripo' : 'Meshy';
+
+  async function changeConnection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled || pending) return;
+    setError('');
+    setPending(true);
+    try {
+      const updated = model.connected
+        ? await api.disconnectCloud(model.provider)
+        : await api.connectCloud(model.provider, key.trim());
+      setKey('');
+      onChange(updated);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update the cloud connection.');
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <Card role="article" aria-labelledby={`${inputId}-title`} size="sm">
+    <CardHeader>
+      <CardTitle id={`${inputId}-title`}>{model.title}</CardTitle>
+      <CardDescription>{model.connected ? 'Available in the generation model picker.' : 'Connect your own API key. No local model setup is needed.'}</CardDescription>
+      {model.connected && <CardAction><Badge variant="secondary">Connected</Badge></CardAction>}
+    </CardHeader>
+    <CardContent>
+      <form className="grid gap-2 sm:justify-items-start" onSubmit={event => void changeConnection(event)}>
+        {!model.connected && <Field>
+          <FieldLabel htmlFor={inputId}>{provider} API key</FieldLabel>
+          <Input id={inputId} type="password" autoComplete="off" spellCheck={false} maxLength={512} required
+            value={key} onChange={event => setKey(event.currentTarget.value)} disabled={disabled || pending} />
+        </Field>}
+        {error && <p role="alert" className="text-sm text-destructive wrap-anywhere">{error}</p>}
+        <Button type="submit" variant="outline" size="sm" disabled={disabled || pending || !model.connected && !key.trim()}>
+          {pending ? model.connected ? 'Disconnecting…' : 'Checking key…' : model.connected ? 'Disconnect' : 'Connect'}
+        </Button>
+      </form>
+    </CardContent>
+  </Card>;
 }
 
 function profileStatus(backend: Backend, repart: boolean) {
