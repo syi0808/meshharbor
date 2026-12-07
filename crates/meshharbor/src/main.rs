@@ -34,6 +34,7 @@ use tracing_subscriber::EnvFilter;
 include!(concat!(env!("OUT_DIR"), "/studio_assets.rs"));
 
 mod actions;
+mod asset_export;
 mod blender_bridge;
 mod browser_login;
 mod cloud_catalog;
@@ -42,6 +43,7 @@ mod data_dir_lock;
 mod engine_client;
 mod huggingface_status;
 mod job_scheduler;
+mod model_format;
 mod openapi;
 #[cfg(feature = "bundled-quadriflow")]
 mod quadriflow_worker;
@@ -1000,6 +1002,10 @@ fn api_router_with_statuses(
             axum::routing::put(api_restore_model_version),
         )
         .route("/api/v1/assets/{asset_id}", get(api_get_asset))
+        .route(
+            "/api/v1/assets/{asset_id}/exports",
+            post(asset_export::export).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/v1/assets/{asset_id}/simplify", post(api_simplify))
         .route("/api/v1/assets/{asset_id}/cleanup", post(api_cleanup))
         .route(

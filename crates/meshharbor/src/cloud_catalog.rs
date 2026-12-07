@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cloud_generation::Provider;
+use crate::model_format::ModelFormat as OutputFormat;
 
 pub(crate) type Options = BTreeMap<String, Value>;
 type Conditions = BTreeMap<String, Vec<Value>>;
@@ -39,38 +40,11 @@ struct ModelEntry {
     retire_at_unix: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum OutputFormat {
-    Glb,
-    Gltf,
-    Fbx,
-    Obj,
-    Stl,
-    Usdz,
-    #[serde(rename = "3mf")]
-    ThreeMf,
-}
-
-impl OutputFormat {
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Glb => "glb",
-            Self::Gltf => "gltf",
-            Self::Fbx => "fbx",
-            Self::Obj => "obj",
-            Self::Stl => "stl",
-            Self::Usdz => "usdz",
-            Self::ThreeMf => "3mf",
-        }
-    }
-
-    pub(crate) fn from_options(options: &Options) -> Self {
-        options
-            .get("output_format")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or(Self::Glb)
-    }
+pub(crate) fn output_format(options: &Options) -> OutputFormat {
+    options
+        .get("output_format")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or(OutputFormat::Glb)
 }
 
 #[derive(Deserialize)]

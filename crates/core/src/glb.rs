@@ -1,7 +1,7 @@
 use meshopt::{SimplifyOptions, SimplifyVertex, VertexDataAdapter};
 
 mod blender;
-pub use blender::prepare_blender_glb;
+pub use blender::{export_embedded_gltf, prepare_blender_glb};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 

@@ -26,7 +26,8 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
     ApiError, AppState,
-    cloud_catalog::{MODELS, Model, Options, OutputFormat, Parameter},
+    cloud_catalog::{MODELS, Model, Options, Parameter, output_format},
+    model_format::ModelFormat as OutputFormat,
 };
 
 const MAX_KEY_BYTES: usize = 512;
@@ -489,7 +490,7 @@ impl CloudClient {
             (Provider::Meshy, true) => ("/image-to-3d", "image_url"),
             (Provider::Meshy, false) => ("/text-to-3d", "prompt"),
         };
-        let format = OutputFormat::from_options(options);
+        let format = output_format(options);
         let mut body = options.clone();
         body.remove("output_format");
         body.insert(input_field.into(), json!(input));
@@ -765,7 +766,7 @@ impl CloudClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let store = core.store();
-        let format = OutputFormat::from_options(options);
+        let format = output_format(options);
         let native_fbx = self.provider == Provider::Tripo && native_tripo_fbx(format, options);
         let primary_format = if native_fbx {
             OutputFormat::Fbx
@@ -859,7 +860,7 @@ impl CloudClient {
             } else {
                 while_active(store, job_id, self.meshy_export(&output, format, limit)).await?
             };
-            Some((export_mime(format, &data), data))
+            Some((format.delivered_mime(&data), data))
         };
         let elapsed_ms = started.elapsed().as_millis();
         let metadata = json!({
@@ -910,22 +911,6 @@ fn native_tripo_fbx(format: OutputFormat, options: &Options) -> bool {
 
 fn requires_tripo_conversion(format: OutputFormat, options: &Options) -> bool {
     format != OutputFormat::Glb && !native_tripo_fbx(format, options)
-}
-
-fn export_mime(format: OutputFormat, bytes: &[u8]) -> &'static str {
-    match format {
-        OutputFormat::Glb => "model/gltf-binary",
-        OutputFormat::Gltf if bytes.starts_with(b"glTF") => "model/gltf-binary",
-        OutputFormat::Gltf | OutputFormat::Obj if bytes.starts_with(b"PK\x03\x04") => {
-            "application/zip"
-        }
-        OutputFormat::Gltf => "model/gltf+json",
-        OutputFormat::Fbx => "application/vnd.autodesk.fbx",
-        OutputFormat::Obj => "model/obj",
-        OutputFormat::Stl => "model/stl",
-        OutputFormat::Usdz => "model/vnd.usdz+zip",
-        OutputFormat::ThreeMf => "model/3mf",
-    }
 }
 
 fn valid_id(value: &str) -> bool {
@@ -1016,7 +1001,7 @@ mod tests {
     async fn mock_provider(State(mock): State<MockProvider>, request: Request) -> AxumResponse {
         let path = request.uri().path().to_owned();
         let provider = mock.model.provider;
-        let format = OutputFormat::from_options(&mock.options);
+        let format = output_format(&mock.options);
         let needs_conversion =
             provider == Provider::Tripo && requires_tripo_conversion(format, &mock.options);
         let native_fbx = provider == Provider::Tripo && native_tripo_fbx(format, &mock.options);
@@ -1236,7 +1221,7 @@ mod tests {
                 assert_eq!(asset.metadata["cloud_task_id"], TASK_ID);
                 assert_eq!(asset.metadata["model"], model.version);
                 assert_eq!(asset.source_asset_id.as_deref(), input.asset_id());
-                let format = OutputFormat::from_options(&options.tuning);
+                let format = output_format(&options.tuning);
                 assert_eq!(asset.metadata["output_format"], json!(format));
                 if model.provider == Provider::Tripo
                     && requires_tripo_conversion(format, &options.tuning)

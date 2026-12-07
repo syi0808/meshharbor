@@ -21,7 +21,7 @@ use crate::{
     ApiErrorBody, AppState, AssetPageQuery, CancelJobQuery, EnvironmentSetupConfirmation,
     GenerationQueueSwap, HuggingFaceConnectionRequest, JobHistoryQuery, ModelPageQuery,
     ModelVersionsQuery, RestoreModelVersion, RuntimeRemovalConfirmation, UploadQuery, actions,
-    blender_bridge, browser_login, cloud_generation,
+    asset_export, blender_bridge, browser_login, cloud_generation,
 };
 
 const SPEC_PATH: &str = "/openapi.json";
@@ -200,6 +200,23 @@ fn document() -> Value {
     )
     .query::<ModelPageQuery>();
     api.get::<Asset>("/assets/{asset_id}", "Get an asset");
+    api.add(
+        "post",
+        "/assets/{asset_id}/exports",
+        "Download a stored model version in a chosen format, converting it locally if needed",
+        200,
+        binary_content(&[
+            "model/gltf-binary",
+            "model/gltf+json",
+            "application/vnd.autodesk.fbx",
+            "model/obj",
+            "model/stl",
+            "model/vnd.usdz+zip",
+            "model/3mf",
+            "application/zip",
+        ]),
+    )
+    .body::<asset_export::ExportRequest>();
     api.post::<Job>(
         "/assets/{asset_id}/simplify",
         "Queue mesh simplification",

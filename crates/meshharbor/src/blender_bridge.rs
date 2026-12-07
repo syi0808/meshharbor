@@ -384,7 +384,7 @@ async fn download_addon(Extension(bridge): Extension<Bridge>) -> impl IntoRespon
 }
 
 #[derive(Deserialize)]
-struct BlenderLocation {
+pub(crate) struct BlenderLocation {
     version: [u16; 3],
     addons: PathBuf,
     config: PathBuf,
@@ -411,7 +411,9 @@ pub(crate) async fn install_local(listen: SocketAddr) -> Result<InstallResult, C
         CoreError::Conflict("Another Blender add-on installation is in progress.".into())
     })?;
     installation_io(ensure_blender_closed).await?;
-    let (executable, location) = find_blender().await?;
+    let (executable, location) = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
+        "Could not find Blender 4.2 or newer. Install Blender or download the add-on and use Install from Disk.".into(),
+    ))?;
     let [major, minor, patch] = location.version;
     let addon = location.addons.join(ADDON_FILENAME);
     let (staged, profile_lock) =
@@ -584,7 +586,7 @@ fn read_preferences(path: &FsPath) -> Result<Option<Vec<u8>>, CoreError> {
     Ok(Some(bytes))
 }
 
-fn blender_command(executable: PathBuf) -> Command {
+pub(crate) fn blender_command(executable: PathBuf) -> Command {
     let mut command = Command::new(executable);
     command.args([
         "--background",
@@ -599,7 +601,7 @@ fn blender_command(executable: PathBuf) -> Command {
     command
 }
 
-async fn find_blender() -> Result<(PathBuf, BlenderLocation), CoreError> {
+pub(crate) async fn find_blender() -> Option<(PathBuf, BlenderLocation)> {
     for executable in blender_candidates().into_iter().take(12) {
         let mut command = blender_command(executable.clone());
         command.args(["--factory-startup", "--python-expr", PROBE]);
@@ -618,12 +620,10 @@ async fn find_blender() -> Result<(PathBuf, BlenderLocation), CoreError> {
             && location.addons.is_absolute()
             && location.config.is_absolute()
         {
-            return Ok((executable, location));
+            return Some((executable, location));
         }
     }
-    Err(CoreError::OperationUnavailable(
-        "Could not find Blender 4.2 or newer. Install Blender or download the add-on and use Install from Disk.".into(),
-    ))
+    None
 }
 
 fn blender_candidates() -> Vec<PathBuf> {

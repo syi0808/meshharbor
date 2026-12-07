@@ -1,4 +1,4 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, MeshOperationId, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 
 export const MAX_ASSET_IMPORT_FILES = 10;
 export const MAX_IMAGE_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -667,7 +667,7 @@ export function jobReportMatchesAsset(job: Job | null, assetId: string | null): 
 export class MeshHarborApi {
   private readonly dashboardHeaders = { 'X-MeshHarbor-Dashboard': 'local-ui-v1' };
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     for (const [name, value] of Object.entries(this.dashboardHeaders)) headers.set(name, value);
     if (init.body && !(init.body instanceof Blob) && typeof init.body === 'string') {
@@ -684,6 +684,11 @@ export class MeshHarborApi {
       }
       throw new Error(detail);
     }
+    return response;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await this.requestResponse(path, init);
     return (await response.json()) as T;
   }
 
@@ -867,6 +872,16 @@ export class MeshHarborApi {
 
   downloadArtifactById(id: string, signal?: AbortSignal): Promise<Blob> {
     return this.requestBlob(`/api/v1/artifacts/${encodeURIComponent(id)}`, signal);
+  }
+
+  async exportModel(assetId: string, format: ModelFormat): Promise<{ blob: Blob; filename: string }> {
+    const response = await this.requestResponse(`/api/v1/assets/${encodeURIComponent(assetId)}/exports`, {
+      method: 'POST',
+      body: JSON.stringify({ format }),
+    });
+    const encoded = response.headers.get('Content-Disposition')?.match(/(?:^|;\s*)filename\*=UTF-8''([^;]+)/i)?.[1];
+    const blob = await response.blob();
+    return { blob, filename: encoded ? decodeURIComponent(encoded) : `model.${blob.type === 'application/zip' ? 'zip' : format}` };
   }
 
   private async requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {

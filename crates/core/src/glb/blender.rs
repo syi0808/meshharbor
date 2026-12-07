@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use super::{GlbFile, MAX_ASSET_BYTES, array, validate_asset_size};
@@ -106,6 +107,36 @@ pub fn prepare_blender_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     if output.len() > MAX_ASSET_BYTES {
         return Err(expansion_limit());
     }
+    Ok(output)
+}
+
+/// Export text glTF with embedded buffers so it can be opened as a single file.
+pub fn export_embedded_gltf(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+    let bytes = prepare_blender_glb(bytes)?;
+    let mut glb = GlbFile::parse(&bytes)?;
+    if let Some(binary) = glb.binary.take() {
+        let buffer = glb.document["buffers"].get_mut(0).ok_or_else(|| {
+            CoreError::InvalidInput("The GLB has no descriptor for its embedded buffer.".into())
+        })?;
+        let data = number(buffer, "byteLength")
+            .filter(|length| {
+                binary.len().saturating_sub(*length) <= 3 && buffer.get("uri").is_none()
+            })
+            .and_then(|length| binary.get(..length))
+            .ok_or_else(|| {
+                CoreError::InvalidInput("The embedded GLB buffer is not valid.".into())
+            })?;
+        if data.len().div_ceil(3) * 4 >= MAX_ASSET_BYTES {
+            return Err(CoreError::OperationUnavailable(
+                "The embedded glTF would exceed 512 MiB.".into(),
+            ));
+        }
+        let mut uri = String::from("data:application/octet-stream;base64,");
+        STANDARD.encode_string(data, &mut uri);
+        buffer["uri"] = json!(uri);
+    }
+    let output = serde_json::to_vec(&glb.document)?;
+    validate_asset_size(output.len())?;
     Ok(output)
 }
 
