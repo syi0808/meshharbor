@@ -454,6 +454,30 @@ impl OperationCore {
         )
     }
 
+    /// Reread, verify, and revalidate an imported image before sending it to a generation backend.
+    pub fn read_generation_reference(&self, source: &Asset) -> CoreResult<(Vec<u8>, &'static str)> {
+        crate::generation::read_generation_reference(self, source)
+    }
+
+    /// Validate and save a generation result produced by the engine's hosted backends.
+    pub fn commit_generated_glb_for_job(
+        &self,
+        job_id: &str,
+        name: &str,
+        bytes: &[u8],
+        source_asset_id: Option<&str>,
+        mut metadata: Value,
+    ) -> CoreResult<Asset> {
+        let execution = JobExecution::for_job(&self.store, job_id);
+        execution.stage("validate_output")?;
+        let descriptor = crate::generation::validate_generated_glb(bytes)?;
+        metadata["validation"] = json!(descriptor.metadata);
+        execution.stage("save_model")?;
+        execution.begin_commit()?;
+        self.store
+            .import_generated_asset(name, bytes, source_asset_id, metadata)
+    }
+
     pub fn generate_image(
         &self,
         input_asset_id: &str,

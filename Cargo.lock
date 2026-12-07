@@ -1620,6 +1620,7 @@ name = "meshharbor"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "clap",
  "http-body-util",
  "meshharbor-core",
@@ -2189,6 +2190,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2197,6 +2199,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

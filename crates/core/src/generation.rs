@@ -569,6 +569,16 @@ fn stage_reference(
     work_dir: &Path,
     index: usize,
 ) -> CoreResult<PathBuf> {
+    let (bytes, extension) = read_generation_reference(core, source)?;
+    let input_path = work_dir.join(format!("source-{index:02}.{extension}"));
+    std::fs::write(&input_path, bytes)?;
+    Ok(input_path)
+}
+
+pub(crate) fn read_generation_reference(
+    core: &OperationCore,
+    source: &Asset,
+) -> CoreResult<(Vec<u8>, &'static str)> {
     let extension = match (source.kind, source.mime_type.as_str()) {
         (AssetKind::Image, "image/png") => "png",
         (AssetKind::Image, "image/jpeg") => "jpg",
@@ -591,9 +601,7 @@ fn stage_reference(
         &artifact.sha256,
         &bytes,
     )?;
-    let input_path = work_dir.join(format!("source-{index:02}.{extension}"));
-    std::fs::write(&input_path, bytes)?;
-    Ok(input_path)
+    Ok((bytes, extension))
 }
 
 pub(crate) fn run_generation_command(
@@ -947,7 +955,12 @@ fn read_generated_glb(
             "Generated GLB exceeds 512 MiB.".into(),
         ));
     }
-    let descriptor = inspect_asset("result.glb", &output)?;
+    let descriptor = validate_generated_glb(&output)?;
+    Ok((output, descriptor))
+}
+
+pub(crate) fn validate_generated_glb(output: &[u8]) -> CoreResult<crate::AssetDescriptor> {
+    let descriptor = inspect_asset("result.glb", output)?;
     if descriptor.kind != AssetKind::Mesh
         || descriptor.metadata["triangles"].as_u64().unwrap_or(0) == 0
     {
@@ -955,7 +968,7 @@ fn read_generated_glb(
             "Generation output did not validate as a triangle GLB mesh.".into(),
         ));
     }
-    Ok((output, descriptor))
+    Ok(descriptor)
 }
 
 struct WorkDir(PathBuf);

@@ -11,7 +11,7 @@ use axum::{
 use meshharbor_core::{
     Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, ModelVersionPage,
     OperationDescriptor, QuadRetopologyOptions, QuadRetopologyPreflight, QuadriFlowBackendStatus,
-    QuadriFlowInstallResult, RuntimeDoctor,
+    QuadriFlowInstallResult,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::{
     ApiErrorBody, AppState, AssetPageQuery, CancelJobQuery, EnvironmentSetupConfirmation,
     GenerationQueueSwap, HuggingFaceConnectionRequest, JobHistoryQuery, ModelPageQuery,
     ModelVersionsQuery, RestoreModelVersion, RuntimeRemovalConfirmation, UploadQuery, actions,
-    blender_bridge, browser_login,
+    blender_bridge, browser_login, cloud_generation,
 };
 
 const SPEC_PATH: &str = "/openapi.json";
@@ -108,7 +108,21 @@ fn document() -> Value {
     )
     .operation["security"] = json!([]);
     api.get::<Vec<OperationDescriptor>>("/operations", "List available operations");
-    api.get::<RuntimeDoctor>("/runtime", "Get runtime and model readiness");
+    api.get::<cloud_generation::RuntimeReport>("/runtime", "Get runtime and model readiness");
+    api.post::<cloud_generation::CloudModel>(
+        "/connections/cloud/{provider}",
+        "Verify and save a cloud provider API key (Studio only)",
+        200,
+    )
+    .body::<cloud_generation::Connect>()
+    .studio_only();
+    api.json::<cloud_generation::CloudModel>(
+        "delete",
+        "/connections/cloud/{provider}",
+        "Disconnect a cloud provider (Studio only)",
+        200,
+    )
+    .studio_only();
     api.post::<Job>("/runtime/environment/setup", "Queue shared tool setup", 202)
         .body::<EnvironmentSetupConfirmation>();
     api.post::<browser_login::LoginView>(
@@ -133,7 +147,7 @@ fn document() -> Value {
     )
     .body::<HuggingFaceConnectionRequest>()
     .studio_only();
-    api.json::<RuntimeDoctor>(
+    api.json::<cloud_generation::RuntimeReport>(
         "delete",
         "/connections/huggingface/{scope}",
         "Remove saved local Hugging Face credentials",
@@ -150,7 +164,7 @@ fn document() -> Value {
         "Check gated model access",
         200,
     );
-    api.json::<RuntimeDoctor>(
+    api.json::<cloud_generation::RuntimeReport>(
         "delete",
         "/runtime/{backend}/model-files",
         "Remove managed model files",
@@ -369,6 +383,8 @@ impl ApiDocument {
                     json!({"type": "string", "format": "uuid"})
                 } else if name == "scope" {
                     json!({"type": "string", "enum": ["mlx", "cuda"]})
+                } else if name == "provider" {
+                    json!({"type": "string", "enum": ["tripo", "meshy"]})
                 } else {
                     json!({"type": "string"})
                 };
