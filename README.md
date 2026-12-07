@@ -9,6 +9,7 @@ MeshHarbor keeps imported and generated GLBs in the same local inventory. You do
 
 - **Refine and export GLBs.** Inspect, simplify, clean, or compress meshes. Compare revisions, download them, or send them to an open Blender scene without overwriting the original. Supported textured meshes can get a new UV atlas with a same-mesh rebake.
 - **Generate with local models.** Studio manages installation for Pixal3D, TRELLIS.2, and TripoSG from images, or TRELLIS Text Large from prompts, on Apple Silicon (MLX) and Linux with NVIDIA (CUDA).
+- **Or connect a cloud model.** Use your own Tripo or Meshy API key to generate from an image or prompt without installing a local model. Results are saved in the same local inventory.
 - **Work in Studio or automate locally.** Use the browser workbench, CLI, loopback REST API, or stdio MCP through the same Rust engine.
 
 ![MeshHarbor Studio with the generation panel open and the Surveyor rover in the 3D viewport](docs/images/studio-workbench.png)
@@ -37,6 +38,7 @@ Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do 
 
 - **Open and refine a GLB:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
 - **Generate with a local model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
+- **Generate with a cloud model:** Connect your API key in **Settings → Connections**, then choose **Tripo H3.1** or **Meshy 7.5** under **New model → Generation model**. This sends the chosen input to the provider and uses your account credits.
 
 For the CLI, run `cargo run --locked --bin meshharbor -- --help`.
 

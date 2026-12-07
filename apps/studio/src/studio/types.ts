@@ -113,6 +113,15 @@ export interface GenerationModel extends GenerationProfile {
   input_modes: GenerationInputMode[];
   view_modes: GenerationViewMode[];
   max_views: number;
+  cloud?: CloudModel;
+}
+
+export interface CloudModel {
+  provider: 'tripo' | 'meshy';
+  backend_id: string;
+  title: string;
+  prompt_max_chars: number;
+  connected: boolean;
 }
 
 export interface RuntimeInfo {
@@ -120,6 +129,7 @@ export interface RuntimeInfo {
   platform: string;
   environment: { ready: boolean; python_versions: string[]; uv_found?: boolean; python_versions_found?: string[] };
   operations: string[];
+  cloud_models?: CloudModel[];
   model_catalog: Array<{ id: string; title: string; status: string; backend_ids: string[]; category?: 'generation' | 'repart'; output?: 'textured_glb' | 'geometry_glb' }>;
   quadriflow_backend: {
     backend_id: string;
@@ -187,7 +197,7 @@ export interface Job {
   state: 'queued' | 'running' | 'validating' | 'succeeded' | 'failed' | 'cancelling' | 'cancelled';
   input_asset_id?: string | null;
   input_asset_name?: string | null;
-  parameters?: { input_mode?: GenerationInputMode; backend_id?: string };
+  parameters?: { input_mode?: GenerationInputMode; backend_id?: string; provider?: CloudModel['provider']; cloud_task_id?: string };
   progress: number;
   result?: {
     asset_id?: string;

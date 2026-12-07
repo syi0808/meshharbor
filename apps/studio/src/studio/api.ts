@@ -1,4 +1,4 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, MeshOperationId, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, MeshOperationId, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 
 export const MAX_ASSET_IMPORT_FILES = 10;
 export const MAX_IMAGE_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -244,6 +244,7 @@ const meshFeatures: Record<MeshOperationId, string> = {
 
 export function isJobRetryable(job: Job): boolean {
   if (job.state !== 'failed' && job.state !== 'cancelled') return false;
+  if (job.parameters?.provider) return false;
   if (job.operation === 'runtime.models.install') return typeof job.parameters?.backend_id === 'string';
   if (job.operation === 'runtime.environment.setup' || job.operation === 'runtime.pixal3d.cuda_install_multiview') return true;
   return Boolean(job.input_asset_id) && (job.operation === 'model.generate' || job.operation === 'mesh.simplify'
@@ -697,6 +698,17 @@ export class MeshHarborApi {
 
   runtime(): Promise<RuntimeInfo> {
     return this.request('/api/v1/runtime');
+  }
+
+  connectCloud(provider: CloudModel['provider'], apiKey: string): Promise<CloudModel> {
+    return this.request(`/api/v1/connections/cloud/${provider}`, {
+      method: 'POST',
+      body: JSON.stringify({ api_key: apiKey }),
+    });
+  }
+
+  disconnectCloud(provider: CloudModel['provider']): Promise<CloudModel> {
+    return this.request(`/api/v1/connections/cloud/${provider}`, { method: 'DELETE' });
   }
 
   blenderStatus(signal?: AbortSignal): Promise<{ connected: boolean }> {
