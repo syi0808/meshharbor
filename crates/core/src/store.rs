@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::inspect_asset;
+use crate::{AssetDescriptor, inspect_asset};
 
 const MAX_STORED_ARTIFACT_BYTES: u64 = crate::MAX_ASSET_BYTES as u64;
 
@@ -373,6 +373,17 @@ impl Store {
         self.import_with_metadata(name, bytes, source_asset_id, "derived", metadata)
     }
 
+    pub(crate) fn import_hosted_generation(
+        &self,
+        file: (&str, &[u8], AssetDescriptor),
+        source_asset_id: Option<&str>,
+        mut metadata: Value,
+        artifacts: &[(&str, &str, &[u8])],
+    ) -> CoreResult<Asset> {
+        metadata["origin"] = Value::String("generated".into());
+        self.save_asset(file, source_asset_id, "derived", metadata, artifacts)
+    }
+
     /// Import a derived asset and its secondary artifacts in the same database transaction.
     /// This prevents an output preview from being visible when its primary editable artifact
     /// (for example, the original QuadriFlow OBJ) could not be committed.
@@ -424,8 +435,25 @@ impl Store {
         if bytes.is_empty() {
             return Err(CoreError::InvalidInput("Asset file is empty.".into()));
         }
+        let descriptor = inspect_asset(name, bytes)?;
+        self.save_asset(
+            (name, bytes, descriptor),
+            source_asset_id,
+            artifact_kind,
+            extra_metadata,
+            additional_artifacts,
+        )
+    }
+
+    fn save_asset(
+        &self,
+        (name, bytes, descriptor): (&str, &[u8], AssetDescriptor),
+        source_asset_id: Option<&str>,
+        artifact_kind: &str,
+        extra_metadata: Value,
+        additional_artifacts: &[(&str, &str, &[u8])],
+    ) -> CoreResult<Asset> {
         let safe_name = sanitize_filename(name)?;
-        let descriptor = inspect_asset(&safe_name, bytes)?;
         let mut metadata = descriptor.metadata;
         if let (Some(base), Some(extra)) = (metadata.as_object_mut(), extra_metadata.as_object()) {
             for (key, value) in extra {
@@ -1159,12 +1187,20 @@ impl Store {
 
     /// Save the provider's task identifier even if cancellation followed the paid submission.
     pub fn record_cloud_generation_task(&self, id: &str, task_id: &str) -> CoreResult<()> {
+        self.record_cloud_task(id, task_id, "$.cloud_task_id")
+    }
+
+    pub fn record_cloud_conversion_task(&self, id: &str, task_id: &str) -> CoreResult<()> {
+        self.record_cloud_task(id, task_id, "$.cloud_conversion_task_id")
+    }
+
+    fn record_cloud_task(&self, id: &str, task_id: &str, field: &str) -> CoreResult<()> {
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
         let updated = conn.execute(
-            "UPDATE jobs SET parameters_json=json_set(parameters_json, '$.cloud_task_id', ?2),updated_at=?3
+            "UPDATE jobs SET parameters_json=json_set(parameters_json, ?4, ?2),updated_at=?3
              WHERE id=?1 AND operation='model.generate' AND state IN ('running','cancelling')
-                 AND json_extract(parameters_json, '$.cloud_task_id') IS NULL",
-            params![id, task_id, timestamp()?],
+                 AND json_extract(parameters_json, ?4) IS NULL",
+            params![id, task_id, timestamp()?, field],
         )?;
         if updated != 1 {
             return Err(CoreError::Conflict(

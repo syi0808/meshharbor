@@ -101,6 +101,11 @@ const meshParameterFields = {
 } as const;
 const ASSET_GALLERY_GRID = 'grid min-w-0 grid-cols-2 gap-2 @min-[380px]:grid-cols-3';
 const EMPTY_ASSET_BROWSER_FILTERS: AssetBrowserFilters = { query: '', kind: 'mesh', origin: 'all' };
+const artifactExtensions: Record<string, string> = {
+  'model/gltf-binary': '.glb', 'model/gltf+json': '.gltf', 'application/vnd.autodesk.fbx': '.fbx',
+  'model/obj': '.obj', 'model/stl': '.stl', 'model/vnd.usdz+zip': '.usdz', 'model/3mf': '.3mf',
+  'application/zip': '.zip', 'image/png': '.png', 'image/jpeg': '.jpg',
+};
 
 function jobsFromLocation() {
   return window.location.pathname === '/jobs'
@@ -338,6 +343,10 @@ export function App() {
     || assetFilters.origin !== 'all' || assetFilters.allVersions === true;
   const showLibraryFilters = assets.length > 0 || hasActiveAssetFilters;
   const quadArtifact = quadTopologyArtifact(selectedAsset);
+  const cloudExport = selectedAsset?.artifacts.find(artifact => artifact.kind === 'cloud_export');
+  const cloudExportFormat = selectedAsset?.metadata.output_format;
+  const cloudExportLabel = cloudExportFormat === 'gltf' ? 'glTF' : String(cloudExportFormat ?? '').toUpperCase();
+  const isFbx = selectedAsset?.mime_type === 'application/vnd.autodesk.fbx';
   const quadriflowBackend = runtime?.quadriflow_backend;
   const [installingBackend, setInstallingBackend] = useState(false);
   const isRunning = isActiveJob(job);
@@ -346,7 +355,7 @@ export function App() {
   const selectedPendingJob = pendingSelection ? recentJobs.find(saved => saved.id === pendingSelection.id) ?? pendingSelection : null;
   const retopologyAssetId = inspector === 'mesh.retopology' && !settingsSection
     && connection === 'connected' && !isRunning && !pendingGenerationJobs.some(saved => localGenerations.current.has(saved.id))
-    && validQuadTarget && selectedAsset?.kind === 'mesh' ? selectedAsset.id : null;
+    && validQuadTarget && selectedAsset?.mime_type === 'model/gltf-binary' ? selectedAsset.id : null;
   const { checking: checkingRetopology, report: retopologyCheck } = useRetopologyPreflight(api, retopologyAssetId, requestedQuads);
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
   if (generationSource) referenceNames.set(generationSource.id, generationSource.name);
@@ -1200,7 +1209,7 @@ export function App() {
   }
 
   async function runMeshOperation(operation: MeshOperationId, parameters: Record<string, number | boolean | string> = {}) {
-    if (!selectedAsset || selectedAsset.kind !== 'mesh' || (operation === 'mesh.retopology' && !retopologyCheck)) return;
+    if (!selectedAsset || selectedAsset.mime_type !== 'model/gltf-binary' || (operation === 'mesh.retopology' && !retopologyCheck)) return;
     invalidateHistoryRequests();
     setBusy(true);
     setReportJob(null);
@@ -1295,7 +1304,10 @@ export function App() {
 
   function downloadResult(artifact?: Artifact) {
     if (!selectedAsset) return;
-    const filename = artifact ? `${selectedAsset.name.replace(/\.[^.]+$/, '')}-quads.obj` : selectedAsset.name;
+    const stem = selectedAsset.name.replace(/\.[^.]+$/, '');
+    const filename = !artifact ? selectedAsset.name : artifact.kind === 'cloud_export'
+      ? `${stem}${artifact.mime_type === 'model/gltf-binary' ? '-export' : ''}${artifactExtensions[artifact.mime_type] ?? ''}`
+      : `${stem}-quads.obj`;
     return downloadBlob(() => artifact ? api.downloadArtifact(artifact) : api.artifact(selectedAsset), () => filename, filename);
   }
 
@@ -1322,8 +1334,7 @@ export function App() {
       notify('error', 'Enter a stored artifact ID starting with artifact_.');
       return;
     }
-    const extensions: Record<string, string> = { 'model/gltf-binary': '.glb', 'model/obj': '.obj', 'image/png': '.png', 'image/jpeg': '.jpg' };
-    return downloadBlob(() => api.downloadArtifactById(id), blob => id + (extensions[blob.type] ?? ''), id);
+    return downloadBlob(() => api.downloadArtifactById(id), blob => id + (artifactExtensions[blob.type] ?? ''), id);
   }
 
   function requestStop(target: Job, trigger: HTMLButtonElement) {
@@ -1397,7 +1408,7 @@ export function App() {
   const triangleInputMax = triangleCount ? Math.min(10_000_000, triangleCount - 1) : 10_000_000;
   const triangleSliderMax = Math.max(2, triangleCount ? triangleInputMax : 20_000);
   const validTriangleLimit = Number.isInteger(targetTriangles) && targetTriangles >= 1 && targetTriangles <= triangleInputMax;
-  const canSimplify = selectedAsset?.kind === 'mesh' && validTriangleLimit && validMaxError
+  const canSimplify = selectedAsset?.mime_type === 'model/gltf-binary' && validTriangleLimit && validMaxError
     && operations.some(operation => operation.id === 'mesh.simplify' && operation.implemented);
   const canGenerate = selectedGenerationProfile?.ready === true
     && (cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
@@ -1406,7 +1417,7 @@ export function App() {
     : Boolean(selectedAsset?.source_asset_id || selectedAsset?.model?.generated);
   const activeView: AssetComparisonSide = isComparingResult ? 'result' : 'source';
   const openInspector = inspector;
-  const hasSelectedMesh = selectedAsset?.kind === 'mesh';
+  const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
   const comparisonResult = previewComparison
     ? assets.find(asset => asset.id === previewComparison.resultAssetId)
     : null;
@@ -1982,9 +1993,10 @@ export function App() {
                 </div>}
                 {selectedAsset && (
                   <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-t bg-card px-3 py-2 text-xs tabular-nums">
-                    <div className="flex items-center gap-2 text-muted-foreground"><Badge variant="outline">{selectedAsset.kind === 'mesh' ? 'GLB' : selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPG'}</Badge><div><span>{formatSize(selectedAsset.byte_size)} · {selectedAsset.kind === 'mesh' ? `${Number(selectedAsset.metadata.mesh_count ?? 0)} mesh${Number(selectedAsset.metadata.mesh_count ?? 0) === 1 ? '' : 'es'}` : 'Reference image'}</span></div></div>
+                    <div className="flex items-center gap-2 text-muted-foreground"><Badge variant="outline">{isFbx ? 'FBX' : selectedAsset.kind === 'mesh' ? 'GLB' : selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPG'}</Badge><div><span>{formatSize(selectedAsset.byte_size)}{!isFbx && ` · ${selectedAsset.kind === 'mesh' ? `${Number(selectedAsset.metadata.mesh_count ?? 0)} mesh${Number(selectedAsset.metadata.mesh_count ?? 0) === 1 ? '' : 'es'}` : 'Reference image'}`}</span></div></div>
                     <Separator orientation="vertical" className="ml-auto hidden h-4 sm:block" />
-                    {selectedAsset.kind === 'mesh' ? <><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Triangles</span><strong>{triangleCount.toLocaleString()}</strong></div><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Materials</span><strong>{Number(selectedAsset.metadata.material_count ?? 0)}</strong></div></> : <div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Input</span><strong>{selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPEG'}</strong></div>}
+                    {hasSelectedMesh && <><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Triangles</span><strong>{triangleCount.toLocaleString()}</strong></div><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Materials</span><strong>{Number(selectedAsset.metadata.material_count ?? 0)}</strong></div></>}
+                    {selectedAsset.kind === 'image' && <div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Input</span><strong>{selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPEG'}</strong></div>}
                     <div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium">
                       <span>{selectedAsset.model_version ? `Version ${selectedAsset.model_version}` : 'Version'}</span><strong>{selectedAsset.model
                         ? selectedAsset.id === selectedAsset.model.current_asset_id ? 'Current' : 'Historical'
@@ -2034,15 +2046,16 @@ export function App() {
                   </ScrollArea>
                 </Disclosure>
               )}
-                {hasSelectedMesh && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t bg-card px-3 py-2" role="group" aria-label="File actions">
+                {selectedAsset.kind === 'mesh' && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t bg-card px-3 py-2" role="group" aria-label="File actions">
                   {selectedAsset.model && <div className="mr-auto">
                     <ModelVersionHistory key={selectedAsset.model.id} api={api} model={selectedAsset.model} viewingId={selectedAsset.id}
                       disabled={connection !== 'connected' || busy || comparisonLoadingSide !== null}
                       operationLabel={studioOperationLabel} onView={showModelVersion} />
                   </div>}
                   {quadArtifact && <Button variant="secondary" size="sm" title="Editable quad topology without textures or UVs" disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(quadArtifact)}>Quad OBJ</Button>}
-                  <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />
-                  <Button variant={exportIsPrimary ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary || undefined} title="Export GLB" aria-label="Export selected GLB" disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult()}><DownloadSimpleIcon aria-hidden="true" /> Export GLB</Button>
+                  {hasSelectedMesh && <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />}
+                  <Button variant={exportIsPrimary && !cloudExport ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary && !cloudExport || undefined} aria-label={`Export selected ${isFbx ? 'FBX' : 'GLB'}`} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult()}><DownloadSimpleIcon aria-hidden="true" /> Export {isFbx ? 'FBX' : 'GLB'}</Button>
+                  {cloudExport && <Button variant={exportIsPrimary ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary || undefined} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(cloudExport)}><DownloadSimpleIcon aria-hidden="true" /> Export {cloudExportLabel}{cloudExport.mime_type === 'application/zip' && ' (ZIP)'}</Button>}
                 </div>}
                 {selectedAsset.kind === 'image' && <div className="flex shrink-0 justify-end border-t bg-card px-3 py-2">
                   <Button variant="secondary" size="sm" disabled={downloading || connection !== 'connected'} onClick={() => void downloadResult()}>

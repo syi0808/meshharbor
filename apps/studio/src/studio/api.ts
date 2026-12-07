@@ -853,8 +853,8 @@ export class MeshHarborApi {
   }
 
   artifact(asset: Asset, signal?: AbortSignal): Promise<Blob> {
-    // Quad OBJ is an editing artifact, never an image or GLB preview fallback.
-    const candidates = asset.artifacts.filter((entry) => entry.kind !== 'quad_topology' && entry.kind !== 'quad_obj');
+    // Editable exports are not substitutes for the stored preview artifact.
+    const candidates = asset.artifacts.filter((entry) => !['quad_topology', 'quad_obj', 'cloud_export'].includes(entry.kind));
     const artifact = candidates.find((entry) => entry.mime_type === asset.mime_type)
       ?? candidates.find((entry) => entry.kind === 'source') ?? candidates[0];
     if (!artifact) throw new Error('This asset has no downloadable artifact.');

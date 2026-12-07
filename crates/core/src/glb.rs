@@ -669,6 +669,24 @@ pub fn inspect_asset(filename: &str, bytes: &[u8]) -> Result<AssetDescriptor, Co
     )))
 }
 
+pub(crate) fn inspect_generated_fbx(bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
+    validate_asset_size(bytes.len())?;
+    let binary = bytes.len() > 27 && bytes.starts_with(b"Kaydara FBX Binary  \0\x1a\0");
+    let header = &bytes[..bytes.len().min(4096)];
+    let ascii = header.starts_with(b"; FBX")
+        && header.windows(18).any(|part| part == b"FBXHeaderExtension");
+    if !binary && !ascii {
+        return Err(CoreError::InvalidInput(
+            "The provider did not return a valid FBX file.".into(),
+        ));
+    }
+    Ok(AssetDescriptor {
+        kind: AssetKind::Mesh,
+        mime_type: "application/vnd.autodesk.fbx",
+        metadata: json!({ "format": "fbx" }),
+    })
+}
+
 fn inspect_glb(bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
     let glb = GlbFile::parse(bytes)?;
     let accessors = array(&glb.document, "accessors");

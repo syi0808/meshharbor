@@ -164,7 +164,7 @@ impl OperationCore {
             .store
             .get_asset(asset_id)?
             .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-        if source.kind != crate::AssetKind::Mesh {
+        if source.mime_type != "model/gltf-binary" {
             return Err(CoreError::InvalidInput(
                 "Simplification requires a GLB mesh asset.".into(),
             ));
@@ -193,7 +193,7 @@ impl OperationCore {
             .store
             .get_asset(asset_id)?
             .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-        if source.kind != crate::AssetKind::Mesh {
+        if source.mime_type != "model/gltf-binary" {
             return Err(CoreError::InvalidInput(
                 "Mesh processing requires a GLB mesh asset.".into(),
             ));
@@ -460,22 +460,31 @@ impl OperationCore {
     }
 
     /// Validate and save a generation result produced by the engine's hosted backends.
-    pub fn commit_generated_glb_for_job(
+    pub fn commit_cloud_generation_for_job(
         &self,
         job_id: &str,
         name: &str,
         bytes: &[u8],
         source_asset_id: Option<&str>,
         mut metadata: Value,
+        artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
         let execution = JobExecution::for_job(&self.store, job_id);
         execution.stage("validate_output")?;
-        let descriptor = crate::generation::validate_generated_glb(bytes)?;
+        let descriptor = if name.ends_with(".fbx") {
+            crate::glb::inspect_generated_fbx(bytes)?
+        } else {
+            crate::generation::validate_generated_glb(bytes)?
+        };
         metadata["validation"] = json!(descriptor.metadata);
         execution.stage("save_model")?;
         execution.begin_commit()?;
-        self.store
-            .import_generated_asset(name, bytes, source_asset_id, metadata)
+        self.store.import_hosted_generation(
+            (name, bytes, descriptor),
+            source_asset_id,
+            metadata,
+            artifacts,
+        )
     }
 
     pub fn generate_image(
@@ -971,7 +980,12 @@ fn mesh_source_artifact(source: &Asset) -> CoreResult<&crate::Artifact> {
         .artifacts
         .iter()
         .find(|artifact| artifact.kind == "source")
-        .or_else(|| source.artifacts.first())
+        .or_else(|| {
+            source
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.kind != "cloud_export")
+        })
         .ok_or_else(|| {
             CoreError::NotFound(format!("Asset '{}' has no stored artifact.", source.id))
         })

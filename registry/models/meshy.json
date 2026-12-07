@@ -8,13 +8,13 @@
     "https://docs.meshy.ai/en/api/deprecations"
   ],
   "models": [
-    {"backend":"meshy-75","version":"meshy-7.5","title":"Meshy 7.5","input_modes":["image","text"]},
-    {"backend":"meshy-71","version":"meshy-7.1","title":"Meshy 7.1","input_modes":["image","text"]},
-    {"backend":"meshy-6","version":"meshy-6","title":"Meshy 6","input_modes":["image","text"]},
-    {"backend":"meshy-6-lite","version":"meshy-6-lite","title":"Meshy 6 Lite","input_modes":["image","text"]},
-    {"backend":"meshy-t25","version":"meshy-t2.5","title":"Meshy T2.5","input_modes":["image","text"]},
-    {"backend":"meshy-t2","version":"meshy-t2","title":"Meshy T2","input_modes":["image","text"]},
-    {"backend":"meshy-7","version":"meshy-7","title":"Meshy 7 (legacy)","input_modes":["image"],"retire_at_unix":1798675200}
+    {"backend":"meshy-75","version":"meshy-7.5","title":"Meshy 7.5","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-71","version":"meshy-7.1","title":"Meshy 7.1","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-6","version":"meshy-6","title":"Meshy 6","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-6-lite","version":"meshy-6-lite","title":"Meshy 6 Lite","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-t25","version":"meshy-t2.5","title":"Meshy T2.5","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-t2","version":"meshy-t2","title":"Meshy T2","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-7","version":"meshy-7","title":"Meshy 7 (legacy)","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image"],"retire_at_unix":1798675200}
   ],
   "options": [
     {"id":"should_texture","label":"Generate textures","section":"Output","kind":"boolean","default":true},

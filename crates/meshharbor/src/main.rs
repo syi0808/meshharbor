@@ -2009,7 +2009,7 @@ async fn start_mesh_operation_job(
         .store()
         .get_asset(asset_id)?
         .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-    if source.kind != meshharbor_core::AssetKind::Mesh {
+    if source.mime_type != "model/gltf-binary" {
         return Err(CoreError::InvalidInput(
             "Mesh processing requires a previously imported GLB mesh asset.".into(),
         ));
