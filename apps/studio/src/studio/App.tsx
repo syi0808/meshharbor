@@ -50,6 +50,7 @@ import { ModelPreview } from './ModelPreview';
 import { BlenderExport } from './BlenderExport';
 import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
+import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
 import { JOB_PAGE_SIZE, generationJobName, jobStage, mergeJobRecords } from './job-activity';
@@ -66,7 +67,7 @@ import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
-import type { Artifact, Asset, AssetKind, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
+import type { Artifact, Asset, AssetKind, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
 
 type Connection = 'disconnected' | 'connecting' | 'connected';
 type AssetOriginFilter = 'all' | 'original' | 'derived';
@@ -1278,18 +1279,19 @@ export function App() {
     ));
   }
 
-  async function downloadBlob(load: () => Promise<Blob>, fileName: (blob: Blob) => string, label: string) {
+  async function downloadBlob(load: () => Promise<Blob | { blob: Blob; filename: string }>, fileName: (blob: Blob) => string, label: string) {
     if (downloadInFlight.current || connection !== 'connected') return;
     downloadInFlight.current = true;
     exportStartedAt.current = Date.now();
     setDownloading(true);
     const startNotice = window.setTimeout(() => notify('info', 'Preparing export.', label), 500);
     try {
-      const blob = await load();
+      const result = await load();
+      const { blob, filename } = result instanceof Blob ? { blob: result, filename: fileName(result) } : result;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = fileName(blob);
+      anchor.download = filename;
       anchor.click();
       notify('success', `Export started: ${anchor.download}`);
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -1309,6 +1311,11 @@ export function App() {
       ? `${stem}${artifact.mime_type === 'model/gltf-binary' ? '-export' : ''}${artifactExtensions[artifact.mime_type] ?? ''}`
       : `${stem}-quads.obj`;
     return downloadBlob(() => artifact ? api.downloadArtifact(artifact) : api.artifact(selectedAsset), () => filename, filename);
+  }
+
+  function convertAsset(format: ModelFormat) {
+    if (!selectedAsset) return;
+    return downloadBlob(() => api.exportModel(selectedAsset.id, format), () => selectedAsset.name, selectedAsset.name);
   }
 
   async function openStoredAsset(id: string) {
@@ -2054,6 +2061,7 @@ export function App() {
                   </div>}
                   {quadArtifact && <Button variant="secondary" size="sm" title="Editable quad topology without textures or UVs" disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(quadArtifact)}>Quad OBJ</Button>}
                   {hasSelectedMesh && <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />}
+                  <AssetFormatExport key={selectedAsset.id} original={isFbx ? 'fbx' : 'glb'} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onExport={format => void convertAsset(format)} />
                   <Button variant={exportIsPrimary && !cloudExport ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary && !cloudExport || undefined} aria-label={`Export selected ${isFbx ? 'FBX' : 'GLB'}`} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult()}><DownloadSimpleIcon aria-hidden="true" /> Export {isFbx ? 'FBX' : 'GLB'}</Button>
                   {cloudExport && <Button variant={exportIsPrimary ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary || undefined} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(cloudExport)}><DownloadSimpleIcon aria-hidden="true" /> Export {cloudExportLabel}{cloudExport.mime_type === 'application/zip' && ' (ZIP)'}</Button>}
                 </div>}

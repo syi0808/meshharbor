@@ -135,6 +135,8 @@ export interface GenerationModel extends GenerationProfile {
   cloud?: CloudModel;
 }
 
+export type ModelFormat = 'glb' | 'gltf' | 'fbx' | 'obj' | 'stl' | 'usdz' | '3mf';
+
 export interface CloudModel {
   provider: 'tripo' | 'meshy';
   backend_id: string;
@@ -142,7 +144,7 @@ export interface CloudModel {
   title: string;
   input_modes?: GenerationInputMode[];
   prompt_max_chars: number;
-  output_formats?: Array<'glb' | 'gltf' | 'fbx' | 'obj' | 'stl' | 'usdz' | '3mf'>;
+  output_formats?: ModelFormat[];
   parameters?: Partial<Record<GenerationInputMode, GenerationParameter[]>>;
   connected: boolean;
 }
