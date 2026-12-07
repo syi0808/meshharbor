@@ -3,19 +3,19 @@
 [![Elastic License 2.0 for first-party code](https://img.shields.io/badge/first--party%20license-ELv2-blue)](LICENSE)
 [![Build and Studio smoke](https://github.com/syi0808/meshharbor/actions/workflows/embedded-studio-package-smoke.yml/badge.svg)](https://github.com/syi0808/meshharbor/actions/workflows/embedded-studio-package-smoke.yml)
 
-**Generate 3D assets locally with open-weight models.**
+**A local-first workspace for 3D assets.**
 
-MeshHarbor is a local-first alternative to [Tripo](https://www.tripo3d.ai/) and [Meshy](https://www.meshy.ai/) for 3D asset generation. After you set up a runtime and download its weights, generation runs on your hardware instead of sending inputs to a hosted service.
+MeshHarbor keeps imported and generated GLBs in the same local inventory. You don't need a generation runtime to work with existing assets.
 
-- **Generate with local models.** Studio manages installation for Pixal3D, TRELLIS.2, and TripoSG from images, or TRELLIS Text Large from prompts, on Apple Silicon (MLX) and Linux with NVIDIA (CUDA).
 - **Refine and export GLBs.** Inspect, simplify, clean, or compress meshes. Compare revisions, download them, or send them to an open Blender scene without overwriting the original. Supported textured meshes can get a new UV atlas with a same-mesh rebake.
+- **Generate with local models.** Studio manages installation for Pixal3D, TRELLIS.2, and TripoSG from images, or TRELLIS Text Large from prompts, on Apple Silicon (MLX) and Linux with NVIDIA (CUDA).
 - **Work in Studio or automate locally.** Use the browser workbench, CLI, loopback REST API, or stdio MCP through the same Rust engine.
 
 ![MeshHarbor Studio with the generation panel open and the Surveyor rover in the 3D viewport](docs/images/studio-workbench.png)
 
 *The Studio generation screen with an imported example GLB.*
 
-**Status:** Early source build, not feature parity with hosted services. No official installer, binary release, or bundled model weights. Some checkpoints require gated access and have separate usage terms. Mesh editing needs no Python or model setup. Generic high-to-low baking is not available. Experimental QuadriFlow retopology is available in an [opt-in linked build](docs/retopology-candidate.md#linked-development-build).
+**Status:** Early source build. No official installer, binary release, or bundled model weights. Some checkpoints require gated access and have separate usage terms. Generic high-to-low baking is not available. Experimental QuadriFlow retopology is available in an [opt-in linked build](docs/retopology-candidate.md#linked-development-build).
 
 ## Quick start
 
@@ -35,8 +35,8 @@ cargo run --locked --bin meshharbor -- serve --listen 127.0.0.1:7432
 
 Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do not expose it through a public proxy.
 
-- **Generate a model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
-- **Try Studio without a model download:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
+- **Open and refine a GLB:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
+- **Generate with a local model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
 
 For the CLI, run `cargo run --locked --bin meshharbor -- --help`.
 
