@@ -17,7 +17,7 @@ use huggingface_status::HuggingFaceStatuses;
 use job_scheduler::JobScheduler;
 use meshharbor_core::{
     CoreError, GenerationInput, GenerationOptions, MAX_ASSET_BYTES, MODEL_GENERATION_OPERATION,
-    OperationCore, Pixal3dProfile, RuntimeDoctor, RuntimeJobKind,
+    OperationCore, Pixal3dProfile, RuntimeJobKind,
 };
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -36,6 +36,7 @@ include!(concat!(env!("OUT_DIR"), "/studio_assets.rs"));
 mod actions;
 mod blender_bridge;
 mod browser_login;
+mod cloud_generation;
 mod data_dir_lock;
 mod engine_client;
 mod huggingface_status;
@@ -933,6 +934,12 @@ fn api_router_with_statuses(
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/runtime", get(api_runtime))
         .route(
+            "/api/v1/connections/cloud/{provider}",
+            post(cloud_generation::connect)
+                .delete(cloud_generation::disconnect)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/v1/runtime/environment/setup",
             post(api_start_model_environment).layer(DefaultBodyLimit::max(1024)),
         )
@@ -1127,6 +1134,7 @@ async fn authenticate(State(token): State<String>, request: Request, next: Next)
         && (origin_matches_host
             || (safe_read && request.headers().get(header::ORIGIN).is_none() && same_origin_fetch));
     let dashboard_only = path == "/api/v1/blender/install"
+        || path.starts_with("/api/v1/connections/cloud/")
         || (request.method() == Method::POST
             && path.starts_with("/api/v1/connections/huggingface/")
             && path.split('/').count() == 6);
@@ -1243,7 +1251,13 @@ async fn api_runtime(
 ) -> impl IntoResponse {
     let mut runtime = state.core.runtime_doctor();
     statuses.decorate(&mut runtime);
-    ([(header::CACHE_CONTROL, "no-store")], Json(runtime))
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(cloud_generation::RuntimeReport::new(
+            runtime,
+            state.core.store().root(),
+        )),
+    )
 }
 
 async fn api_runtime_jobs(
@@ -1391,7 +1405,7 @@ async fn api_disconnect_huggingface(
     Extension(statuses): Extension<HuggingFaceStatuses>,
     Path(scope): Path<actions::AccountScope>,
     Json(confirmation): Json<RuntimeRemovalConfirmation>,
-) -> Result<Json<RuntimeDoctor>, ApiError> {
+) -> Result<Json<cloud_generation::RuntimeReport>, ApiError> {
     let profile = Pixal3dProfile::from(scope);
     remove_runtime_files(state.core, confirmation, statuses.clone(), move |core| {
         profile.disconnect_huggingface(core.store().root())?;
@@ -1406,7 +1420,7 @@ async fn api_remove_model_files(
     Extension(statuses): Extension<HuggingFaceStatuses>,
     Path(backend): Path<String>,
     Json(confirmation): Json<RuntimeRemovalConfirmation>,
-) -> Result<Json<RuntimeDoctor>, ApiError> {
+) -> Result<Json<cloud_generation::RuntimeReport>, ApiError> {
     remove_runtime_files(state.core, confirmation, statuses, move |core| {
         core.remove_model_files(&backend)
     })
@@ -1418,7 +1432,7 @@ async fn remove_runtime_files(
     confirmation: RuntimeRemovalConfirmation,
     statuses: HuggingFaceStatuses,
     remove: impl FnOnce(&OperationCore) -> Result<(), CoreError> + Send + 'static,
-) -> Result<Json<RuntimeDoctor>, ApiError> {
+) -> Result<Json<cloud_generation::RuntimeReport>, ApiError> {
     if !confirmation.confirmed {
         return Err(CoreError::InvalidInput(
             "Confirm removal before changing local runtime files.".into(),
@@ -1431,7 +1445,7 @@ async fn remove_runtime_files(
         remove(&core)?;
         let mut runtime = core.runtime_doctor();
         statuses.decorate(&mut runtime);
-        Ok::<_, CoreError>(runtime)
+        Ok::<_, CoreError>(cloud_generation::RuntimeReport::new(runtime, root))
     })
     .await
     .map_err(|_| {
@@ -1495,7 +1509,17 @@ async fn api_start_catalog_install(
 async fn api_operations(
     State(state): State<AppState>,
 ) -> Json<Vec<meshharbor_core::OperationDescriptor>> {
-    Json(state.core.list_operations())
+    let mut operations = state.core.list_operations();
+    if let Some(generation) = operations
+        .iter_mut()
+        .find(|operation| operation.id == MODEL_GENERATION_OPERATION)
+    {
+        generation.implemented |=
+            cloud_generation::Provider::any_connected(state.core.store().root());
+        generation.summary =
+            "Generate a GLB with a ready local model or a connected cloud provider.".into();
+    }
+    Json(operations)
 }
 async fn api_list_asset_page(
     State(state): State<AppState>,
@@ -1687,6 +1711,16 @@ async fn api_retry_job(
         return Err(
             CoreError::Conflict("Only failed or stopped jobs can be retried.".into()).into(),
         );
+    }
+    if saved.operation == MODEL_GENERATION_OPERATION
+        && saved.parameters["backend_id"]
+            .as_str()
+            .and_then(cloud_generation::Provider::for_backend)
+            .is_some()
+    {
+        return Err(CoreError::Conflict(
+            "Cloud jobs are not resubmitted. Check the provider's task before starting a new generation.".into(),
+        ).into());
     }
     let kind = match saved.operation.as_str() {
         "runtime.environment.setup" => Some(RuntimeJobKind::EnvironmentSetup),
@@ -2015,9 +2049,16 @@ async fn start_generation_job(
     input: GenerationInput,
     options: GenerationOptions,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    core.check_model_generation(&input, &options)?;
-
-    let mut parameters = serde_json::to_value(&options)?;
+    let provider = cloud_generation::Provider::for_backend(&options.backend_id);
+    let cloud = provider
+        .map(|provider| provider.prepare(&core, &input, &options))
+        .transpose()?;
+    let mut parameters = if let Some(provider) = provider {
+        json!({"backend_id": options.backend_id, "provider": provider})
+    } else {
+        core.check_model_generation(&input, &options)?;
+        serde_json::to_value(&options)?
+    };
     if meshharbor_core::is_lato2_backend(&options.backend_id)
         && let Some(parameters) = parameters.as_object_mut()
     {
@@ -2037,6 +2078,10 @@ async fn start_generation_job(
         let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
             return;
         };
+        if let Some(cloud) = cloud {
+            finish_job(&core, &job_id, Ok(cloud.run(&core, &job_id, &input).await));
+            return;
+        }
 
         let worker_core = core.clone();
         let worker_data_dir = core.store().root().to_path_buf();
@@ -2627,8 +2672,9 @@ fn decode_base64_with_limit(encoded: &str, max_decoded_bytes: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meshharbor_core::RuntimeDoctor;
 
-    fn minimal_png() -> Vec<u8> {
+    pub(super) fn minimal_png() -> Vec<u8> {
         vec![
             0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
@@ -4623,7 +4669,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn minimal_triangle_glb() -> Vec<u8> {
+    pub(super) fn minimal_triangle_glb() -> Vec<u8> {
         planar_patch_glb(false)
     }
 

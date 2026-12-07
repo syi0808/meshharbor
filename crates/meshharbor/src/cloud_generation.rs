@@ -1,0 +1,1039 @@
+//! Official hosted generation adapters. Only the engine handles credentials and signed URLs.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use axum::{
+    Json,
+    extract::{Path as RoutePath, State},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use meshharbor_core::{
+    Asset, AssetKind, CoreError, CoreResult, GenerationInput, GenerationOptions, MAX_ASSET_BYTES,
+    MAX_IMAGE_BYTES, MODEL_GENERATION_OPERATION, OperationCore, RuntimeDoctor, Store,
+};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header, multipart, redirect};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::{Instant, sleep, timeout_at};
+
+use crate::{ApiError, AppState};
+
+const MAX_KEY_BYTES: usize = 512;
+const MAX_API_BYTES: usize = 256 * 1024;
+const POLL_LIMIT: Duration = Duration::from_secs(60 * 60);
+pub(crate) const CREDENTIALS_DIR: &str = "cloud-connections";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Provider {
+    Tripo,
+    Meshy,
+}
+
+impl Provider {
+    const ALL: [Self; 2] = [Self::Tripo, Self::Meshy];
+
+    pub(crate) fn for_backend(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.backend() == id)
+    }
+
+    pub(crate) fn any_connected(root: &Path) -> bool {
+        Self::ALL
+            .into_iter()
+            .any(|provider| provider.model_status(root).connected)
+    }
+
+    fn backend(self) -> &'static str {
+        match self {
+            Self::Tripo => "tripo-h31",
+            Self::Meshy => "meshy-75",
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::Tripo => "v3.1-20260211",
+            Self::Meshy => "meshy-7.5",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tripo => "Tripo",
+            Self::Meshy => "Meshy",
+        }
+    }
+
+    fn from_path(path: &str) -> CoreResult<Self> {
+        match path {
+            "tripo" => Ok(Self::Tripo),
+            "meshy" => Ok(Self::Meshy),
+            _ => Err(CoreError::NotFound("Unknown cloud provider.".into())),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Tripo => "Tripo H3.1",
+            Self::Meshy => "Meshy 7.5",
+        }
+    }
+
+    fn prompt_limit(self) -> usize {
+        match self {
+            Self::Tripo => 1024,
+            Self::Meshy => 800,
+        }
+    }
+
+    fn base(self) -> &'static str {
+        match self {
+            Self::Tripo => "https://openapi.tripo3d.com/v3",
+            Self::Meshy => "https://api.meshy.ai/openapi/v2",
+        }
+    }
+
+    fn key_path(self, root: &Path) -> PathBuf {
+        let file = match self {
+            Self::Tripo => "tripo.key",
+            Self::Meshy => "meshy.key",
+        };
+        root.join(CREDENTIALS_DIR).join(file)
+    }
+
+    fn model_status(self, root: &Path) -> CloudModel {
+        CloudModel {
+            provider: self,
+            backend_id: self.backend(),
+            title: self.title(),
+            prompt_max_chars: self.prompt_limit(),
+            connected: matches!(self.read_key(root), Ok(Some(_))),
+        }
+    }
+
+    fn error(self, detail: &str) -> CoreError {
+        CoreError::OperationUnavailable(format!("{}: {detail}", self.name()))
+    }
+
+    fn read_key(self, root: &Path) -> CoreResult<Option<header::HeaderValue>> {
+        let file = match File::open(self.key_path(root)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut key = String::new();
+        file.take(MAX_KEY_BYTES as u64 + 1)
+            .read_to_string(&mut key)?;
+        api_key(&key).map(Some)
+    }
+
+    fn save_key(self, root: &Path, key: &str) -> CoreResult<()> {
+        let path = self.key_path(root);
+        let parent = path
+            .parent()
+            .expect("provider keys have a parent directory");
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(key.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    fn remove_key(self, root: &Path) -> CoreResult<()> {
+        match fs::remove_file(self.key_path(root)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn prepare(
+        self,
+        core: &OperationCore,
+        input: &GenerationInput,
+        options: &GenerationOptions,
+    ) -> CoreResult<CloudClient> {
+        let defaults = GenerationOptions {
+            backend_id: self.backend().into(),
+            ..GenerationOptions::default()
+        };
+        if serde_json::to_value(options)? != serde_json::to_value(defaults)? {
+            return Err(CoreError::InvalidInput(
+                "This cloud model only accepts a single reference image or prompt and uses the provider's generation settings.".into(),
+            ));
+        }
+        match input {
+            GenerationInput::Text { prompt }
+                if prompt.trim().is_empty()
+                    || prompt.contains('\0')
+                    || prompt.trim().chars().count() > self.prompt_limit() =>
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "{} prompts must contain 1–{} characters and no NUL.",
+                    self.name(),
+                    self.prompt_limit()
+                )));
+            }
+            GenerationInput::Image { asset_id } => {
+                reference_asset(core.store(), asset_id)?;
+            }
+            GenerationInput::Text { .. } => {}
+        }
+        let key = self.read_key(core.store().root())?.ok_or_else(|| {
+            self.error("Connect an API key in Studio → Settings → Connections first.")
+        })?;
+        CloudClient::new(self, key)
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct CloudModel {
+    provider: Provider,
+    backend_id: &'static str,
+    title: &'static str,
+    prompt_max_chars: usize,
+    connected: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct RuntimeReport {
+    #[serde(flatten)]
+    runtime: RuntimeDoctor,
+    cloud_models: [CloudModel; 2],
+}
+
+impl RuntimeReport {
+    pub(crate) fn new(mut runtime: RuntimeDoctor, root: &Path) -> Self {
+        let cloud_models = Provider::ALL.map(|provider| provider.model_status(root));
+        if cloud_models.iter().any(|model| model.connected)
+            && !runtime
+                .operations
+                .iter()
+                .any(|operation| operation == MODEL_GENERATION_OPERATION)
+        {
+            runtime.operations.push(MODEL_GENERATION_OPERATION.into());
+        }
+        Self {
+            runtime,
+            cloud_models,
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Connect {
+    api_key: String,
+}
+
+pub(crate) async fn connect(
+    State(state): State<AppState>,
+    RoutePath(provider): RoutePath<String>,
+    Json(body): Json<Connect>,
+) -> Result<Json<CloudModel>, ApiError> {
+    let provider = Provider::from_path(&provider)?;
+    let key = body.api_key.trim();
+    let client = CloudClient::new(provider, api_key(key)?)?;
+    client.verify_key().await?;
+    let root = state.core.store().root();
+    provider.save_key(root, key)?;
+    Ok(Json(provider.model_status(root)))
+}
+
+pub(crate) async fn disconnect(
+    State(state): State<AppState>,
+    RoutePath(provider): RoutePath<String>,
+) -> Result<Json<CloudModel>, ApiError> {
+    let provider = Provider::from_path(&provider)?;
+    let root = state.core.store().root();
+    provider.remove_key(root)?;
+    Ok(Json(provider.model_status(root)))
+}
+
+fn api_key(key: &str) -> CoreResult<header::HeaderValue> {
+    let invalid = || CoreError::InvalidInput("Enter a valid provider API key.".into());
+    if key.is_empty()
+        || key.len() > MAX_KEY_BYTES
+        || !key.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(invalid());
+    }
+    let mut authorization =
+        header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| invalid())?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+fn reference_asset(store: &Store, id: &str) -> CoreResult<Asset> {
+    let asset = store
+        .get_asset(id)?
+        .ok_or_else(|| CoreError::NotFound("Generation reference was not found.".into()))?;
+    if asset.kind != AssetKind::Image {
+        return Err(CoreError::InvalidInput(
+            "Select an imported PNG or JPEG reference.".into(),
+        ));
+    }
+    Ok(asset)
+}
+
+pub(crate) struct CloudClient {
+    provider: Provider,
+    client: Client,
+    authorization: header::HeaderValue,
+    base: String,
+    #[cfg(test)]
+    mock_origin: Option<String>,
+}
+
+enum RemoteState {
+    Pending,
+    Complete(Url),
+}
+
+impl CloudClient {
+    fn new(provider: Provider, authorization: header::HeaderValue) -> CoreResult<Self> {
+        let client = Client::builder()
+            .redirect(redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| provider.error("Could not initialize HTTPS."))?;
+        Ok(Self {
+            provider,
+            client,
+            authorization,
+            base: provider.base().into(),
+            #[cfg(test)]
+            mock_origin: None,
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.base))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+    }
+
+    async fn verify_key(&self) -> CoreResult<()> {
+        let path = match self.provider {
+            Provider::Tripo => "/account/balance",
+            Provider::Meshy => "/balance",
+        };
+        let response = self.send(self.request(reqwest::Method::GET, path)).await?;
+        if self
+            .json(response)
+            .await?
+            .get("balance")
+            .and_then(Value::as_f64)
+            .is_none()
+        {
+            return Err(self
+                .provider
+                .error("API key verification returned no balance."));
+        }
+        Ok(())
+    }
+
+    async fn send(&self, request: RequestBuilder) -> CoreResult<Response> {
+        let response = request
+            .send()
+            .await
+            .map_err(|_| self.provider.error("Connection failed or timed out."))?;
+        if !response.status().is_success() {
+            return Err(self.status_error(response.status()));
+        }
+        Ok(response)
+    }
+
+    fn status_error(&self, status: StatusCode) -> CoreError {
+        self.provider.error(match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                "Access denied. Check your API key and account permissions."
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                "Insufficient credits or API access. Check your account."
+            }
+            StatusCode::TOO_MANY_REQUESTS => "Rate or pending-task limit reached.",
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                "The provider rejected the generation settings or input."
+            }
+            StatusCode::NOT_FOUND => "The requested resource was not found or has expired.",
+            _ => {
+                return self
+                    .provider
+                    .error(&format!("Request failed (HTTP {status})."));
+            }
+        })
+    }
+
+    async fn json(&self, mut response: Response) -> CoreResult<Value> {
+        // Meshy includes the submitted input in its task object, including our image data URI.
+        let limit = match self.provider {
+            Provider::Tripo => MAX_API_BYTES,
+            Provider::Meshy => MAX_API_BYTES + MAX_IMAGE_BYTES.div_ceil(3) * 4,
+        };
+        let bytes = self.read_response(&mut response, limit).await?;
+        let payload: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| self.provider.error("Unexpected API response."))?;
+        if self.provider == Provider::Tripo {
+            return match payload["code"].as_i64() {
+                Some(0) => Ok(payload["data"].clone()),
+                Some(code) => Err(self.provider.error(&format!(
+                    "API error {code}. Check your account or the provider dashboard."
+                ))),
+                None => Err(self.provider.error("Unexpected API response.")),
+            };
+        }
+        Ok(payload)
+    }
+
+    async fn read_response(&self, response: &mut Response, limit: usize) -> CoreResult<Vec<u8>> {
+        let too_large = || {
+            self.provider
+                .error("The response exceeds the supported size.")
+        };
+        if response
+            .content_length()
+            .is_some_and(|size| size > limit as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let Some(chunk) = response.chunk().await.map_err(|_| {
+                self.provider
+                    .error("Response transfer failed or timed out.")
+            })?
+            else {
+                return Ok(bytes);
+            };
+            if chunk.len() > limit - bytes.len() {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+
+    async fn image_input(&self, bytes: Vec<u8>, extension: &str, mime: &str) -> CoreResult<String> {
+        if self.provider == Provider::Meshy {
+            return Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+        }
+        let part = multipart::Part::bytes(bytes)
+            .file_name(format!("reference.{extension}"))
+            .mime_str(mime)
+            .map_err(|_| self.provider.error("Unsupported image format."))?;
+        let response = self
+            .send(
+                self.request(reqwest::Method::POST, "/files")
+                    .multipart(multipart::Form::new().part("file", part)),
+            )
+            .await?;
+        let body = self.json(response).await?;
+        body["file_token"]
+            .as_str()
+            .filter(|value| valid_id(value))
+            .map(str::to_owned)
+            .ok_or_else(|| self.provider.error("No valid image token was returned."))
+    }
+
+    async fn submit(&self, input: &str, image: bool) -> CoreResult<(String, Option<Duration>)> {
+        let model = self.provider.model();
+        let (path, body) = match (self.provider, image) {
+            (Provider::Tripo, true) => (
+                "/generation/image-to-model",
+                json!({"input":input,"model":model,"texture":true,"pbr":true}),
+            ),
+            (Provider::Tripo, false) => (
+                "/generation/text-to-model",
+                json!({"prompt":input,"model":model,"texture":true,"pbr":true}),
+            ),
+            (Provider::Meshy, true) => (
+                "/image-to-3d",
+                json!({"image_url":input,"ai_model":model,"should_texture":true,"texture_model":"meshy-7","target_formats":["glb"]}),
+            ),
+            (Provider::Meshy, false) => (
+                "/text-to-3d",
+                json!({"prompt":input,"ai_model":model,"should_texture":true,"texture_model":"meshy-7","target_formats":["glb"]}),
+            ),
+        };
+        let request = self.request(reqwest::Method::POST, path).json(&body);
+        // An ambiguous submission is never repeated: the provider may already have accepted it.
+        let unknown = || {
+            self.provider.error(
+            "Submission outcome is unknown. Check your provider dashboard before generating again.",
+        )
+        };
+        let response = request.send().await.map_err(|_| unknown())?;
+        if response.status().is_server_error() || response.status() == StatusCode::REQUEST_TIMEOUT {
+            return Err(unknown());
+        }
+        if !response.status().is_success() {
+            return Err(self.status_error(response.status()));
+        }
+        let first_poll_delay = retry_after(&response);
+        let payload = self.json(response).await?;
+        let field = if self.provider == Provider::Tripo {
+            "task_id"
+        } else {
+            "id"
+        };
+        payload[field]
+            .as_str()
+            .filter(|value| valid_id(value))
+            .map(|task_id| (task_id.to_owned(), first_poll_delay))
+            .ok_or_else(unknown)
+    }
+
+    fn task_state(&self, body: &Value, task_id: &str) -> CoreResult<RemoteState> {
+        let id_field = if self.provider == Provider::Tripo {
+            "task_id"
+        } else {
+            "id"
+        };
+        if body[id_field].as_str() != Some(task_id) {
+            return Err(self
+                .provider
+                .error("The provider returned a different or missing task ID."));
+        }
+        match (self.provider, body["status"].as_str()) {
+            (Provider::Tripo, Some("success")) => self
+                .download_url(&body["output"]["model_url"])
+                .map(RemoteState::Complete),
+            (Provider::Meshy, Some("SUCCEEDED")) => self
+                .download_url(&body["output"]["model_urls"]["glb"])
+                .map(RemoteState::Complete),
+            (Provider::Tripo, Some("failed" | "cancelled" | "banned" | "expired"))
+            | (Provider::Meshy, Some("FAILED" | "CANCELED" | "CANCELLED")) => {
+                Err(self.provider.error(
+                    "The generation ended without a model. See the provider dashboard for details.",
+                ))
+            }
+            (Provider::Tripo, Some(_)) | (Provider::Meshy, Some("PENDING" | "IN_PROGRESS")) => {
+                Ok(RemoteState::Pending)
+            }
+            _ => Err(self.provider.error("Unexpected task status.")),
+        }
+    }
+
+    fn download_url(&self, value: &Value) -> CoreResult<Url> {
+        let url = value
+            .as_str()
+            .and_then(|value| Url::parse(value).ok())
+            .ok_or_else(|| {
+                self.provider
+                    .error("The task did not return a GLB download URL.")
+            })?;
+        #[cfg(test)]
+        if self.mock_origin.as_deref() == Some(url.origin().ascii_serialization().as_str()) {
+            return Ok(url);
+        }
+        let trusted_host = match (self.provider, url.host_str()) {
+            (Provider::Tripo, Some(host)) => {
+                host.ends_with(".tripo3d.com") || host.ends_with(".tripo3d.ai")
+            }
+            (Provider::Meshy, Some("assets.meshy.ai")) => true,
+            _ => false,
+        };
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !trusted_host
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(self
+                .provider
+                .error("The model download URL is not on a trusted provider host."));
+        }
+        Ok(url)
+    }
+
+    async fn poll(&self, task_id: &str, first_delay: Option<Duration>) -> CoreResult<Url> {
+        let path = format!("/tasks/{task_id}");
+        let deadline = Instant::now() + POLL_LIMIT;
+        let default_delay = Duration::from_secs(if self.provider == Provider::Tripo {
+            2
+        } else {
+            5
+        });
+        if let Some(delay) = first_delay {
+            sleep(delay).await;
+        }
+        loop {
+            let request = self.request(reqwest::Method::GET, &path);
+            let response = timeout_at(deadline, request.send()).await.map_err(|_| {
+                self.provider.error(
+                    "Timed out waiting for the task. It may still be running on the provider.",
+                )
+            })?;
+            let mut delay = default_delay;
+            if let Ok(response) = response {
+                delay = retry_after(&response).unwrap_or(default_delay);
+                if response.status().is_success() {
+                    let body = self.json(response).await?;
+                    if let RemoteState::Complete(url) = self.task_state(&body, task_id)? {
+                        return Ok(url);
+                    }
+                } else if response.status() != StatusCode::TOO_MANY_REQUESTS
+                    && !response.status().is_server_error()
+                {
+                    return Err(self.status_error(response.status()));
+                }
+            }
+            let wake = (Instant::now() + delay).min(deadline);
+            tokio::time::sleep_until(wake).await;
+        }
+    }
+
+    fn check_connection(&self, store: &Store) -> CoreResult<()> {
+        if self.provider.read_key(store.root())?.as_ref() != Some(&self.authorization) {
+            return Err(self.provider.error(
+                "The connection changed after this job was queued. Select the model and start again.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run(
+        self,
+        core: &OperationCore,
+        job_id: &str,
+        input: &GenerationInput,
+    ) -> CoreResult<Value> {
+        let started = Instant::now();
+        let store = core.store();
+        check_cancellation(store, job_id)?;
+        self.check_connection(store)?;
+        let (provider_input, name) = match input {
+            GenerationInput::Text { prompt } => (
+                prompt.trim().to_owned(),
+                format!("{}-generated.glb", self.provider.backend()),
+            ),
+            GenerationInput::Image { asset_id } => {
+                store.update_running_job_stage(job_id, "prepare_references")?;
+                let source_id = asset_id.clone();
+                let image_core = core.clone();
+                let (asset, bytes, extension) = tokio::task::spawn_blocking(move || {
+                    let asset = reference_asset(image_core.store(), &source_id)?;
+                    let (bytes, extension) = image_core.read_generation_reference(&asset)?;
+                    Ok::<_, CoreError>((asset, bytes, extension))
+                })
+                .await
+                .map_err(|_| self.provider.error("Could not read the reference image."))??;
+                check_cancellation(store, job_id)?;
+                store.update_running_job_stage(job_id, "send_cloud_reference")?;
+                let data = self.image_input(bytes, extension, &asset.mime_type).await?;
+                let stem = asset
+                    .name
+                    .rsplit_once('.')
+                    .map_or(asset.name.as_str(), |(stem, _)| stem);
+                (data, format!("{stem}-generated.glb"))
+            }
+        };
+        check_cancellation(store, job_id)?;
+        self.check_connection(store)?;
+        store.update_running_job_stage(job_id, "submit_cloud_task")?;
+        let (task_id, poll_delay) = self
+            .submit(&provider_input, input.asset_id().is_some())
+            .await?;
+        store.record_cloud_generation_task(job_id, &task_id)?;
+        drop(provider_input);
+        store.update_running_job_stage(job_id, "wait_for_cloud_task")?;
+        let url = while_active(store, job_id, self.poll(&task_id, poll_delay)).await?;
+        check_cancellation(store, job_id)?;
+        store.update_running_job_stage(job_id, "download_cloud_model")?;
+        // Signed storage URLs must never receive the provider authorization header.
+        let bytes = while_active(store, job_id, async {
+            let mut response = self
+                .send(self.client.get(url).timeout(Duration::from_secs(180)))
+                .await?;
+            self.read_response(&mut response, MAX_ASSET_BYTES).await
+        })
+        .await?;
+        let elapsed_ms = started.elapsed().as_millis();
+        let metadata = json!({
+            "operation": MODEL_GENERATION_OPERATION,
+            "input_mode": input.mode(),
+            "backend": self.provider.backend(),
+            "provider": self.provider,
+            "model": self.provider.model(),
+            "cloud_task_id": task_id,
+            "elapsed_ms": elapsed_ms,
+        });
+        let commit_core = core.clone();
+        let commit_job = job_id.to_owned();
+        let source_id = input.asset_id().map(str::to_owned);
+        let asset = tokio::task::spawn_blocking(move || {
+            commit_core.commit_generated_glb_for_job(
+                &commit_job,
+                &name,
+                &bytes,
+                source_id.as_deref(),
+                metadata,
+            )
+        })
+        .await
+        .map_err(|_| self.provider.error("Could not save the generated model."))??;
+        Ok(json!({
+            "asset_id": asset.id,
+            "backend_id": self.provider.backend(),
+            "provider": self.provider,
+            "model": self.provider.model(),
+            "cloud_task_id": task_id,
+            "elapsed_ms": elapsed_ms,
+        }))
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn retry_after(response: &Response) -> Option<Duration> {
+    let header = response.headers().get(header::RETRY_AFTER)?;
+    let seconds = header.to_str().ok()?.parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.clamp(1, POLL_LIMIT.as_secs())))
+}
+
+fn check_cancellation(store: &Store, job_id: &str) -> CoreResult<()> {
+    if store.job_cancellation_requested(job_id)? {
+        return Err(CoreError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn while_active<T>(
+    store: &Store,
+    job_id: &str,
+    work: impl Future<Output = CoreResult<T>>,
+) -> CoreResult<T> {
+    check_cancellation(store, job_id)?;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            () = sleep(Duration::from_secs(1)) => check_cancellation(store, job_id)?,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::Request,
+        response::{IntoResponse, Response as AxumResponse},
+    };
+    use meshharbor_core::JobState;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::JobScheduler;
+    use crate::tests::{minimal_png, minimal_triangle_glb};
+
+    const KEY: &str = "test-provider-key";
+    const TASK_ID: &str = "provider-task-123";
+    const PROMPT: &str = "A blue ceramic cup";
+
+    #[derive(Clone)]
+    struct MockProvider {
+        provider: Provider,
+        origin: String,
+        image: bool,
+        submissions: Arc<AtomicUsize>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl MockProvider {
+        fn payload(&self, data: Value) -> AxumResponse {
+            let body = match self.provider {
+                Provider::Tripo => json!({"code": 0, "data": data}),
+                Provider::Meshy => data,
+            };
+            Json(body).into_response()
+        }
+    }
+
+    async fn mock_provider(State(mock): State<MockProvider>, request: Request) -> AxumResponse {
+        let path = request.uri().path().to_owned();
+        if path == "/signed.glb" {
+            assert!(!request.headers().contains_key(header::AUTHORIZATION));
+            return minimal_triangle_glb().into_response();
+        }
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            format!("Bearer {KEY}")
+        );
+        match path.as_str() {
+            "/v3/account/balance" | "/openapi/v2/balance" => mock.payload(json!({"balance": 100})),
+            "/v3/files" => {
+                assert!(mock.image);
+                assert_eq!(request.method(), reqwest::Method::POST);
+                assert!(
+                    request.headers()[header::CONTENT_TYPE]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("multipart/form-data;")
+                );
+                let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
+                assert!(
+                    bytes
+                        .windows(minimal_png().len())
+                        .any(|window| window == minimal_png())
+                );
+                assert!(
+                    String::from_utf8_lossy(&bytes)
+                        .contains("name=\"file\"; filename=\"reference.png\"")
+                );
+                mock.payload(json!({"file_token": "file_123"}))
+            }
+            "/v3/generation/image-to-model"
+            | "/v3/generation/text-to-model"
+            | "/openapi/v2/image-to-3d"
+            | "/openapi/v2/text-to-3d" => {
+                assert_eq!(request.method(), reqwest::Method::POST);
+                assert_eq!(mock.submissions.fetch_add(1, Ordering::Relaxed), 0);
+                let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                if mock.image {
+                    assert!(path.contains("image-to-"));
+                    if mock.provider == Provider::Tripo {
+                        assert_eq!(json["input"], "file_123");
+                    } else {
+                        let encoded = json["image_url"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("data:image/png;base64,")
+                            .unwrap();
+                        assert_eq!(STANDARD.decode(encoded).unwrap(), minimal_png());
+                    }
+                } else {
+                    assert!(path.contains("text-to-"));
+                    assert_eq!(json["prompt"], PROMPT);
+                }
+                if mock.provider == Provider::Tripo {
+                    assert_eq!(json["model"], "v3.1-20260211");
+                    mock.payload(json!({"task_id": TASK_ID}))
+                } else {
+                    assert_eq!(json["ai_model"], "meshy-7.5");
+                    assert_eq!(json["texture_model"], "meshy-7");
+                    assert_eq!(json["target_formats"], json!(["glb"]));
+                    mock.payload(json!({"id": TASK_ID}))
+                }
+            }
+            "/v3/tasks/provider-task-123" | "/openapi/v2/tasks/provider-task-123" => {
+                if mock.image && mock.polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")])
+                        .into_response();
+                }
+                let url = format!("{}/signed.glb?signature=test", mock.origin);
+                if mock.provider == Provider::Tripo {
+                    mock.payload(
+                        json!({"task_id":TASK_ID,"status":"success","output":{"model_url":url}}),
+                    )
+                } else {
+                    mock.payload(json!({"id":TASK_ID,"status":"SUCCEEDED","output":{"model_urls":{"glb":url}}}))
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn both_providers_generate_image_and_text_assets_without_a_local_model() {
+        let root = tempfile::tempdir().unwrap();
+        let core = OperationCore::open(root.path()).unwrap();
+        let imported = core.import_asset("example.png", &minimal_png()).unwrap();
+        for provider in Provider::ALL {
+            provider.save_key(root.path(), KEY).unwrap();
+            for input in [
+                GenerationInput::Text {
+                    prompt: PROMPT.into(),
+                },
+                GenerationInput::Image {
+                    asset_id: imported.id.clone(),
+                },
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let mock = MockProvider {
+                    provider,
+                    origin: origin.clone(),
+                    image: input.asset_id().is_some(),
+                    submissions: Arc::new(AtomicUsize::new(0)),
+                    polls: Arc::new(AtomicUsize::new(0)),
+                };
+                let server = Router::new()
+                    .fallback(mock_provider)
+                    .with_state(mock.clone());
+                let server =
+                    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+                let options = GenerationOptions {
+                    backend_id: provider.backend().into(),
+                    ..Default::default()
+                };
+                let mut client = provider.prepare(&core, &input, &options).unwrap();
+                let base_path = match provider {
+                    Provider::Tripo => "/v3",
+                    Provider::Meshy => "/openapi/v2",
+                };
+                client.base = format!("{origin}{base_path}");
+                client.mock_origin = Some(origin);
+                client.verify_key().await.unwrap();
+                let job = core.store().create_running_job(MODEL_GENERATION_OPERATION, input.asset_id(), &json!({
+                    "backend_id": provider.backend(), "provider": provider, "input_mode": input.mode(),
+                })).unwrap();
+                let result = client.run(&core, &job.id, &input).await.unwrap();
+                let asset = core
+                    .store()
+                    .get_asset(result["asset_id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap();
+                core.store().finish_job(&job.id, Ok(result)).unwrap();
+                let saved = core.store().get_job(&job.id).unwrap().unwrap();
+                assert_eq!(saved.state, JobState::Succeeded);
+                assert_eq!(saved.parameters["cloud_task_id"], TASK_ID);
+                assert_eq!(asset.metadata["origin"], "generated");
+                assert_eq!(asset.metadata["cloud_task_id"], TASK_ID);
+                assert_eq!(asset.metadata["model"], provider.model());
+                assert_eq!(asset.source_asset_id.as_deref(), input.asset_id());
+                assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
+                assert!(!serde_json::to_string(&saved).unwrap().contains(PROMPT));
+                assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
+                if mock.image {
+                    assert_eq!(mock.polls.load(Ordering::Relaxed), 2);
+                }
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connected_models_and_keys_follow_the_loopback_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let core = OperationCore::open(root.path()).unwrap();
+        Provider::Meshy.save_key(root.path(), KEY).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(Provider::Meshy.key_path(root.path()))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        let app = crate::api_router(
+            AppState {
+                core: core.clone(),
+                scheduler: Arc::new(JobScheduler::default()),
+            },
+            "engine-token".into(),
+        );
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:7432")
+        };
+        let runtime = app
+            .clone()
+            .oneshot(
+                request("/api/v1/runtime")
+                    .header(header::AUTHORIZATION, "Bearer engine-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(runtime.into_body(), 1_000_000).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(KEY));
+        let runtime: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(runtime["cloud_models"][0]["connected"], false);
+        assert_eq!(runtime["cloud_models"][1]["connected"], true);
+        assert!(
+            runtime["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(MODEL_GENERATION_OPERATION))
+        );
+        let settings = "/api/v1/connections/cloud/meshy";
+        let denied = app
+            .clone()
+            .oneshot(
+                request(settings)
+                    .method("DELETE")
+                    .header(header::AUTHORIZATION, "Bearer engine-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let disconnected = app
+            .oneshot(
+                request(settings)
+                    .method("DELETE")
+                    .header(header::ORIGIN, "http://127.0.0.1:7432")
+                    .header("x-meshharbor-dashboard", "local-ui-v1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disconnected.status(), StatusCode::OK);
+        assert!(!Provider::Meshy.model_status(root.path()).connected);
+    }
+
+    #[test]
+    fn download_hosts_are_scoped_to_the_selected_provider() {
+        let tripo = CloudClient::new(Provider::Tripo, api_key(KEY).unwrap()).unwrap();
+        let meshy = CloudClient::new(Provider::Meshy, api_key(KEY).unwrap()).unwrap();
+        assert!(
+            tripo
+                .download_url(&json!(
+                    "https://openapi.cdn.tripo3d.com/model.glb?signature=test"
+                ))
+                .is_ok()
+        );
+        assert!(
+            meshy
+                .download_url(&json!("https://assets.meshy.ai/model.glb?signature=test"))
+                .is_ok()
+        );
+        for url in [
+            "https://127.0.0.1/model.glb",
+            "https://assets.meshy.ai.example.com/model.glb",
+            "https://key@assets.meshy.ai/model.glb",
+            "http://assets.meshy.ai/model.glb",
+            "https://openapi.cdn.tripo3d.com/model.glb",
+        ] {
+            assert!(meshy.download_url(&json!(url)).is_err(), "{url}");
+        }
+    }
+}

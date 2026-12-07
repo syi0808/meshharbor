@@ -1157,6 +1157,23 @@ impl Store {
         Ok(())
     }
 
+    /// Save the provider's task identifier even if cancellation followed the paid submission.
+    pub fn record_cloud_generation_task(&self, id: &str, task_id: &str) -> CoreResult<()> {
+        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE jobs SET parameters_json=json_set(parameters_json, '$.cloud_task_id', ?2),updated_at=?3
+             WHERE id=?1 AND operation='model.generate' AND state IN ('running','cancelling')
+                 AND json_extract(parameters_json, '$.cloud_task_id') IS NULL",
+            params![id, task_id, timestamp()?],
+        )?;
+        if updated != 1 {
+            return Err(CoreError::Conflict(
+                "Cannot record a second or inactive cloud task.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn finish_job(&self, id: &str, result: CoreResult<Value>) -> CoreResult<()> {
         let now = timestamp()?;
         let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
@@ -1289,7 +1306,7 @@ impl Store {
         Ok(history)
     }
 
-    pub(crate) fn job_cancellation_requested(&self, id: &str) -> CoreResult<bool> {
+    pub fn job_cancellation_requested(&self, id: &str) -> CoreResult<bool> {
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
         Ok(conn.query_row(
             "SELECT state IN ('cancelling','cancelled') FROM jobs WHERE id=?1",

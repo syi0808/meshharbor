@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::{
+    cloud_generation::CREDENTIALS_DIR,
     data_dir_lock::{DataDirLock, RUNTIME_LOCK_FILE, SERVICE_LOCK_FILE},
     service,
 };
@@ -121,6 +122,7 @@ fn validate_entries(root: &Path, allow_service_log: bool) -> io::Result<Vec<(Pat
                 Some(
                     "artifacts"
                     | "staging"
+                    | CREDENTIALS_DIR
                     | "backends"
                     | "model-environment"
                     | "runtimes"
@@ -270,6 +272,8 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("data");
         drop(meshharbor_core::OperationCore::open(&root).unwrap());
+        fs::create_dir(root.join(CREDENTIALS_DIR)).unwrap();
+        fs::write(root.join(CREDENTIALS_DIR).join("tripo.key"), "fixture").unwrap();
 
         let service = DataDirLock::try_acquire_for_service(&root).unwrap();
         assert!(
