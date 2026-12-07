@@ -54,7 +54,7 @@ import { Disclosure } from './Disclosure';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
 import { JOB_PAGE_SIZE, generationJobName, jobStage, mergeJobRecords } from './job-activity';
 import { MeshStudy } from './MeshStudy';
-import { GenerationParameterFields, generationParameters, selectableGenerationProfiles } from './GenerationSettings';
+import { GenerationParameterFields, generationParameters, selectableGenerationProfiles, visibleGenerationParameters } from './GenerationSettings';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
 import { buildPosedInput, defaultViews, newView, PosedReferences, SingleReference, type ViewDraft } from './GenerationReferences';
 import { HelpTip } from './HelpTip';
@@ -391,9 +391,14 @@ export function App() {
   const generationInput: GenerationInput | null = inputMode === 'text'
     ? prompt && !invalidPrompt ? { kind: 'text', prompt } : null
     : generationAssetId ? { kind: 'image', asset_id: generationAssetId } : null;
-  const generationDraft = selectedGenerationProfile ? generationDrafts[selectedGenerationProfile.id] ?? {} : {};
+  const generationDraftKey = selectedGenerationProfile
+    ? cloudModel ? `${selectedGenerationProfile.id}:${inputMode}` : selectedGenerationProfile.id
+    : '';
+  const generationDraft = generationDrafts[generationDraftKey] ?? {};
+  const generationFields = selectedGenerationProfile
+    ? visibleGenerationParameters(selectedGenerationProfile, inputMode, generationDraft, viewMode !== 'single') : [];
   const generationPayload = selectedGenerationProfile
-    ? generationParameters(selectedGenerationProfile, generationDraft, viewMode !== 'single') : null;
+    ? generationParameters(generationFields, generationDraft, !!cloudModel) : null;
   function openSettings(section: SettingsSection, backendId?: string) {
     setSettingsBackend(backendId ?? null);
     if (sidebar.narrow && sidebar.open) sidebar.setOpen(false);
@@ -1582,12 +1587,12 @@ export function App() {
                 onPick={(files, index) => void importFiles(files, { mode: viewMode, maxViews: selectedGenerationProfile.max_views, index })}
                 onDropImage={attachInventoryReference}
                 onChange={views => setPosedDrafts(previous => ({ ...previous, [viewMode]: views }))} />}
-            {selectedGenerationProfile.parameters.length > 0 && <section className="grid gap-3" aria-label="Model settings">
+            {generationFields.length > 0 && <section className="grid gap-3" aria-label="Model settings">
               <h3 className="font-medium">Model settings</h3>
-              <GenerationParameterFields profile={selectedGenerationProfile} draft={generationDraft} posed={viewMode !== 'single'} disabled={busy || isRunning}
+              <GenerationParameterFields key={generationDraftKey} parameters={generationFields} cloud={!!cloudModel} draft={generationDraft} disabled={busy || isRunning}
                 onChange={(id, value) => setGenerationDrafts(current => ({
                   ...current,
-                  [selectedGenerationProfile.id]: { ...current[selectedGenerationProfile.id], [id]: value },
+                  [generationDraftKey]: { ...current[generationDraftKey], [id]: value },
                 }))} />
             </section>}
           </>}

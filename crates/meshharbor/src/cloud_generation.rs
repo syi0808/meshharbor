@@ -1,6 +1,7 @@
 //! Official hosted generation adapters. Only the engine handles credentials and signed URLs.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -23,112 +24,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::{ApiError, AppState};
+use crate::{
+    ApiError, AppState,
+    cloud_catalog::{MODELS, Model, Options, Parameter},
+};
 
 const MAX_KEY_BYTES: usize = 512;
 const MAX_API_BYTES: usize = 256 * 1024;
 const POLL_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub(crate) const CREDENTIALS_DIR: &str = "cloud-connections";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
     Tripo,
     Meshy,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Model {
-    pub(crate) provider: Provider,
-    backend: &'static str,
-    pub(crate) version: &'static str,
-    title: &'static str,
-    input_modes: &'static [GenerationInputMode],
-    retire_at: Option<Duration>,
-}
-
-const TRIPO_H31: Model = Model::new(Provider::Tripo, "tripo-h31", "v3.1-20260211", "Tripo H3.1");
-const MESHY_75: Model = Model::new(Provider::Meshy, "meshy-75", "meshy-7.5", "Meshy 7.5");
-// Meshy rejects new geometry requests with this model beginning December 31, 2026.
-// The same version remains available separately as a texture_model.
-const MESHY_7_RETIREMENT: Duration = Duration::from_secs(1_798_675_200);
-
-const MODELS: &[Model] = &[
-    Model::new(
-        Provider::Tripo,
-        "tripo-h35",
-        "v3.5-20261108",
-        "Tripo H3.5 (preview)",
-    ),
-    TRIPO_H31,
-    Model::new(Provider::Tripo, "tripo-h30", "v3.0-20250812", "Tripo H3.0"),
-    Model::new(Provider::Tripo, "tripo-p2", "P2-20260801", "Tripo P2"),
-    Model::new(Provider::Tripo, "tripo-p1", "P1-20260311", "Tripo P1"),
-    MESHY_75,
-    Model::new(Provider::Meshy, "meshy-71", "meshy-7.1", "Meshy 7.1"),
-    Model::new(Provider::Meshy, "meshy-6", "meshy-6", "Meshy 6"),
-    Model::new(
-        Provider::Meshy,
-        "meshy-6-lite",
-        "meshy-6-lite",
-        "Meshy 6 Lite",
-    ),
-    Model::new(Provider::Meshy, "meshy-t25", "meshy-t2.5", "Meshy T2.5"),
-    Model::new(Provider::Meshy, "meshy-t2", "meshy-t2", "Meshy T2"),
-    Model {
-        input_modes: &[GenerationInputMode::Image],
-        retire_at: Some(MESHY_7_RETIREMENT),
-        ..Model::new(Provider::Meshy, "meshy-7", "meshy-7", "Meshy 7 (legacy)")
-    },
-];
-
-impl Model {
-    const fn new(
-        provider: Provider,
-        backend: &'static str,
-        version: &'static str,
-        title: &'static str,
-    ) -> Self {
-        Self {
-            provider,
-            backend,
-            version,
-            title,
-            input_modes: &[GenerationInputMode::Image, GenerationInputMode::Text],
-            retire_at: None,
-        }
-    }
-
-    pub(crate) fn for_backend(id: &str) -> Option<Self> {
-        MODELS.iter().copied().find(|model| model.backend == id)
-    }
-
-    fn available_at(self, now: SystemTime) -> bool {
-        self.retire_at
-            .is_none_or(|retirement| now < SystemTime::UNIX_EPOCH + retirement)
-    }
-
-    fn check_availability(self) -> CoreResult<()> {
-        if !self.available_at(SystemTime::now()) {
-            return Err(CoreError::OperationUnavailable(format!(
-                "{} has been retired for 3D generation. Select another model.",
-                self.title
-            )));
-        }
-        Ok(())
-    }
-
-    fn status(self, connected: bool) -> CloudModel {
-        CloudModel {
-            provider: self.provider,
-            backend_id: self.backend,
-            model: self.version,
-            title: self.title,
-            input_modes: self.input_modes,
-            prompt_max_chars: self.provider.prompt_limit(),
-            connected,
-        }
-    }
 }
 
 impl Provider {
@@ -155,13 +65,6 @@ impl Provider {
         }
     }
 
-    fn prompt_limit(self) -> usize {
-        match self {
-            Self::Tripo => 1024,
-            Self::Meshy => 800,
-        }
-    }
-
     fn base(self) -> &'static str {
         match self {
             Self::Tripo => "https://openapi.tripo3d.com/v3",
@@ -182,11 +85,13 @@ impl Provider {
     }
 
     fn connection_status(self, root: &Path) -> CloudModel {
-        let model = match self {
-            Self::Tripo => TRIPO_H31,
-            Self::Meshy => MESHY_75,
+        let backend = match self {
+            Self::Tripo => "tripo-h31",
+            Self::Meshy => "meshy-75",
         };
-        model.status(self.connected(root))
+        Model::for_backend(backend)
+            .expect("default cloud model")
+            .status(self.connected(root))
     }
 
     fn error(self, detail: &str) -> CoreError {
@@ -235,8 +140,29 @@ impl Provider {
 }
 
 impl Model {
+    fn status(&'static self, connected: bool) -> CloudModel {
+        let parameters = [
+            ("image", GenerationInputMode::Image),
+            ("text", GenerationInputMode::Text),
+        ]
+        .into_iter()
+        .filter(|(_, mode)| self.input_modes.contains(mode))
+        .map(|(key, mode)| (key, self.fields(mode)))
+        .collect();
+        CloudModel {
+            provider: self.provider,
+            backend_id: &self.backend,
+            model: &self.version,
+            title: &self.title,
+            input_modes: &self.input_modes,
+            prompt_max_chars: self.prompt_max_chars,
+            parameters,
+            connected,
+        }
+    }
+
     pub(crate) fn prepare(
-        self,
+        &self,
         core: &OperationCore,
         input: &GenerationInput,
         options: &GenerationOptions,
@@ -248,25 +174,29 @@ impl Model {
                 self.title
             )));
         }
-        let defaults = GenerationOptions {
-            backend_id: self.backend.into(),
-            ..GenerationOptions::default()
-        };
-        if serde_json::to_value(options)? != serde_json::to_value(defaults)? {
+        let defaults = GenerationOptions::default();
+        if options.seed != defaults.seed
+            || options.resolution != defaults.resolution
+            || options.texture_size != defaults.texture_size
+            || options.target_faces != defaults.target_faces
+            || options.target_vertices.is_some()
+            || options.view_input.is_some()
+        {
             return Err(CoreError::InvalidInput(
-                "This cloud model only accepts a single reference image or prompt and uses the provider's generation settings.".into(),
+                "Use tuning for this cloud model's options. Local parameters and multiview are not supported.".into(),
             ));
         }
+        self.validate_options(input.mode(), &options.tuning)?;
         match input {
             GenerationInput::Text { prompt }
                 if prompt.trim().is_empty()
                     || prompt.contains('\0')
-                    || prompt.trim().chars().count() > self.provider.prompt_limit() =>
+                    || prompt.trim().chars().count() > self.prompt_max_chars =>
             {
                 return Err(CoreError::InvalidInput(format!(
                     "{} prompts must contain 1–{} characters and no NUL.",
                     self.provider.name(),
-                    self.provider.prompt_limit()
+                    self.prompt_max_chars
                 )));
             }
             GenerationInput::Image { asset_id } => {
@@ -293,6 +223,7 @@ pub(crate) struct CloudModel {
     title: &'static str,
     input_modes: &'static [GenerationInputMode],
     prompt_max_chars: usize,
+    parameters: BTreeMap<&'static str, &'static [Parameter]>,
     connected: bool,
 }
 
@@ -312,7 +243,6 @@ impl RuntimeReport {
                 let connected = provider.connected(root);
                 MODELS
                     .iter()
-                    .copied()
                     .filter(move |model| model.provider == provider && model.available_at(now))
                     .map(move |model| model.status(connected))
             })
@@ -554,25 +484,47 @@ impl CloudClient {
         model: &str,
         input: &str,
         image: bool,
+        options: &Options,
     ) -> CoreResult<(String, Option<Duration>)> {
-        let (path, body) = match (self.provider, image) {
-            (Provider::Tripo, true) => (
-                "/generation/image-to-model",
-                json!({"input":input,"model":model,"texture":true,"pbr":true}),
-            ),
-            (Provider::Tripo, false) => (
-                "/generation/text-to-model",
-                json!({"prompt":input,"model":model,"texture":true,"pbr":true}),
-            ),
-            (Provider::Meshy, true) => (
-                "/image-to-3d",
-                json!({"image_url":input,"ai_model":model,"should_texture":true,"texture_model":"meshy-7","target_formats":["glb"]}),
-            ),
-            (Provider::Meshy, false) => (
-                "/text-to-3d",
-                json!({"prompt":input,"ai_model":model,"should_texture":true,"texture_model":"meshy-7","target_formats":["glb"]}),
-            ),
+        let (path, input_field) = match (self.provider, image) {
+            (Provider::Tripo, true) => ("/generation/image-to-model", "input"),
+            (Provider::Tripo, false) => ("/generation/text-to-model", "prompt"),
+            (Provider::Meshy, true) => ("/image-to-3d", "image_url"),
+            (Provider::Meshy, false) => ("/text-to-3d", "prompt"),
         };
+        let mut body = options.clone();
+        body.insert(input_field.into(), json!(input));
+        match self.provider {
+            Provider::Tripo => {
+                body.insert("model".into(), json!(model));
+                let textured = body
+                    .entry("texture".into())
+                    .or_insert(json!(true))
+                    .as_bool()
+                    == Some(true);
+                // Tripo defaults PBR to true, which would force texture back on.
+                body.entry("pbr".into()).or_insert(json!(textured));
+                if body
+                    .get("generate_parts")
+                    .is_some_and(|value| value == true)
+                {
+                    body.remove("smart_low_poly");
+                }
+            }
+            Provider::Meshy => {
+                body.insert("ai_model".into(), json!(model));
+                body.insert("target_formats".into(), json!(["glb"]));
+                if body
+                    .entry("should_texture".into())
+                    .or_insert(json!(true))
+                    .as_bool()
+                    == Some(true)
+                {
+                    body.entry("texture_model".into())
+                        .or_insert(json!("meshy-7"));
+                }
+            }
+        }
         let request = self.request(reqwest::Method::POST, path).json(&body);
         // An ambiguous submission is never repeated: the provider may already have accepted it.
         let unknown = || {
@@ -714,8 +666,9 @@ impl CloudClient {
         self,
         core: &OperationCore,
         job_id: &str,
-        model: Model,
+        model: &Model,
         input: &GenerationInput,
+        options: &Options,
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let store = core.store();
@@ -753,7 +706,12 @@ impl CloudClient {
         self.check_connection(store)?;
         store.update_running_job_stage(job_id, "submit_cloud_task")?;
         let (task_id, poll_delay) = self
-            .submit(model.version, &provider_input, input.asset_id().is_some())
+            .submit(
+                &model.version,
+                &provider_input,
+                input.asset_id().is_some(),
+                options,
+            )
             .await?;
         store.record_cloud_generation_task(job_id, &task_id)?;
         drop(provider_input);
@@ -867,7 +825,8 @@ mod tests {
 
     #[derive(Clone)]
     struct MockProvider {
-        model: Model,
+        model: &'static Model,
+        options: Options,
         origin: String,
         image: bool,
         submissions: Arc<AtomicUsize>,
@@ -926,6 +885,9 @@ mod tests {
                 assert_eq!(mock.submissions.fetch_add(1, Ordering::Relaxed), 0);
                 let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
                 let json: Value = serde_json::from_slice(&bytes).unwrap();
+                for (field, value) in &mock.options {
+                    assert_eq!(&json[field], value, "{field}");
+                }
                 if mock.image {
                     assert!(path.contains("image-to-"));
                     if provider == Provider::Tripo {
@@ -945,10 +907,17 @@ mod tests {
                 if provider == Provider::Tripo {
                     assert_eq!(json["model"], mock.model.version);
                     assert!(json.get("quad").is_none());
+                    if mock.options.get("texture") == Some(&json!(false)) {
+                        assert_eq!(json["pbr"], false);
+                    }
                     mock.payload(json!({"task_id": TASK_ID}))
                 } else {
                     assert_eq!(json["ai_model"], mock.model.version);
-                    assert_eq!(json["texture_model"], "meshy-7");
+                    if mock.options.get("should_texture") == Some(&json!(false)) {
+                        assert!(json.get("texture_model").is_none());
+                    } else if !mock.options.contains_key("texture_model") {
+                        assert_eq!(json["texture_model"], "meshy-7");
+                    }
                     assert_eq!(json["target_formats"], json!(["glb"]));
                     assert!(json.get("mode").is_none());
                     mock.payload(json!({"id": TASK_ID}))
@@ -956,7 +925,9 @@ mod tests {
             }
             "/v3/tasks/provider-task-123" | "/openapi/v2/tasks/provider-task-123" => {
                 let poll = mock.polls.fetch_add(1, Ordering::Relaxed);
-                if mock.image && matches!(mock.model.backend, "tripo-h31" | "meshy-75") && poll == 0
+                if mock.image
+                    && matches!(mock.model.backend.as_str(), "tripo-h31" | "meshy-75")
+                    && poll == 0
                 {
                     return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")])
                         .into_response();
@@ -984,10 +955,9 @@ mod tests {
         }
         for model in MODELS
             .iter()
-            .copied()
             .filter(|model| model.available_at(SystemTime::now()))
         {
-            for mode in model.input_modes {
+            for &mode in &model.input_modes {
                 let input = match mode {
                     GenerationInputMode::Image => GenerationInput::Image {
                         asset_id: imported.id.clone(),
@@ -998,8 +968,19 @@ mod tests {
                 };
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
+                let tuning = serde_json::from_value::<Options>(match (model.backend.as_str(), mode) {
+                    ("tripo-h35", _) => json!({"upscale":true, "geometry_quality":"detailed", "face_limit":4000000}),
+                    ("tripo-h31", GenerationInputMode::Text) => json!({"negative_prompt":"No handles", "model_seed":123}),
+                    ("tripo-h30", GenerationInputMode::Text) => json!({"texture":false,"generate_parts":true}),
+                    ("tripo-p1", _) => json!({"texture":false, "face_limit":4000}),
+                    ("meshy-75", _) => json!({"geometry_resolution":"4k", "texture_resolution":"8k"}),
+                    ("meshy-6-lite", _) => json!({"should_texture":false}),
+                    ("meshy-t25", GenerationInputMode::Image) => json!({"texture_model":"meshy-n1", "auto_polycount":true}),
+                    _ => json!({}),
+                }).unwrap();
                 let mock = MockProvider {
                     model,
+                    options: tuning.clone(),
                     origin: origin.clone(),
                     image: input.asset_id().is_some(),
                     submissions: Arc::new(AtomicUsize::new(0)),
@@ -1011,7 +992,8 @@ mod tests {
                 let server =
                     tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
                 let options = GenerationOptions {
-                    backend_id: model.backend.into(),
+                    backend_id: model.backend.clone(),
+                    tuning,
                     ..Default::default()
                 };
                 let mut client = model.prepare(&core, &input, &options).unwrap();
@@ -1025,7 +1007,10 @@ mod tests {
                 let job = core.store().create_running_job(MODEL_GENERATION_OPERATION, input.asset_id(), &json!({
                     "backend_id": model.backend, "provider": model.provider, "input_mode": input.mode(),
                 })).unwrap();
-                let result = client.run(&core, &job.id, model, &input).await.unwrap();
+                let result = client
+                    .run(&core, &job.id, model, &input, &options.tuning)
+                    .await
+                    .unwrap();
                 assert_eq!(result["backend_id"], model.backend);
                 let asset = core
                     .store()
@@ -1043,7 +1028,8 @@ mod tests {
                 assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
                 assert!(!serde_json::to_string(&saved).unwrap().contains(PROMPT));
                 assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
-                let rate_limited = mock.image && matches!(model.backend, "tripo-h31" | "meshy-75");
+                let rate_limited =
+                    mock.image && matches!(model.backend.as_str(), "tripo-h31" | "meshy-75");
                 assert_eq!(
                     mock.polls.load(Ordering::Relaxed),
                     if rate_limited { 2 } else { 1 }
@@ -1109,6 +1095,16 @@ mod tests {
                 .unwrap()
                 .contains(&json!(MODEL_GENERATION_OPERATION))
         );
+        let incompatible = app.clone().oneshot(request("/api/v1/generation")
+            .method("POST")
+            .header(header::AUTHORIZATION, "Bearer engine-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({
+                "input": {"kind":"text","prompt":"A cup"},
+                "parameters": {"backend_id":"meshy-t25","tuning":{"geometry_resolution":"4k"}}
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(incompatible.status(), StatusCode::BAD_REQUEST);
+        assert!(core.store().list_jobs(10).unwrap().is_empty());
         let settings = "/api/v1/connections/cloud/meshy";
         let denied = app
             .clone()
@@ -1140,30 +1136,16 @@ mod tests {
     #[test]
     fn legacy_meshy_7_is_image_only_and_leaves_the_catalog_at_retirement() {
         let legacy = Model::for_backend("meshy-7").unwrap();
-        let retirement = SystemTime::UNIX_EPOCH + MESHY_7_RETIREMENT;
+        let retirement = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_675_200);
         assert!(legacy.available_at(retirement - Duration::from_secs(1)));
         assert!(!legacy.available_at(retirement));
         assert_eq!(legacy.input_modes, &[GenerationInputMode::Image]);
-        assert!(MESHY_75.available_at(retirement));
-
-        let root = tempfile::tempdir().unwrap();
-        let core = OperationCore::open(root.path()).unwrap();
-        let text = GenerationInput::Text {
-            prompt: PROMPT.into(),
-        };
-        let options = GenerationOptions {
-            backend_id: legacy.backend.into(),
-            ..Default::default()
-        };
-        // Exercise input validation independently of the current test machine's date.
-        let legacy_before_retirement = Model {
-            retire_at: None,
-            ..legacy
-        };
         assert!(
-            matches!(legacy_before_retirement.prepare(&core, &text, &options),
-            Err(CoreError::InvalidInput(message)) if message.contains("only supports image"))
+            Model::for_backend("meshy-75")
+                .unwrap()
+                .available_at(retirement)
         );
+        assert!(legacy.fields(GenerationInputMode::Text).is_empty());
     }
 
     #[test]

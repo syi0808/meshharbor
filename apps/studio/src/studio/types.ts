@@ -65,12 +65,31 @@ export type HuggingFaceBrowserLogin = { id: string } & (
   | { state: 'failed'; message: string }
 );
 
-export type GenerationParameter = { id: string; label: string; description?: string; section?: string; tuning?: boolean; single_view_only?: boolean } & (
-  | { kind: 'fixed'; default: number }
-  | { kind: 'choice'; values: (number | string)[]; default: number | string }
-  | { kind: 'integer' | 'number'; min: number; max?: number; default: number }
-  | { kind: 'boolean'; default: boolean }
-);
+type GenerationValue = number | string | boolean;
+type OptionConditions = Record<string, (GenerationValue | null)[]>;
+
+export interface GenerationParameter {
+  id: string;
+  label: string;
+  description?: string;
+  section?: string;
+  tuning?: boolean;
+  single_view_only?: boolean;
+  kind: 'fixed' | 'choice' | 'integer' | 'number' | 'boolean' | 'text';
+  default: GenerationValue | null;
+  values?: (number | string)[];
+  min?: number;
+  max?: number;
+  max_chars?: number;
+  requires?: OptionConditions;
+  variants?: {
+    when: OptionConditions;
+    default?: GenerationValue | null;
+    values?: (number | string)[];
+    min?: number;
+    max?: number;
+  }[];
+}
 
 export type GenerationInputMode = 'image' | 'text';
 export type GenerationInput =
@@ -83,7 +102,7 @@ export type PosedGenerationInput = {
   mode: PosedViewMode;
   references: { asset_id: string; camera?: OrbitCamera }[];
 };
-export type GenerationTuning = Record<string, number | string | boolean>;
+export type GenerationTuning = Record<string, GenerationValue>;
 export type GenerationParameters = {
   seed?: number;
   resolution?: number;
@@ -123,6 +142,7 @@ export interface CloudModel {
   title: string;
   input_modes?: GenerationInputMode[];
   prompt_max_chars: number;
+  parameters?: Partial<Record<GenerationInputMode, GenerationParameter[]>>;
   connected: boolean;
 }
 

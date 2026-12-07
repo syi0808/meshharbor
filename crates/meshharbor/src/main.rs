@@ -36,6 +36,7 @@ include!(concat!(env!("OUT_DIR"), "/studio_assets.rs"));
 mod actions;
 mod blender_bridge;
 mod browser_login;
+mod cloud_catalog;
 mod cloud_generation;
 mod data_dir_lock;
 mod engine_client;
@@ -1715,7 +1716,7 @@ async fn api_retry_job(
     if saved.operation == MODEL_GENERATION_OPERATION
         && saved.parameters["backend_id"]
             .as_str()
-            .and_then(cloud_generation::Model::for_backend)
+            .and_then(cloud_catalog::Model::for_backend)
             .is_some()
     {
         return Err(CoreError::Conflict(
@@ -2049,7 +2050,7 @@ async fn start_generation_job(
     input: GenerationInput,
     options: GenerationOptions,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    let cloud = cloud_generation::Model::for_backend(&options.backend_id)
+    let cloud = cloud_catalog::Model::for_backend(&options.backend_id)
         .map(|model| {
             model
                 .prepare(&core, &input, &options)
@@ -2057,7 +2058,12 @@ async fn start_generation_job(
         })
         .transpose()?;
     let mut parameters = if let Some((model, _)) = &cloud {
-        json!({"backend_id": options.backend_id, "provider": model.provider, "model": model.version})
+        let mut parameters = json!({"backend_id": options.backend_id, "provider": model.provider, "model": model.version});
+        let recorded = model.recorded_options(input.mode(), &options.tuning);
+        if !recorded.is_empty() {
+            parameters["tuning"] = json!(recorded);
+        }
+        parameters
     } else {
         core.check_model_generation(&input, &options)?;
         serde_json::to_value(&options)?
@@ -2085,7 +2091,9 @@ async fn start_generation_job(
             finish_job(
                 &core,
                 &job_id,
-                Ok(client.run(&core, &job_id, model, &input).await),
+                Ok(client
+                    .run(&core, &job_id, model, &input, &options.tuning)
+                    .await),
             );
             return;
         }
