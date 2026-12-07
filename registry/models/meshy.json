@@ -1,0 +1,49 @@
+{
+  "provider": "meshy",
+  "prompt_max_chars": 800,
+  "sources": [
+    "https://docs.meshy.ai/en/api/v2/models",
+    "https://docs.meshy.ai/en/api/v2/image-to-3d",
+    "https://docs.meshy.ai/en/api/v2/text-to-3d",
+    "https://docs.meshy.ai/en/api/deprecations"
+  ],
+  "models": [
+    {"backend":"meshy-75","version":"meshy-7.5","title":"Meshy 7.5","input_modes":["image","text"]},
+    {"backend":"meshy-71","version":"meshy-7.1","title":"Meshy 7.1","input_modes":["image","text"]},
+    {"backend":"meshy-6","version":"meshy-6","title":"Meshy 6","input_modes":["image","text"]},
+    {"backend":"meshy-6-lite","version":"meshy-6-lite","title":"Meshy 6 Lite","input_modes":["image","text"]},
+    {"backend":"meshy-t25","version":"meshy-t2.5","title":"Meshy T2.5","input_modes":["image","text"]},
+    {"backend":"meshy-t2","version":"meshy-t2","title":"Meshy T2","input_modes":["image","text"]},
+    {"backend":"meshy-7","version":"meshy-7","title":"Meshy 7 (legacy)","input_modes":["image"],"retire_at_unix":1798675200}
+  ],
+  "options": [
+    {"id":"should_texture","label":"Generate textures","section":"Output","kind":"boolean","default":true},
+    {"id":"auto_size","label":"Estimate real-world scale","section":"Output","kind":"boolean","default":false},
+    {"id":"origin_at","label":"Model origin","section":"Output","kind":"choice","values":["bottom","center"],"default":"bottom","requires":{"auto_size":[true]}},
+    {
+      "id":"texture_model","label":"Texture model","section":"Texture","kind":"choice","values":["meshy-7","meshy-n1","meshy-6-lite"],"default":"meshy-7",
+      "requires":{"should_texture":[true]},"input_modes":["image"]
+    },
+    {
+      "id":"texture_model","label":"Texture model","section":"Texture","kind":"choice","values":["meshy-7","meshy-n1","meshy-6-lite"],"default":"meshy-7",
+      "requires":{"should_texture":[true]},"input_modes":["text"],
+      "model_overrides":{"meshy-6":{"values":["meshy-7","meshy-6-lite"]},"meshy-6-lite":{"values":["meshy-7","meshy-6-lite"]}}
+    },
+    {"id":"texture_resolution","label":"Texture resolution","section":"Texture","kind":"choice","values":["2k","4k","8k"],"default":"2k","requires":{"should_texture":[true]},"variants":[{"when":{"texture_model":["meshy-n1","meshy-6-lite"]},"values":["2k"]}],"description":"Only the Meshy 7 texture model offers 4K or 8K; higher resolutions may cost more."},
+    {"id":"enable_pbr","label":"PBR maps","section":"Texture","kind":"boolean","default":false,"requires":{"texture_model":["meshy-7","meshy-6-lite"]}},
+    {"id":"texture_prompt","label":"Texture prompt","section":"Texture","kind":"text","max_chars":800,"requires":{"texture_model":["meshy-7","meshy-6-lite"]}},
+    {"id":"remove_lighting","label":"Remove lighting from base color","section":"Texture","kind":"boolean","default":true,"models":["meshy-6"],"input_modes":["text"],"requires":{"texture_model":["meshy-7"]}},
+
+    {"id":"geometry_resolution","label":"Geometry resolution","section":"Geometry","kind":"choice","values":["standard","2k","4k"],"default":"standard","models":["meshy-75","meshy-71"],"description":"Higher geometry resolution produces larger meshes and may cost more."},
+    {"id":"should_remesh","label":"Remesh generated geometry","section":"Geometry","kind":"boolean","default":false,"models":["meshy-75","meshy-71","meshy-6","meshy-6-lite","meshy-7"],"model_overrides":{"meshy-6-lite":{"default":true}}},
+    {"id":"topology","label":"Remesh topology","section":"Geometry","kind":"choice","values":["triangle","quad"],"default":"triangle","models":["meshy-75","meshy-71"],"requires":{"should_remesh":[true],"texture_model":[null,"meshy-7","meshy-6-lite"]},"description":"Quad-dominant remeshing changes the geometry, but GLB stores triangulated faces."},
+    {"id":"decimation_mode","label":"Adaptive face count","section":"Geometry","kind":"choice","values":[1,2,3,4],"models":["meshy-75","meshy-71","meshy-6","meshy-6-lite","meshy-7"],"requires":{"should_remesh":[true]},"description":"1: Ultra, 2: High, 3: Medium, 4: Low. Overrides the manual face target."},
+    {"id":"target_polycount","label":"Target face count","section":"Geometry","kind":"integer","min":100,"max":300000,"models":["meshy-75","meshy-71","meshy-6","meshy-6-lite","meshy-7"],"requires":{"should_remesh":[true],"decimation_mode":[null]},"description":"Leave blank for the provider default of 30,000 faces."},
+    {"id":"auto_polycount","label":"Estimate target face count","section":"Geometry","kind":"boolean","default":false,"input_modes":["image"],"models":["meshy-t25"]},
+    {"id":"target_polycount","label":"Target face count","section":"Geometry","kind":"integer","min":100,"max":30000,"models":["meshy-t25"],"requires":{"auto_polycount":[false,null]},"description":"Leave blank for the provider default of 15,000 faces."},
+    {"id":"target_polycount","label":"Target face count","section":"Geometry","kind":"integer","min":100,"max":15000,"models":["meshy-t2"],"description":"Leave blank for the provider default of 4,000 faces."},
+    {"id":"pose_mode","label":"Character pose","section":"Geometry","kind":"choice","values":["a-pose","t-pose"]},
+    {"id":"image_enhancement","label":"Improve reference image","section":"Reference","kind":"boolean","default":true,"input_modes":["image"],"models":["meshy-75","meshy-71","meshy-6","meshy-7"]},
+    {"id":"moderation","label":"Screen content before generation","section":"Reference","kind":"boolean","default":false}
+  ]
+}

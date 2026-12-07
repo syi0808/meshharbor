@@ -4,9 +4,10 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Field, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
+import { Textarea } from '@/components/ui/textarea';
 import { HelpTip } from './HelpTip';
 import { preferredModelBackend } from './model-backends';
-import type { GenerationModel, GenerationParameter, GenerationParameters, GenerationTuning, RuntimeInfo } from './types';
+import type { GenerationInputMode, GenerationModel, GenerationParameter, GenerationParameters, GenerationTuning, RuntimeInfo } from './types';
 
 type Draft = Record<string, string>;
 
@@ -52,22 +53,48 @@ export function selectableGenerationProfiles(runtime: RuntimeInfo | null): Gener
 }
 
 function parameterValue(parameter: GenerationParameter, draft: Draft): string {
-  return parameter.kind === 'fixed' ? String(parameter.default) : draft[parameter.id] ?? String(parameter.default);
+  const fallback = String(parameter.default ?? '');
+  if (parameter.kind === 'fixed') return fallback;
+  const value = draft[parameter.id] ?? fallback;
+  if (parameter.kind === 'choice' && parameter.variants?.length
+      && !parameter.values?.some(choice => String(choice) === value)) return fallback;
+  return value;
 }
 
-function parseParameter(parameter: GenerationParameter, input: string): number | string | boolean | null {
-  if (parameter.kind === 'choice') return parameter.values.find(value => String(value) === input) ?? null;
+function parseParameter(parameter: GenerationParameter, input: string): number | string | boolean | null | undefined {
+  // Undefined is an omitted optional field; null is invalid input.
+  if (parameter.default === null && input.trim() === '') return undefined;
+  if (parameter.kind === 'choice') return parameter.values?.find(value => String(value) === input) ?? null;
   if (parameter.kind === 'boolean') return input === 'true' ? true : input === 'false' ? false : null;
+  if (parameter.kind === 'text') {
+    return !input.includes('\0') && Array.from(input).length <= (parameter.max_chars ?? 0) ? input : null;
+  }
   if (input.trim() === '') return null;
   const value = Number(input);
   if (parameter.kind === 'fixed') return value === parameter.default ? value : null;
   if (parameter.kind === 'integer' && !Number.isSafeInteger(value)) return null;
   if (parameter.id === 'max_faces' && value > 0 && value < 4) return null;
-  return Number.isFinite(value) && value >= parameter.min && value <= (parameter.max ?? Number.MAX_SAFE_INTEGER) ? value : null;
+  return Number.isFinite(value) && value >= (parameter.min ?? Number.MIN_SAFE_INTEGER)
+    && value <= (parameter.max ?? Number.MAX_SAFE_INTEGER) ? value : null;
 }
 
-function parametersFor(profile: GenerationModel, posed: boolean) {
-  return profile.parameters.filter(parameter => !posed || !parameter.single_view_only);
+export function visibleGenerationParameters(profile: GenerationModel, mode: GenerationInputMode, draft: Draft, posed: boolean) {
+  if (!profile.cloud) return profile.parameters.filter(parameter => !posed || !parameter.single_view_only);
+  const values: GenerationTuning = {};
+  const applies = (conditions: GenerationParameter['requires']) =>
+    Object.entries(conditions ?? {}).every(([id, allowed]) => allowed.includes(values[id] ?? null));
+  const result: GenerationParameter[] = [];
+  for (const parameter of profile.cloud.parameters?.[mode] ?? []) {
+    if (!applies(parameter.requires)) continue;
+    let field = parameter;
+    for (const { when, ...changes } of parameter.variants ?? []) {
+      if (applies(when)) field = { ...field, ...changes };
+    }
+    const value = parseParameter(field, parameterValue(field, draft));
+    if (value !== undefined && value !== null) values[field.id] = value;
+    result.push(field);
+  }
+  return result;
 }
 
 function hasInvalidInterval(parameter: GenerationParameter, value: string, parameters: GenerationParameter[], draft: Draft): boolean {
@@ -76,13 +103,17 @@ function hasInvalidInterval(parameter: GenerationParameter, value: string, param
   return end !== undefined && Number(value) > Number(parameterValue(end, draft));
 }
 
-export function generationParameters(profile: GenerationModel, draft: Draft, posed: boolean): GenerationParameters | null {
+export function generationParameters(parameters: GenerationParameter[], draft: Draft, cloud: boolean): GenerationParameters | null {
   const tuning: GenerationTuning = {};
   const core: Record<string, number> = {};
-  for (const parameter of parametersFor(profile, posed)) {
-    const value = parseParameter(parameter, parameterValue(parameter, draft));
+  for (const parameter of parameters) {
+    const raw = parameterValue(parameter, draft);
+    const value = parseParameter(parameter, raw);
     if (value === null) return null;
-    if (parameter.tuning) tuning[parameter.id] = value;
+    if (value === undefined) continue;
+    if (cloud) {
+      if (draft[parameter.id] === raw) tuning[parameter.id] = value;
+    } else if (parameter.tuning) tuning[parameter.id] = value;
     else if (typeof value === 'number') core[parameter.id] = value;
   }
   for (const stage of ['structure', 'shape', 'texture']) {
@@ -93,36 +124,36 @@ export function generationParameters(profile: GenerationModel, draft: Draft, pos
   return { ...core, ...(Object.keys(tuning).length ? { tuning } : {}) };
 }
 
-export function GenerationParameterFields({ profile, draft, posed, disabled, onChange }: {
-  profile: GenerationModel;
+export function GenerationParameterFields({ parameters, draft, cloud, disabled, onChange }: {
+  parameters: GenerationParameter[];
   draft: Draft;
-  posed: boolean;
+  cloud: boolean;
   disabled: boolean;
   onChange: (id: string, value: string) => void;
 }) {
   const sections = new Map<string, GenerationParameter[]>();
-  for (const parameter of parametersFor(profile, posed)) {
+  for (const parameter of parameters) {
     const group = parameter.section ?? 'Output';
     sections.set(group, [...(sections.get(group) ?? []), parameter]);
   }
-  return <Accordion key={profile.id} type="multiple" defaultValue={['Output', 'Sampling']} className="min-w-0">
-    {[...sections].map(([section, parameters]) => <AccordionItem key={section} value={section}>
+  return <Accordion type="multiple" defaultValue={cloud ? ['Output', 'Geometry'] : ['Output', 'Sampling']} className="min-w-0">
+    {[...sections].map(([section, fields]) => <AccordionItem key={section} value={section}>
       <AccordionTrigger className="items-center gap-2 focus-visible:border-ring">
         <span>{section}</span>
-        {parameters.some(parameter => {
+        {fields.some(parameter => {
           const value = parameterValue(parameter, draft);
-          return parseParameter(parameter, value) === null || hasInvalidInterval(parameter, value, profile.parameters, draft);
+          return parseParameter(parameter, value) === null || hasInvalidInterval(parameter, value, parameters, draft);
         }) && <Badge variant="destructive">Check values</Badge>}
       </AccordionTrigger>
       <AccordionContent className="px-1">
       <FieldSet className="min-w-0">
       <FieldLegend variant="label" className="sr-only">{section}</FieldLegend>
       <FieldGroup className="gap-3">
-        {parameters.map(parameter => {
+        {fields.map(parameter => {
           const id = `generation-parameter-${parameter.id}`;
           const value = parameterValue(parameter, draft);
           const invalid = parseParameter(parameter, value) === null;
-          const invalidInterval = hasInvalidInterval(parameter, value, profile.parameters, draft);
+          const invalidInterval = hasInvalidInterval(parameter, value, parameters, draft);
           const describedBy = invalid || invalidInterval ? `${id}-error` : undefined;
           const label = <>
             <FieldLabel htmlFor={id}>{parameter.label}</FieldLabel>
@@ -135,19 +166,26 @@ export function GenerationParameterFields({ profile, draft, posed, disabled, onC
               {label}
             </div> : <>
               <div className="flex items-center gap-1">{label}</div>
-              {parameter.kind === 'choice' ? <NativeSelect id={id} className="w-full" value={value} disabled={disabled}
+              {parameter.kind === 'choice' ? <NativeSelect id={id} className="w-full" value={value}
+                disabled={disabled || parameter.default !== null && parameter.values?.length === 1}
                 aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)}>
-                {parameter.values.map(option => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}
-              </NativeSelect> : <Input id={id} type="number" value={value} disabled={disabled}
+                {parameter.default === null && <NativeSelectOption value="">Provider default</NativeSelectOption>}
+                {parameter.values?.map(option => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}
+              </NativeSelect> : parameter.kind === 'text' ? <Textarea id={id} value={value} disabled={disabled}
+                aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)} />
+                : <Input id={id} type="number" value={value} disabled={disabled}
                 readOnly={parameter.kind === 'fixed'} min={parameter.kind === 'fixed' ? undefined : parameter.min}
-                max={parameter.kind === 'fixed' ? undefined : parameter.max ?? Number.MAX_SAFE_INTEGER}
+                max={parameter.kind === 'fixed' ? undefined : parameter.max}
+                placeholder={parameter.default === null ? 'Provider default' : undefined}
                 step={parameter.kind === 'number' ? 'any' : 1}
                 aria-invalid={invalid || invalidInterval} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)} />}
             </>}
             {(invalid || invalidInterval) && <FieldError id={`${id}-error`}>{invalidInterval ? 'Start must not exceed end.'
-              : parameter.kind === 'integer' || parameter.kind === 'number'
-                ? `Enter ${parameter.kind === 'integer' ? 'a whole number' : 'a number'} from ${parameter.min.toLocaleString()} to ${(parameter.max ?? Number.MAX_SAFE_INTEGER).toLocaleString()}.`
-                : 'Choose a supported value.'}</FieldError>}
+              : parameter.kind === 'text' ? `Use at most ${parameter.max_chars} characters and no NUL characters.`
+                : parameter.kind === 'integer' || parameter.kind === 'number'
+                  ? `Enter ${parameter.kind === 'integer' ? 'a whole number' : 'a number'}${parameter.min !== undefined && parameter.max !== undefined
+                    ? ` from ${parameter.min.toLocaleString()} to ${parameter.max.toLocaleString()}` : ''}.`
+                  : 'Choose a supported value.'}</FieldError>}
           </Field>;
         })}
       </FieldGroup>

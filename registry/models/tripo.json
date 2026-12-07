@@ -1,0 +1,50 @@
+{
+  "provider": "tripo",
+  "prompt_max_chars": 1024,
+  "sources": [
+    "https://developers.tripo3d.com/en/docs/generation-image-to-model/standard",
+    "https://developers.tripo3d.com/en/docs/generation-text-to-model/standard",
+    "https://developers.tripo3d.com/en/docs/generation-image-to-model/p",
+    "https://developers.tripo3d.com/en/docs/generation-text-to-model/p",
+    "https://developers.tripo3d.ai/en/docs/h35-model"
+  ],
+  "models": [
+    {"backend":"tripo-h35","version":"v3.5-20261108","title":"Tripo H3.5 (preview)","input_modes":["image","text"]},
+    {"backend":"tripo-h31","version":"v3.1-20260211","title":"Tripo H3.1","input_modes":["image","text"]},
+    {"backend":"tripo-h30","version":"v3.0-20250812","title":"Tripo H3.0","input_modes":["image","text"]},
+    {"backend":"tripo-p2","version":"P2-20260801","title":"Tripo P2","input_modes":["image","text"]},
+    {"backend":"tripo-p1","version":"P1-20260311","title":"Tripo P1","input_modes":["image","text"]}
+  ],
+  "options": [
+    {"id":"texture","label":"Generate textures","section":"Output","kind":"boolean","default":true},
+    {"id":"pbr","label":"PBR maps","section":"Output","kind":"boolean","default":true,"requires":{"texture":[true]}},
+    {"id":"auto_size","label":"Estimate real-world scale","section":"Output","kind":"boolean","default":false},
+    {"id":"export_uv","label":"Unwrap UVs","section":"Output","kind":"boolean","default":true},
+    {"id":"export_orientation","label":"Export forward axis","section":"Output","kind":"choice","values":["+x","-x","+y","-y"],"description":"Leave unset to use the provider default, especially if you plan to process this model again with Tripo."},
+    {"id":"compress","label":"Mesh compression","section":"Output","kind":"choice","values":["geometry"],"models":["tripo-h35","tripo-h31","tripo-h30"],"description":"Geometry uses meshopt compression in the generated GLB."},
+
+    {"id":"geometry_quality","label":"Geometry quality","section":"Geometry","kind":"choice","values":["standard","detailed"],"default":"standard","models":["tripo-h35","tripo-h31","tripo-h30"],"description":"Detailed geometry may cost more credits."},
+    {"id":"smart_low_poly","label":"Smart low poly","section":"Geometry","kind":"boolean","default":false,"models":["tripo-h31","tripo-h30"]},
+    {"id":"face_limit","label":"Face limit","section":"Geometry","kind":"integer","description":"Leave blank to let Tripo choose.","model_overrides":{
+      "tripo-h35":{"min":1,"max":2000000,"variants":[{"when":{"geometry_quality":["detailed"]},"max":5000000}]},
+      "tripo-h31":{"min":1,"max":1500000,"variants":[{"when":{"geometry_quality":["detailed"]},"max":2000000},{"when":{"smart_low_poly":[true]},"min":500,"max":20000}]},
+      "tripo-h30":{"min":1,"max":1000000,"variants":[{"when":{"geometry_quality":["detailed"]},"max":2000000},{"when":{"smart_low_poly":[true]},"min":500,"max":20000}]},
+      "tripo-p2":{"min":48,"max":50000},
+      "tripo-p1":{"min":50,"max":20000}
+    }},
+    {"id":"generate_parts","label":"Generate editable parts","section":"Geometry","kind":"boolean","default":false,"models":["tripo-h35","tripo-h31","tripo-h30"],"requires":{"texture":[false],"smart_low_poly":[false,null]},"description":"Generates segmented geometry and may cost additional credits."},
+
+    {"id":"texture_version","label":"Texture model version","section":"Texture","kind":"choice","values":["v3.5-20260815","v3.0-20250812"],"requires":{"texture":[true]},"description":"Tripo runs the v3.0 compatibility value on the current v3.5 texture model."},
+    {"id":"texture_quality","label":"Texture quality","section":"Texture","kind":"choice","values":["fast","standard","detailed","extreme"],"default":"standard","requires":{"texture":[true]},"description":"Detailed and extreme textures may cost more credits."},
+    {"id":"delight","label":"Remove baked lighting","section":"Texture","kind":"boolean","default":false,"requires":{"texture":[true]},"variants":[{"when":{"texture_version":["v3.5-20260815"]},"default":true}]},
+    {"id":"texture_alignment","label":"Texture alignment","section":"Texture","kind":"choice","values":["original_image","geometry"],"default":"original_image","input_modes":["image"],"requires":{"texture":[true]}},
+    {"id":"orientation","label":"Align model to the reference","section":"Reference","kind":"choice","values":["default","align_image"],"default":"default","input_modes":["image"],"requires":{"texture":[true]}},
+    {"id":"enable_image_autofix","label":"Improve reference image","section":"Reference","kind":"boolean","default":false,"input_modes":["image"]},
+    {"id":"upscale","label":"Upscale reference image","section":"Reference","kind":"boolean","default":false,"models":["tripo-h35"],"description":"Upscales a low-resolution input, including the intermediate reference for text generation."},
+    {"id":"negative_prompt","label":"Negative prompt","section":"Reference","kind":"text","max_chars":255,"input_modes":["text"]},
+
+    {"id":"model_seed","label":"Geometry seed","section":"Sampling","kind":"integer","description":"Leave blank for a random seed."},
+    {"id":"image_seed","label":"Intermediate image seed","section":"Sampling","kind":"integer","input_modes":["text"],"description":"Leave blank for a random seed."},
+    {"id":"texture_seed","label":"Texture seed","section":"Sampling","kind":"integer","requires":{"texture":[true]},"description":"Leave blank for a random seed."}
+  ]
+}
