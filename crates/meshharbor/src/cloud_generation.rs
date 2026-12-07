@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -26,7 +26,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
     ApiError, AppState,
-    cloud_catalog::{MODELS, Model, Options, Parameter},
+    cloud_catalog::{MODELS, Model, Options, OutputFormat, Parameter},
 };
 
 const MAX_KEY_BYTES: usize = 512;
@@ -156,6 +156,7 @@ impl Model {
             title: &self.title,
             input_modes: &self.input_modes,
             prompt_max_chars: self.prompt_max_chars,
+            output_formats: &self.output_formats,
             parameters,
             connected,
         }
@@ -223,6 +224,7 @@ pub(crate) struct CloudModel {
     title: &'static str,
     input_modes: &'static [GenerationInputMode],
     prompt_max_chars: usize,
+    output_formats: &'static [OutputFormat],
     parameters: BTreeMap<&'static str, &'static [Parameter]>,
     connected: bool,
 }
@@ -325,11 +327,6 @@ pub(crate) struct CloudClient {
     base: String,
     #[cfg(test)]
     mock_origin: Option<String>,
-}
-
-enum RemoteState {
-    Pending,
-    Complete(Url),
 }
 
 impl CloudClient {
@@ -492,11 +489,17 @@ impl CloudClient {
             (Provider::Meshy, true) => ("/image-to-3d", "image_url"),
             (Provider::Meshy, false) => ("/text-to-3d", "prompt"),
         };
+        let format = OutputFormat::from_options(options);
         let mut body = options.clone();
+        body.remove("output_format");
         body.insert(input_field.into(), json!(input));
         match self.provider {
             Provider::Tripo => {
                 body.insert("model".into(), json!(model));
+                if requires_tripo_conversion(format, options) {
+                    // Tripo recommends applying orientation at the last conversion step.
+                    body.remove("export_orientation");
+                }
                 let textured = body
                     .entry("texture".into())
                     .or_insert(json!(true))
@@ -509,11 +512,17 @@ impl CloudClient {
                     .is_some_and(|value| value == true)
                 {
                     body.remove("smart_low_poly");
+                    body.remove("quad");
                 }
             }
             Provider::Meshy => {
                 body.insert("ai_model".into(), json!(model));
-                body.insert("target_formats".into(), json!(["glb"]));
+                let targets = if format == OutputFormat::Glb {
+                    json!(["glb"])
+                } else {
+                    json!(["glb", format])
+                };
+                body.insert("target_formats".into(), targets);
                 if body
                     .entry("should_texture".into())
                     .or_insert(json!(true))
@@ -525,12 +534,20 @@ impl CloudClient {
                 }
             }
         }
-        let request = self.request(reqwest::Method::POST, path).json(&body);
+        self.submit_task(path, &body).await
+    }
+
+    async fn submit_task(
+        &self,
+        path: &str,
+        body: &Options,
+    ) -> CoreResult<(String, Option<Duration>)> {
+        let request = self.request(reqwest::Method::POST, path).json(body);
         // An ambiguous submission is never repeated: the provider may already have accepted it.
         let unknown = || {
             self.provider.error(
-            "Submission outcome is unknown. Check your provider dashboard before generating again.",
-        )
+                "Submission outcome is unknown. Check your provider dashboard before trying again.",
+            )
         };
         let response = request.send().await.map_err(|_| unknown())?;
         if response.status().is_server_error() || response.status() == StatusCode::REQUEST_TIMEOUT {
@@ -553,7 +570,7 @@ impl CloudClient {
             .ok_or_else(unknown)
     }
 
-    fn task_state(&self, body: &Value, task_id: &str) -> CoreResult<RemoteState> {
+    fn task_output(&self, mut body: Value, task_id: &str) -> CoreResult<Option<Value>> {
         let id_field = if self.provider == Provider::Tripo {
             "task_id"
         } else {
@@ -565,12 +582,9 @@ impl CloudClient {
                 .error("The provider returned a different or missing task ID."));
         }
         match (self.provider, body["status"].as_str()) {
-            (Provider::Tripo, Some("success")) => self
-                .download_url(&body["output"]["model_url"])
-                .map(RemoteState::Complete),
-            (Provider::Meshy, Some("SUCCEEDED")) => self
-                .download_url(&body["output"]["model_urls"]["glb"])
-                .map(RemoteState::Complete),
+            (Provider::Tripo, Some("success")) | (Provider::Meshy, Some("SUCCEEDED")) => {
+                Ok(Some(body["output"].take()))
+            }
             (Provider::Tripo, Some("failed" | "cancelled" | "banned" | "expired"))
             | (Provider::Meshy, Some("FAILED" | "CANCELED" | "CANCELLED")) => {
                 Err(self.provider.error(
@@ -578,7 +592,7 @@ impl CloudClient {
                 ))
             }
             (Provider::Tripo, Some(_)) | (Provider::Meshy, Some("PENDING" | "IN_PROGRESS")) => {
-                Ok(RemoteState::Pending)
+                Ok(None)
             }
             _ => Err(self.provider.error("Unexpected task status.")),
         }
@@ -590,7 +604,7 @@ impl CloudClient {
             .and_then(|value| Url::parse(value).ok())
             .ok_or_else(|| {
                 self.provider
-                    .error("The task did not return a GLB download URL.")
+                    .error("The task did not return a download URL for the requested file.")
             })?;
         #[cfg(test)]
         if self.mock_origin.as_deref() == Some(url.origin().ascii_serialization().as_str()) {
@@ -616,7 +630,7 @@ impl CloudClient {
         Ok(url)
     }
 
-    async fn poll(&self, task_id: &str, first_delay: Option<Duration>) -> CoreResult<Url> {
+    async fn poll(&self, task_id: &str, first_delay: Option<Duration>) -> CoreResult<Value> {
         let path = format!("/tasks/{task_id}");
         let deadline = Instant::now() + POLL_LIMIT;
         let default_delay = Duration::from_secs(if self.provider == Provider::Tripo {
@@ -639,8 +653,8 @@ impl CloudClient {
                 delay = retry_after(&response).unwrap_or(default_delay);
                 if response.status().is_success() {
                     let body = self.json(response).await?;
-                    if let RemoteState::Complete(url) = self.task_state(&body, task_id)? {
-                        return Ok(url);
+                    if let Some(output) = self.task_output(body, task_id)? {
+                        return Ok(output);
                     }
                 } else if response.status() != StatusCode::TOO_MANY_REQUESTS
                     && !response.status().is_server_error()
@@ -651,6 +665,85 @@ impl CloudClient {
             let wake = (Instant::now() + delay).min(deadline);
             tokio::time::sleep_until(wake).await;
         }
+    }
+
+    async fn download(&self, url: Url, limit: usize) -> CoreResult<Vec<u8>> {
+        // Never attach provider credentials to signed storage URLs.
+        let mut response = self
+            .send(self.client.get(url).timeout(Duration::from_secs(180)))
+            .await?;
+        let bytes = self.read_response(&mut response, limit).await?;
+        if bytes.is_empty() {
+            return Err(self.provider.error("The provider returned an empty file."));
+        }
+        Ok(bytes)
+    }
+
+    async fn meshy_export(
+        &self,
+        output: &Value,
+        format: OutputFormat,
+        limit: usize,
+    ) -> CoreResult<Vec<u8>> {
+        let urls = &output["model_urls"];
+        let url = self.download_url(&urls[format.extension()])?;
+        if format != OutputFormat::Obj || urls["mtl"].is_null() {
+            return self.download(url, limit).await;
+        }
+
+        // Meshy delivers OBJ materials and texture maps as separate signed files.
+        let mtl = self.download_url(&urls["mtl"])?;
+        let mut files = BTreeMap::new();
+        for url in std::iter::once(url).chain(std::iter::once(mtl)).chain(
+            output["texture_urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .flat_map(|maps| maps.values())
+                .filter(|url| !url.is_null())
+                .map(|url| self.download_url(url))
+                .collect::<CoreResult<Vec<_>>>()?,
+        ) {
+            let name = url
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .filter(|name| {
+                    !name.is_empty()
+                        && !matches!(*name, "." | "..")
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                        })
+                })
+                .ok_or_else(|| {
+                    self.provider
+                        .error("The OBJ package contains an unsupported file name.")
+                })?;
+            if let Some(previous) = files.insert(name.to_owned(), url.clone())
+                && previous.path() != url.path()
+            {
+                return Err(self
+                    .provider
+                    .error("The OBJ package contains duplicate file names."));
+            }
+        }
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut remaining = limit;
+        for (name, url) in files {
+            let bytes = self.download(url, remaining).await?;
+            remaining -= bytes.len();
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .map_err(io::Error::other)?;
+            archive.write_all(&bytes)?;
+        }
+        let bytes = archive.finish().map_err(io::Error::other)?.into_inner();
+        if bytes.len() > limit {
+            return Err(self
+                .provider
+                .error("The OBJ package exceeds the supported size."));
+        }
+        Ok(bytes)
     }
 
     fn check_connection(&self, store: &Store) -> CoreResult<()> {
@@ -672,13 +765,20 @@ impl CloudClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let store = core.store();
+        let format = OutputFormat::from_options(options);
+        let native_fbx = self.provider == Provider::Tripo && native_tripo_fbx(format, options);
+        let primary_format = if native_fbx {
+            OutputFormat::Fbx
+        } else {
+            OutputFormat::Glb
+        };
         check_cancellation(store, job_id)?;
         model.check_availability()?;
         self.check_connection(store)?;
         let (provider_input, name) = match input {
             GenerationInput::Text { prompt } => (
                 prompt.trim().to_owned(),
-                format!("{}-generated.glb", model.backend),
+                format!("{}-generated", model.backend),
             ),
             GenerationInput::Image { asset_id } => {
                 store.update_running_job_stage(job_id, "prepare_references")?;
@@ -698,9 +798,10 @@ impl CloudClient {
                     .name
                     .rsplit_once('.')
                     .map_or(asset.name.as_str(), |(stem, _)| stem);
-                (data, format!("{stem}-generated.glb"))
+                (data, format!("{stem}-generated"))
             }
         };
+        let name = format!("{name}.{}", primary_format.extension());
         check_cancellation(store, job_id)?;
         model.check_availability()?;
         self.check_connection(store)?;
@@ -716,17 +817,50 @@ impl CloudClient {
         store.record_cloud_generation_task(job_id, &task_id)?;
         drop(provider_input);
         store.update_running_job_stage(job_id, "wait_for_cloud_task")?;
-        let url = while_active(store, job_id, self.poll(&task_id, poll_delay)).await?;
+        let output = while_active(store, job_id, self.poll(&task_id, poll_delay)).await?;
+        let url = self.download_url(match self.provider {
+            Provider::Tripo => &output["model_url"],
+            Provider::Meshy => &output["model_urls"]["glb"],
+        })?;
+        let conversion = if self.provider == Provider::Tripo
+            && requires_tripo_conversion(format, options)
+        {
+            check_cancellation(store, job_id)?;
+            self.check_connection(store)?;
+            store.update_running_job_stage(job_id, "submit_cloud_conversion")?;
+            let mut args = Options::from([
+                ("input".into(), json!(task_id)),
+                (
+                    "format".into(),
+                    json!(format.extension().to_ascii_uppercase()),
+                ),
+            ]);
+            if let Some(orientation) = options.get("export_orientation") {
+                args.insert("export_orientation".into(), orientation.clone());
+            }
+            let (conversion_id, delay) = self.submit_task("/models/convert", &args).await?;
+            store.record_cloud_conversion_task(job_id, &conversion_id)?;
+            store.update_running_job_stage(job_id, "wait_for_cloud_conversion")?;
+            let converted = while_active(store, job_id, self.poll(&conversion_id, delay)).await?;
+            Some((conversion_id, self.download_url(&converted["model_url"])?))
+        } else {
+            None
+        };
         check_cancellation(store, job_id)?;
         store.update_running_job_stage(job_id, "download_cloud_model")?;
-        // Signed storage URLs must never receive the provider authorization header.
-        let bytes = while_active(store, job_id, async {
-            let mut response = self
-                .send(self.client.get(url).timeout(Duration::from_secs(180)))
-                .await?;
-            self.read_response(&mut response, MAX_ASSET_BYTES).await
-        })
-        .await?;
+        let bytes = while_active(store, job_id, self.download(url, MAX_ASSET_BYTES)).await?;
+        let export = if format == primary_format {
+            None
+        } else {
+            store.update_running_job_stage(job_id, "download_cloud_export")?;
+            let limit = MAX_ASSET_BYTES - bytes.len();
+            let data = if let Some((_, url)) = &conversion {
+                while_active(store, job_id, self.download(url.clone(), limit)).await?
+            } else {
+                while_active(store, job_id, self.meshy_export(&output, format, limit)).await?
+            };
+            Some((export_mime(format, &data), data))
+        };
         let elapsed_ms = started.elapsed().as_millis();
         let metadata = json!({
             "operation": MODEL_GENERATION_OPERATION,
@@ -735,18 +869,24 @@ impl CloudClient {
             "provider": self.provider,
             "model": model.version,
             "cloud_task_id": task_id,
+            "output_format": format,
+            "cloud_conversion_task_id": conversion.as_ref().map(|(id, _)| id),
             "elapsed_ms": elapsed_ms,
         });
         let commit_core = core.clone();
         let commit_job = job_id.to_owned();
         let source_id = input.asset_id().map(str::to_owned);
         let asset = tokio::task::spawn_blocking(move || {
-            commit_core.commit_generated_glb_for_job(
+            let artifact = export
+                .as_ref()
+                .map(|(mime, bytes)| ("cloud_export", *mime, bytes.as_slice()));
+            commit_core.commit_cloud_generation_for_job(
                 &commit_job,
                 &name,
                 &bytes,
                 source_id.as_deref(),
                 metadata,
+                artifact.as_slice(),
             )
         })
         .await
@@ -757,8 +897,34 @@ impl CloudClient {
             "provider": self.provider,
             "model": model.version,
             "cloud_task_id": task_id,
+            "output_format": format,
+            "cloud_conversion_task_id": conversion.as_ref().map(|(id, _)| id),
             "elapsed_ms": elapsed_ms,
         }))
+    }
+}
+
+fn native_tripo_fbx(format: OutputFormat, options: &Options) -> bool {
+    format == OutputFormat::Fbx && options.get("quad").and_then(Value::as_bool) == Some(true)
+}
+
+fn requires_tripo_conversion(format: OutputFormat, options: &Options) -> bool {
+    format != OutputFormat::Glb && !native_tripo_fbx(format, options)
+}
+
+fn export_mime(format: OutputFormat, bytes: &[u8]) -> &'static str {
+    match format {
+        OutputFormat::Glb => "model/gltf-binary",
+        OutputFormat::Gltf if bytes.starts_with(b"glTF") => "model/gltf-binary",
+        OutputFormat::Gltf | OutputFormat::Obj if bytes.starts_with(b"PK\x03\x04") => {
+            "application/zip"
+        }
+        OutputFormat::Gltf => "model/gltf+json",
+        OutputFormat::Fbx => "application/vnd.autodesk.fbx",
+        OutputFormat::Obj => "model/obj",
+        OutputFormat::Stl => "model/stl",
+        OutputFormat::Usdz => "model/vnd.usdz+zip",
+        OutputFormat::ThreeMf => "model/3mf",
     }
 }
 
@@ -821,7 +987,11 @@ mod tests {
 
     const KEY: &str = "test-provider-key";
     const TASK_ID: &str = "provider-task-123";
+    const CONVERT_ID: &str = "provider-convert-123";
     const PROMPT: &str = "A blue ceramic cup";
+    const FBX: &[u8] = b"; FBX 7.4.0 project file\nFBXHeaderExtension: {\n\tFBXVersion: 7400\n}\n";
+    const OBJ: &[u8] = b"mtllib signed.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    const MTL: &[u8] = b"newmtl material\nmap_Kd texture_0.png\n";
 
     #[derive(Clone)]
     struct MockProvider {
@@ -846,9 +1016,20 @@ mod tests {
     async fn mock_provider(State(mock): State<MockProvider>, request: Request) -> AxumResponse {
         let path = request.uri().path().to_owned();
         let provider = mock.model.provider;
-        if path == "/signed.glb" {
+        let format = OutputFormat::from_options(&mock.options);
+        let needs_conversion =
+            provider == Provider::Tripo && requires_tripo_conversion(format, &mock.options);
+        let native_fbx = provider == Provider::Tripo && native_tripo_fbx(format, &mock.options);
+        if path.starts_with("/signed.") || path == "/texture_0.png" {
             assert!(!request.headers().contains_key(header::AUTHORIZATION));
-            return minimal_triangle_glb().into_response();
+            return match path.as_str() {
+                "/signed.glb" => minimal_triangle_glb().into_response(),
+                "/signed.fbx" => FBX.into_response(),
+                "/signed.obj" => OBJ.into_response(),
+                "/signed.mtl" => MTL.into_response(),
+                "/texture_0.png" => minimal_png().into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            };
         }
         assert_eq!(
             request.headers()[header::AUTHORIZATION],
@@ -885,7 +1066,12 @@ mod tests {
                 assert_eq!(mock.submissions.fetch_add(1, Ordering::Relaxed), 0);
                 let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
                 let json: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(json.get("output_format").is_none());
                 for (field, value) in &mock.options {
+                    if field == "output_format" || needs_conversion && field == "export_orientation" {
+                        assert!(json.get(field).is_none());
+                        continue;
+                    }
                     assert_eq!(&json[field], value, "{field}");
                 }
                 if mock.image {
@@ -906,7 +1092,7 @@ mod tests {
                 }
                 if provider == Provider::Tripo {
                     assert_eq!(json["model"], mock.model.version);
-                    assert!(json.get("quad").is_none());
+                    assert_eq!(json.get("quad").and_then(Value::as_bool) == Some(true), native_fbx);
                     if mock.options.get("texture") == Some(&json!(false)) {
                         assert_eq!(json["pbr"], false);
                     }
@@ -918,11 +1104,23 @@ mod tests {
                     } else if !mock.options.contains_key("texture_model") {
                         assert_eq!(json["texture_model"], "meshy-7");
                     }
-                    assert_eq!(json["target_formats"], json!(["glb"]));
+                    let expected = if format == OutputFormat::Glb { json!(["glb"]) } else { json!(["glb", format]) };
+                    assert_eq!(json["target_formats"], expected);
                     assert!(json.get("mode").is_none());
                     mock.payload(json!({"id": TASK_ID}))
                 }
             }
+            "/v3/models/convert" => {
+                assert!(needs_conversion);
+                assert_eq!(request.method(), reqwest::Method::POST);
+                let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body, json!({"input":TASK_ID,"format":"FBX","export_orientation":"-y"}));
+                mock.payload(json!({"task_id": CONVERT_ID}))
+            }
+            "/v3/tasks/provider-convert-123" => mock.payload(json!({
+                "task_id":CONVERT_ID,"status":"success","output":{"model_url":format!("{}/signed.fbx?signature=test", mock.origin)}
+            })),
             "/v3/tasks/provider-task-123" | "/openapi/v2/tasks/provider-task-123" => {
                 let poll = mock.polls.fetch_add(1, Ordering::Relaxed);
                 if mock.image
@@ -934,11 +1132,21 @@ mod tests {
                 }
                 let url = format!("{}/signed.glb?signature=test", mock.origin);
                 if provider == Provider::Tripo {
+                    let url = if native_fbx { format!("{}/signed.fbx?signature=test", mock.origin) } else { url };
                     mock.payload(
                         json!({"task_id":TASK_ID,"status":"success","output":{"model_url":url}}),
                     )
                 } else {
-                    mock.payload(json!({"id":TASK_ID,"status":"SUCCEEDED","output":{"model_urls":{"glb":url}}}))
+                    let mut output = json!({"model_urls":{"glb":url}});
+                    if format != OutputFormat::Glb {
+                        let extension = format.extension();
+                        output["model_urls"][extension] = json!(format!("{}/signed.{extension}?signature=test", mock.origin));
+                    }
+                    if format == OutputFormat::Obj {
+                        output["model_urls"]["mtl"] = json!(format!("{}/signed.mtl?signature=test", mock.origin));
+                        output["texture_urls"] = json!([{"base_color":format!("{}/texture_0.png?signature=test", mock.origin)}]);
+                    }
+                    mock.payload(json!({"id":TASK_ID,"status":"SUCCEEDED","output":output}))
                 }
             }
             _ => StatusCode::NOT_FOUND.into_response(),
@@ -969,13 +1177,16 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
                 let tuning = serde_json::from_value::<Options>(match (model.backend.as_str(), mode) {
+                    ("tripo-h35", GenerationInputMode::Text) => json!({"output_format":"fbx","export_orientation":"-y"}),
                     ("tripo-h35", _) => json!({"upscale":true, "geometry_quality":"detailed", "face_limit":4000000}),
                     ("tripo-h31", GenerationInputMode::Text) => json!({"negative_prompt":"No handles", "model_seed":123}),
                     ("tripo-h30", GenerationInputMode::Text) => json!({"texture":false,"generate_parts":true}),
                     ("tripo-p1", _) => json!({"texture":false, "face_limit":4000}),
+                    ("tripo-p2", GenerationInputMode::Text) => json!({"output_format":"fbx","quad":true,"face_limit":25000}),
+                    ("meshy-75", GenerationInputMode::Text) => json!({"output_format":"fbx"}),
                     ("meshy-75", _) => json!({"geometry_resolution":"4k", "texture_resolution":"8k"}),
                     ("meshy-6-lite", _) => json!({"should_texture":false}),
-                    ("meshy-t25", GenerationInputMode::Image) => json!({"texture_model":"meshy-n1", "auto_polycount":true}),
+                    ("meshy-t25", GenerationInputMode::Image) => json!({"output_format":"obj", "texture_model":"meshy-n1", "auto_polycount":true}),
                     _ => json!({}),
                 }).unwrap();
                 let mock = MockProvider {
@@ -1025,6 +1236,53 @@ mod tests {
                 assert_eq!(asset.metadata["cloud_task_id"], TASK_ID);
                 assert_eq!(asset.metadata["model"], model.version);
                 assert_eq!(asset.source_asset_id.as_deref(), input.asset_id());
+                let format = OutputFormat::from_options(&options.tuning);
+                assert_eq!(asset.metadata["output_format"], json!(format));
+                if model.provider == Provider::Tripo
+                    && requires_tripo_conversion(format, &options.tuning)
+                {
+                    assert_eq!(saved.parameters["cloud_conversion_task_id"], CONVERT_ID);
+                } else {
+                    assert!(saved.parameters["cloud_conversion_task_id"].is_null());
+                }
+                let export = asset
+                    .artifacts
+                    .iter()
+                    .find(|artifact| artifact.kind == "cloud_export");
+                if native_tripo_fbx(format, &options.tuning) {
+                    assert!(export.is_none());
+                    assert!(asset.name.ends_with(".fbx"));
+                    assert_eq!(
+                        core.store()
+                            .read_artifact(&asset.artifacts[0].id)
+                            .unwrap()
+                            .bytes,
+                        FBX
+                    );
+                } else if let Some(export) = export {
+                    assert_eq!(asset.mime_type, "model/gltf-binary");
+                    let bytes = core.store().read_artifact(&export.id).unwrap().bytes;
+                    if format == OutputFormat::Obj {
+                        assert_eq!(export.mime_type, "application/zip");
+                        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+                        assert_eq!(archive.len(), 3);
+                        for (name, expected) in [
+                            ("signed.obj", OBJ),
+                            ("signed.mtl", MTL),
+                            ("texture_0.png", &minimal_png()[..]),
+                        ] {
+                            let mut file = archive.by_name(name).unwrap();
+                            let mut bytes = Vec::new();
+                            file.read_to_end(&mut bytes).unwrap();
+                            assert_eq!(bytes, expected);
+                        }
+                    } else {
+                        assert_eq!(export.mime_type, "application/vnd.autodesk.fbx");
+                        assert_eq!(bytes, FBX);
+                    }
+                } else {
+                    assert_eq!(format, OutputFormat::Glb);
+                }
                 assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
                 assert!(!serde_json::to_string(&saved).unwrap().contains(PROMPT));
                 assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);

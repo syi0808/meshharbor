@@ -142,6 +142,7 @@ export interface CloudModel {
   title: string;
   input_modes?: GenerationInputMode[];
   prompt_max_chars: number;
+  output_formats?: Array<'glb' | 'gltf' | 'fbx' | 'obj' | 'stl' | 'usdz' | '3mf'>;
   parameters?: Partial<Record<GenerationInputMode, GenerationParameter[]>>;
   connected: boolean;
 }

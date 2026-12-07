@@ -34,8 +34,43 @@ struct ModelEntry {
     version: String,
     title: String,
     input_modes: Vec<GenerationInputMode>,
+    output_formats: Vec<OutputFormat>,
     #[serde(default)]
     retire_at_unix: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OutputFormat {
+    Glb,
+    Gltf,
+    Fbx,
+    Obj,
+    Stl,
+    Usdz,
+    #[serde(rename = "3mf")]
+    ThreeMf,
+}
+
+impl OutputFormat {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Glb => "glb",
+            Self::Gltf => "gltf",
+            Self::Fbx => "fbx",
+            Self::Obj => "obj",
+            Self::Stl => "stl",
+            Self::Usdz => "usdz",
+            Self::ThreeMf => "3mf",
+        }
+    }
+
+    pub(crate) fn from_options(options: &Options) -> Self {
+        options
+            .get("output_format")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or(Self::Glb)
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +189,7 @@ pub(crate) struct Model {
     pub(crate) version: String,
     pub(crate) title: String,
     pub(crate) input_modes: Vec<GenerationInputMode>,
+    pub(crate) output_formats: Vec<OutputFormat>,
     pub(crate) prompt_max_chars: usize,
     retire_at_unix: Option<u64>,
     image: Vec<Parameter>,
@@ -176,11 +212,28 @@ fn load_catalog(source: &str) -> Vec<Model> {
         .models
         .into_iter()
         .map(|entry| {
+            let format = Parameter {
+                id: "output_format".into(),
+                label: "Output format".into(),
+                section: "Output".into(),
+                description: Some(match catalog.provider {
+                    Provider::Tripo => "Non-GLB exports may use a separate Tripo conversion task and credits. Native quad FBX does not need conversion.",
+                    Provider::Meshy => "The selected file is saved alongside a GLB for preview and mesh tools.",
+                }.into()),
+                kind: Kind::Choice,
+                default: Value::from("glb"),
+                values: entry.output_formats.iter().map(|format| Value::from(format.extension())).collect(),
+                min: None,
+                max: None,
+                max_chars: None,
+                requires: Conditions::new(),
+                variants: Vec::new(),
+            };
             let fields = |mode| {
                 if !entry.input_modes.contains(&mode) {
                     return Vec::new();
                 }
-                catalog
+                std::iter::once(format.clone()).chain(catalog
                     .options
                     .iter()
                     .filter(|option| {
@@ -194,7 +247,7 @@ fn load_catalog(source: &str) -> Vec<Model> {
                             field.variants.extend(changes.variants.clone());
                         }
                         field
-                    })
+                    }))
                     .collect()
             };
             let image = fields(GenerationInputMode::Image);
@@ -205,6 +258,7 @@ fn load_catalog(source: &str) -> Vec<Model> {
                 version: entry.version,
                 title: entry.title,
                 input_modes: entry.input_modes,
+                output_formats: entry.output_formats,
                 prompt_max_chars: catalog.prompt_max_chars,
                 retire_at_unix: entry.retire_at_unix,
                 image,
@@ -314,7 +368,12 @@ mod tests {
         let mut backend_ids = std::collections::BTreeSet::new();
         for model in MODELS.iter() {
             assert!(backend_ids.insert(&model.backend), "{}", model.backend);
+            assert_eq!(model.output_formats.first(), Some(&OutputFormat::Glb));
             for &input in &model.input_modes {
+                for format in &model.output_formats {
+                    let output = Options::from([("output_format".into(), json!(format))]);
+                    assert!(model.validate_options(input, &output).is_ok());
+                }
                 let mut seen = std::collections::BTreeSet::new();
                 for parameter in model.fields(input) {
                     for (parent, values) in parameter.requires.iter().chain(
@@ -378,6 +437,25 @@ mod tests {
                 false,
             ),
             ("tripo-p2", Image, json!({"quad":true}), false),
+            (
+                "tripo-p2",
+                Image,
+                json!({"output_format":"fbx","quad":true,"face_limit":25000}),
+                true,
+            ),
+            (
+                "tripo-p2",
+                Image,
+                json!({"output_format":"fbx","quad":true,"face_limit":25001}),
+                false,
+            ),
+            (
+                "tripo-h35",
+                Text,
+                json!({"output_format":"fbx","quad":true}),
+                false,
+            ),
+            ("meshy-75", Text, json!({"output_format":"gltf"}), false),
             ("tripo-p1", Text, json!({"face_limit":20001}), false),
             (
                 "tripo-p1",

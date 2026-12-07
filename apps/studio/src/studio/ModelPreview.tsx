@@ -315,7 +315,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
 
         const modelFrame = frameFromObject(model);
         const frame = sourceFrame ?? modelFrame;
-        if (!frame) throw new Error('The GLB has no finite, non-degenerate preview bounds.');
+        if (!frame) throw new Error('The model has no finite, non-degenerate preview bounds.');
         if (validComparison && sourceFrameKey) cacheCanonicalSourceFrame(sourceFrameKey, frame);
         const origin = validComparison ? frame.origin : modelFrame?.origin ?? frame.origin;
         model.position.sub(new THREE.Vector3(...origin));

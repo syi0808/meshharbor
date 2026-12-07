@@ -14,8 +14,32 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
   signal.throwIfAborted();
   const buffer = await blob.arrayBuffer();
   signal.throwIfAborted();
-  ensureEmbeddedGlbResources(buffer);
   const manager = new THREE.LoadingManager();
+  if (blob.type === 'application/vnd.autodesk.fbx') {
+    const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js');
+    signal.throwIfAborted();
+    const embeddedUrls = new Set<string>();
+    const releaseUrls = () => {
+      for (const url of embeddedUrls) URL.revokeObjectURL(url);
+      embeddedUrls.clear();
+    };
+    manager.onLoad = releaseUrls;
+    manager.setURLModifier(url => {
+      if (isLocalPreviewResource(url, window.location.origin)) {
+        if (url.startsWith('blob:')) embeddedUrls.add(url);
+        return url;
+      }
+      // Skip external texture references instead of skipping the entire FBX mesh.
+      return 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    });
+    try {
+      return new FBXLoader(manager).parse(buffer, '');
+    } catch (error) {
+      releaseUrls();
+      throw error;
+    }
+  }
+  ensureEmbeddedGlbResources(buffer);
   manager.setURLModifier((url) => {
     if (isLocalPreviewResource(url, window.location.origin)) return url;
     throw new Error('External GLB resources are blocked in local preview. Embed textures and buffers in the GLB first.');

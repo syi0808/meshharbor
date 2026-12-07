@@ -170,7 +170,9 @@ export function GenerationParameterFields({ parameters, draft, cloud, disabled, 
                 disabled={disabled || parameter.default !== null && parameter.values?.length === 1}
                 aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)}>
                 {parameter.default === null && <NativeSelectOption value="">Provider default</NativeSelectOption>}
-                {parameter.values?.map(option => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}
+                {parameter.values?.map(option => <NativeSelectOption key={option} value={option}>
+                  {parameter.id === 'output_format' ? (option === 'gltf' ? 'glTF' : String(option).toUpperCase()) : option}
+                </NativeSelectOption>)}
               </NativeSelect> : parameter.kind === 'text' ? <Textarea id={id} value={value} disabled={disabled}
                 aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)} />
                 : <Input id={id} type="number" value={value} disabled={disabled}

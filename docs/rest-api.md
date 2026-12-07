@@ -75,7 +75,7 @@ The [LATO.2 profiles](lato2-experiment.md#image-to-3d) accept one image with `ba
 
 Connect your key in **Studio → Settings → Connections**. The engine verifies it with the provider's balance endpoint before saving it in the local data directory. The API never returns the key. Keep that directory private. Disconnecting removes the saved key, not remote tasks or stored models.
 
-`GET /api/v1/runtime` lists `cloud_models` with each model's `backend_id`, provider model ID (`model`), `input_modes`, and connection status. Connect each provider once to enable all its models.
+`GET /api/v1/runtime` lists `cloud_models` with each model's `backend_id`, provider model ID (`model`), `input_modes`, supported `output_formats`, and connection status. Connect each provider once to enable all its models.
 
 | Provider | MeshHarbor backend IDs |
 | --- | --- |
@@ -84,11 +84,15 @@ Connect your key in **Studio → Settings → Connections**. The engine verifies
 
 Send one stored PNG/JPEG or a text prompt, as listed in the model's `input_modes`. Cloud settings go under `parameters.tuning` using the provider's option names. For example, `"parameters": {"backend_id":"meshy-t25","tuning":{"target_polycount":12000,"should_texture":false}}` requests an untextured Smart Topology mesh. Local top-level tuning fields and multiview do not apply.
 
-Each cloud model's `parameters.image` or `parameters.text` describes the supported settings in dependency order. A `requires` map lists the accepted values of controlling fields, and `variants` can change choices, bounds, or defaults as those fields change. Omit optional values to keep the provider's defaults. The engine rejects unknown options, unsupported combinations, and invalid values before creating a paid task. The bundled [Tripo](../registry/models/tripo.json) and [Meshy](../registry/models/meshy.json) catalogs supply both Studio and the engine's validation. The catalog covers settings for the primary GLB; alternate formats, extra preview or mesh downloads, and a separate texture reference upload are not exposed.
+Each cloud model's `parameters.image` or `parameters.text` describes the supported settings in dependency order. A `requires` map lists the accepted values of controlling fields, and `variants` can change choices, bounds, or defaults as those fields change. Omit optional values to keep the provider's defaults. The engine rejects unknown options, unsupported combinations, and invalid values before creating a paid task. The bundled [Tripo](../registry/models/tripo.json) and [Meshy](../registry/models/meshy.json) catalogs supply both Studio and the engine's validation.
+
+Choose a listed `parameters.tuning.output_format`, such as `"fbx"`. Omit it for GLB as before. [Meshy](https://docs.meshy.ai/en/api/v2/image-to-3d) returns the requested FBX, OBJ, STL, USDZ, or 3MF alongside a GLB for the viewport and mesh tools. Textured OBJ is downloaded as one ZIP containing the OBJ, MTL, and texture maps. [Tripo](https://developers.tripo3d.ai/en/docs/models-convert) provides those formats and glTF via a separate conversion task, which may use additional credits; Studio keeps the actual file type delivered (for example, a binary GLB returned by glTF conversion). With `output_format: "fbx"` and `quad: true` on Tripo H3.1, H3.0, or P2, the native quad FBX is the primary asset: Studio previews and exports it without triangulating the stored file. GLB-only mesh tools do not apply to native FBX assets.
+
+`result.asset_id` still identifies one workspace model. The primary asset and any alternate file are stored together. Download the selected alternate result from the asset's `cloud_export` artifact using `GET /api/v1/artifacts/{artifact_id}`, or use the corresponding Export button in Studio. The format is recorded in the job result and asset metadata; Tripo conversion jobs also retain `cloud_conversion_task_id`. Separate texture reference uploads and optional low-poly or provider preview results are not part of this flow.
 
 Text limits are 1,024 characters for Tripo and 800 for Meshy. No local model, Python environment, or Hugging Face account is needed. The selected input is sent to the provider using your account credits; `auto` never selects a cloud model.
 
-The provider, remote task ID, and non-text settings are stored in the local job, and the resulting GLB is downloaded into the local inventory. Prompts, negative prompts, and texture prompts are not saved in job records. Stopping a running cloud job stops MeshHarbor from waiting; it does not cancel the provider task or guarantee a refund. Interrupted cloud tasks are not automatically resumed or resubmitted. Check the provider's dashboard before starting a new paid job if the outcome is unclear.
+The provider, remote task ID, and non-text settings are stored in the local job. Prompts, negative prompts, and texture prompts are not saved in job records. Stopping a running cloud job stops MeshHarbor from waiting; it does not cancel the provider task or guarantee a refund. Interrupted cloud tasks are not automatically resumed or resubmitted. Check the provider's dashboard before starting a new paid job if the outcome is unclear.
 
 ## Job history and execution
 
