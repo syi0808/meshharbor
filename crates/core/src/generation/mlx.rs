@@ -39,7 +39,7 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
         ),
     )?;
     // The wrappers only see fully loaded, cast models. Insert before we
-    // indent the SS cache-miss branch, so a cache hit does no kernel setup.
+    // indent cache-miss branches, so a cache hit does no kernel setup.
     for (result, model, stage) in [
         ("z_s", "ss_flow", "ss"),
         ("lr_slat", "lr_slat_flow", "lr"),
@@ -79,7 +79,83 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
     cleanup_model(ss_dec)
     del ss_dec",
     )?;
-    wrap_structure(source)
+    let mut source = wrap_structure(source)?;
+    for (stage, model, result, inputs) in [
+        (
+            "lr",
+            "lr_slat_flow",
+            "lr_slat",
+            "ss_cache, SHAPE_SAMPLER, lr_coords, shape_lr_cond_sparse",
+        ),
+        (
+            "hr",
+            "hr_slat_flow",
+            "hr_slat",
+            "lr_cache, SHAPE_SAMPLER, hr_coords_3d, shape_hr_cond_sparse",
+        ),
+        (
+            "texture",
+            "tex_flow",
+            "tex_slat",
+            "hr_cache, TEX_SAMPLER, hr_coords_3d, tex_cond_sparse",
+        ),
+    ] {
+        wrap_latent(&mut source, stage, model, result, inputs)?;
+    }
+    Ok(source)
+}
+
+fn indent_block(block: &str) -> String {
+    block
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("    {line}\n"))
+        .collect()
+}
+
+// Keep feature projection, coordinate subdivision, token checks, decoding and
+// cleanup outside the branch. Only loading and running the DiT is optional.
+fn wrap_latent(
+    source: &mut String,
+    stage: &str,
+    model: &str,
+    result: &str,
+    inputs: &str,
+) -> CoreResult<()> {
+    let start = format!("    {model} = Pixal3DSLatFlowModel(");
+    let end = format!("    del {model}, ");
+    if source.matches(&start).count() != 1 || source.matches(&end).count() != 1 {
+        return Err(mismatch());
+    }
+    let from = source.find(&start).ok_or_else(mismatch)?;
+    let to = source.find(&end).ok_or_else(mismatch)?;
+    let block = source.get(from..to).ok_or_else(mismatch)?;
+    let checkpoint = PIXAL_CHECKPOINTS
+        .iter()
+        .find(|file| file.starts_with("slat_flow_") && block.contains(**file))
+        .ok_or_else(mismatch)?;
+    if !block.contains(&format!("    {result} = _denormalize_slat("))
+        || !block.ends_with(&format!("    cleanup_model({model})\n"))
+    {
+        return Err(mismatch());
+    }
+    let indented = indent_block(block);
+    let managed = format!(
+        "    {stage}_cache = _MeshHarborLatent(
+        args, '{stage}', HF_PIXAL3D + '{checkpoint}', {inputs})
+    cached = {stage}_cache.read()
+    runtime.job_metadata['{stage}_cache_hit'] = cached is not None
+    if cached is None:
+{indented}        del {model}
+        {stage}_cache.save({result})
+    else:
+        {result} = mx.array(cached)
+        del cached
+        print('  Reused {stage} latent.', flush=True)
+    del "
+    );
+    source.replace_range(from..to + end.len(), &managed);
+    Ok(())
 }
 
 // Keep the original sampling and decoding block intact on a miss. Hoist its
@@ -102,11 +178,7 @@ fn wrap_structure(mut source: String) -> CoreResult<String> {
     if !block.contains("    lr_coords = np.argwhere(decoded_ds)") {
         return Err(mismatch());
     }
-    let indented = block
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("    {line}\n"))
-        .collect::<String>();
+    let indented = indent_block(block);
     let managed = format!(
         "{SAMPLER}
 {GRID}    if args.quantize:
@@ -139,10 +211,51 @@ mod tests {
         let source = patch_flows(SOURCE.to_owned()).unwrap();
         assert_eq!(source.matches(", args, runtime.job_metadata, '").count(), 4);
         assert!(source.contains("        _meshharbor_accelerate(ss_flow, args, runtime.job_metadata, 'ss')\n        z_s = flow_euler_sample("));
-        assert!(source.contains("    _meshharbor_accelerate(tex_flow, args, runtime.job_metadata, 'texture')\n    tex_slat = flow_euler_sample("));
+        assert!(source.contains("        _meshharbor_accelerate(tex_flow, args, runtime.job_metadata, 'texture')\n        tex_slat = flow_euler_sample("));
         let site = "    hr_slat = flow_euler_sample(";
         assert!(patch_flows(SOURCE.replace(site, "changed")).is_err());
         assert!(patch_flows(format!("{SOURCE}{site}")).is_err());
+    }
+
+    #[test]
+    fn latent_hits_bypass_only_sampling_and_keep_effective_settings_and_token_checks() {
+        let patched =
+            super::super::patch_mlx_samplers(&super::super::patch_mlx_inference(SOURCE).unwrap())
+                .unwrap();
+        let mut rest = patched.as_str();
+        for marker in [
+            "    SHAPE_SAMPLER = _meshharbor_tune_sampler(",
+            "    lr_cache = _MeshHarborLatent(",
+            "        lr_slat_flow = Pixal3DSLatFlowModel(",
+            "        lr_cache.save(lr_slat)",
+            "    del shape_lr_cond, ",
+            "    hr_coords_raw = decoder.upsample(",
+            "    _meshharbor_check_tokens(num_tokens, args.max_tokens)",
+            "    hr_cache = _MeshHarborLatent(",
+            "        hr_slat_flow = Pixal3DSLatFlowModel(",
+            "        hr_cache.save(hr_slat)",
+            "    del shape_hr_cond, ",
+            "    dec_out, dec_coords, shape_subs = shape_decoder(",
+            "    TEX_SAMPLER = _meshharbor_tune_sampler(",
+            "    texture_cache = _MeshHarborLatent(",
+            "        tex_flow = Pixal3DSLatFlowModel(",
+            "        texture_cache.save(tex_slat)",
+            "    del tex_cond, ",
+            "    tex_decoder = SLatDecoder(",
+        ] {
+            rest = rest
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing {marker}"))
+                .1;
+        }
+        for marker in [
+            "    lr_slat_flow = Pixal3DSLatFlowModel(",
+            "    hr_slat = _denormalize_slat(",
+            "    cleanup_model(tex_flow)",
+            "    del tex_flow, ",
+        ] {
+            assert!(patch_flows(SOURCE.replace(marker, "changed")).is_err());
+        }
     }
 
     #[test]

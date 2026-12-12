@@ -75,6 +75,9 @@ fn project(report: &Value, mlx: bool) -> Option<Value> {
     if mlx {
         for key in [
             "ss_cache_hit",
+            "lr_cache_hit",
+            "hr_cache_hit",
+            "texture_cache_hit",
             "ss_fused_qk",
             "ss_paired_ffn",
             "lr_fused_qk",
@@ -116,6 +119,18 @@ fn project(report: &Value, mlx: bool) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latent_hits_are_optional_boolean_mlx_fields_only() {
+        let report = json!({"stages": [], "job": {
+            "lr_cache_hit": true, "hr_cache_hit": false, "texture_cache_hit": "unknown"
+        }});
+        assert_eq!(
+            project(&report, true).unwrap(),
+            json!({"stages_ms": {}, "lr_cache_hit": true, "hr_cache_hit": false})
+        );
+        assert_eq!(project(&report, false).unwrap(), json!({"stages_ms": {}}));
+    }
 
     #[test]
     fn summaries_exclude_raw_inputs_and_keep_memory_counters_separate() {

@@ -5,9 +5,9 @@
 
 mod metrics;
 mod mlx;
-mod structure;
+mod samples;
 
-pub(crate) use structure::StructureCache;
+pub(crate) use samples::MlxSampleCache;
 
 use std::{
     collections::BTreeMap,
@@ -903,7 +903,11 @@ pub(crate) fn generate_model(
     if selected_backend_id == "pixal3d-mlx"
         && let Some(reference) = input.asset_id()
     {
-        core.mlx_structure.remember(reference, &work_dir);
+        core.mlx_samples.remember(
+            reference,
+            &work_dir,
+            generation_tuning::mlx_feature_cache_bytes(&options),
+        );
     }
     drop(cleanup);
     Ok(GenerationResult {
@@ -949,7 +953,11 @@ fn generate_from_images(
 
     let elapsed_ms = match selected_backend_id {
         "pixal3d-mlx" => {
-            core.mlx_structure.stage(input_asset_id, work_dir);
+            core.mlx_samples.stage(
+                input_asset_id,
+                work_dir,
+                generation_tuning::mlx_feature_cache_bytes(options),
+            );
             let runtime = Pixal3dMlxRuntime::discover(core.store().root());
             runtime
                 .generate(&input_paths[0], output_path, options, execution)?

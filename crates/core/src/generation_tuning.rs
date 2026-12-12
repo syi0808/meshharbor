@@ -161,6 +161,15 @@ fn default_number(backend_id: &str, id: &str) -> f64 {
         .expect("bundled parameter default")
 }
 
+pub(crate) fn mlx_feature_cache_bytes(options: &GenerationOptions) -> u64 {
+    let mb = options
+        .tuning
+        .get("feature_cache_mb")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| default_number("pixal3d-mlx", "feature_cache_mb"));
+    (mb * 1048576.0) as u64
+}
+
 pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreResult<()> {
     let Some(catalog) = TUNING.get(backend_id) else {
         return match options.tuning.keys().next() {
@@ -213,7 +222,7 @@ pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreRes
     if backend_id == "pixal3d-mlx" {
         // Match the runtime: decimal GB, binary MiB, plus its fixed allocator cache.
         let reserved = (value("model_cache_gb") * 1e9) as u64
-            + (value("feature_cache_mb") * 1048576.0) as u64
+            + mlx_feature_cache_bytes(options)
             + 128 * 1024 * 1024;
         if (value("memory_budget_gb") * 1e9) as u64 <= reserved {
             return Err(CoreError::InvalidInput(format!(

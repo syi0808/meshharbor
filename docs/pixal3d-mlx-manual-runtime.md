@@ -65,11 +65,21 @@ The benchmark measures one guided sampling step through four full-width blocks w
 
 ### Reusing the sparse structure
 
-For iterations in the same running engine, keep the reference asset, seed, camera, structure settings and checkpoints unchanged. You can change the shape or texture sampler, face targets and output settings without resampling the coarse structure. The worker still prepares the image and checks its projected features, then recomputes shape, textures and export. It does not reuse an existing GLB. Setting **Feature cache** (`feature_cache_mb`) to zero bypasses both reading and saving the structure for that request.
+The running engine can reuse the sparse structure (SS), then the low-resolution shape (LR), high-resolution shape (HR) and texture latents in order. Select the **same reference asset** and keep the seed and camera fixed. The first changed sampling stage and everything after it run again.
 
-The engine keeps at most **one** committed 32³ occupancy grid in memory (4,096 packed bytes plus a 32-byte dependency checksum). Workers exchange it through the job's temporary staging directory. It is not a library artifact, and it is lost on restart. Separate `local` CLI invocations therefore cannot share it. Cancelled or rejected generations cannot replace the last good entry. A different reference, seed, camera, structure sampler, precision, quantization or changed checkpoint fingerprint forces a miss. Invalid records fall back to normal generation.
+| Change from the previous successful job | Sampling results eligible for reuse |
+| --- | --- |
+| Seed, camera, structure sampler, structure precision or quantization | None |
+| LR steps, shared shape guidance or shape/texture precision | SS |
+| HR steps only | SS, LR |
+| Texture steps or guidance only | SS, LR, HR |
+| Texture output size, target faces, mesh cleanup or no changes | SS, LR, HR, texture |
 
-Inspect the output asset's `metadata.inference.ss_cache_hit` to distinguish these cases. To exercise the mask and invalidation tests without loading any weights, run `python -B -m unittest scripts/test_pixal3d_mlx_structure.py` in an environment with NumPy.
+This is not a GLB cache. The worker still prepares the image, checks projected features, subdivides coordinates, enforces the current token limit, decodes the mesh and texture, and exports a new file. Each latent checksum covers the preceding stage’s checksum, effective sampler, flow checkpoint fingerprint, precision, ordered coordinates, projected inputs and the exact latent bytes. Missing or invalid records fall back to sampling.
+
+The engine retains **one chain** in memory, not a history. The 32³ structure mask occupies 4,128 bytes including its checksum. Each dense row of a sparse latent costs 128 bytes (32 FP32 channels); each of the three latents is capped at 32,768 rows plus a 32-byte checksum. Only consecutive records fitting the request's **Feature cache** (`feature_cache_mb`) budget are exchanged through temporary job staging. Zero bypasses both reading and saving for that request. This engine-side limit is separate from the worker's MLX feature allocations. Cancelled or rejected jobs cannot publish new records. Restarting the engine clears them, and separate `local` CLI invocations cannot share them.
+
+Inspect `metadata.inference` on the output asset for `ss_cache_hit`, `lr_cache_hit`, `hr_cache_hit` and `texture_cache_hit`. To exercise the checks without downloading weights, run `python -B -m unittest scripts/test_pixal3d_mlx_structure.py` in an environment with NumPy.
 
 ### Sampling presets
 
