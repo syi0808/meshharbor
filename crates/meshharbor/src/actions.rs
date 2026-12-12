@@ -66,6 +66,10 @@ pub(crate) struct RetopologizeLato2 {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub atlas_resolution: Option<u32>,
+    /// LATO.2 sampling seed. Defaults to 42; change it to try a different mesh.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]

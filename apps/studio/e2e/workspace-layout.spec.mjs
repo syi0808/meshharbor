@@ -82,10 +82,18 @@ test('LATO.2 appears once and submits distinct Mesh to Mesh and Image to 3D jobs
   await expect(mesh.getByLabel('Maximum triangles (optional)')).toHaveCount(0);
   await mesh.getByLabel('Target triangles').fill('21000');
   await mesh.getByLabel('Texture atlas size').selectOption('512');
-  await mesh.getByRole('button', { name: 'Run Mesh to Mesh' }).click();
+  const seed = mesh.getByLabel('Seed', { exact: true });
+  const run = mesh.getByRole('button', { name: 'Run Mesh to Mesh' });
+  await expect(seed).toHaveValue('42');
+  for (const invalid of ['', '-1', '1.5', '4294967296']) {
+    await seed.fill(invalid);
+    await expect(run).toBeDisabled();
+  }
+  await seed.fill('0');
+  await run.click();
   await expect.poll(() => submissions[0]).toEqual({
     path: `/api/v1/assets/${reference.id}/retopology-lato2`,
-    body: { backend_id: 'lato2-mlx', target_triangles: 21000, atlas_resolution: 512 },
+    body: { backend_id: 'lato2-mlx', target_triangles: 21000, atlas_resolution: 512, seed: 0 },
   });
 
   await tools.getByRole('button', { name: 'New model' }).click();

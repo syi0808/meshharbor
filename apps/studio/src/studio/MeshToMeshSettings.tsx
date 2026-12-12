@@ -32,10 +32,13 @@ export function MeshToMeshSettings({ models, disabled, running, onRun, onSetup }
 }) {
   const [targetTriangles, setTargetTriangles] = useState('4000');
   const [atlasResolution, setAtlasResolution] = useState(1024);
+  const [seed, setSeed] = useState('42');
   const [modelId, setModelId] = useState('');
   const model = models.find(item => item.id === modelId) ?? models.find(item => item.ready) ?? models[0];
   const triangles = Number(targetTriangles);
   const trianglesValid = Number.isSafeInteger(triangles) && triangles >= 4;
+  const seedValue = Number(seed);
+  const seedValid = seed !== '' && Number.isInteger(seedValue) && seedValue >= 0 && seedValue <= 4294967295;
 
   return <div className="grid gap-3">
     <Field>
@@ -65,8 +68,18 @@ export function MeshToMeshSettings({ models, disabled, running, onRun, onSetup }
         {[512, 1024, 2048].map(size => <NativeSelectOption key={size} value={size}>{size} × {size}</NativeSelectOption>)}
       </NativeSelect>
     </Field>
-    {!running && <Button className="w-full" disabled={disabled || !model?.ready || !trianglesValid}
-      onClick={() => { if (model?.ready) onRun({ backend_id: model.backendId, target_triangles: triangles, atlas_resolution: atlasResolution }); }}>
+    <Field>
+      <FieldLabel htmlFor="lato2-mesh-seed">Seed</FieldLabel>
+      <Input id="lato2-mesh-seed" type="number" min={0} max={4294967295} step={1} value={seed}
+        aria-invalid={!seedValid} disabled={running} onChange={event => setSeed(event.currentTarget.value)} />
+      <FieldDescription>{seedValid
+        ? 'Change the seed to try a different mesh if topology checks fail.'
+        : 'Enter a whole number from 0 to 4,294,967,295.'}</FieldDescription>
+    </Field>
+    {!running && <Button className="w-full" disabled={disabled || !model?.ready || !trianglesValid || !seedValid}
+      onClick={() => { if (model?.ready) onRun({
+        backend_id: model.backendId, target_triangles: triangles, atlas_resolution: atlasResolution, seed: seedValue,
+      }); }}>
       Run Mesh to Mesh
     </Button>}
   </div>;
