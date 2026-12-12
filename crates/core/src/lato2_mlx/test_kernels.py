@@ -143,6 +143,27 @@ class MlxKernels(unittest.TestCase):
         # Other dtypes retain the explicit host casts.
         self.assertTrue(torch.equal(fused(x.half()), layers(x.half())))
 
+    def test_single_mesh_modulation_broadcast_is_a_view_only_for_full_inference_batches(self):
+        source = SparseInput(torch.randn(173, 64), torch.zeros(173, 4, dtype=torch.int32))
+        source.layout = [slice(0, 173)]
+        shift = torch.randn(1, 64)
+        original = Mock()
+        broadcast = kernels.single_mesh_broadcast(original)
+        self.assertIs(broadcast(source, shift), original.return_value)
+        with torch.no_grad():
+            view = broadcast(source, shift)
+            expected = torch.zeros_like(source.feats)
+            expected[source.layout[0]] = shift[0]
+            self.assertTrue(torch.equal(view, expected))
+            self.assertEqual(view.stride(0), 0)
+            self.assertEqual(view.data_ptr(), shift.data_ptr())
+            self.assertIs(broadcast(source, shift.half()), original.return_value)
+            source.layout = [slice(0, 172)]
+            self.assertIs(broadcast(source, shift), original.return_value)
+            source.shape = (2, 64)
+            source.layout = [slice(0, 86), slice(86, 173)]
+            self.assertIs(broadcast(source, shift.expand(2, -1)), original.return_value)
+
     @torch.no_grad()
     @patch.object(nn.Linear, "forward", kernels.linear)
     def test_vertex_attention_matches_packed_host_transfers(self):
@@ -171,6 +192,36 @@ class MlxKernels(unittest.TestCase):
             result = optimized(source, ctx)
             self.assertIs(result.coords, source.coords)
             self.assertTrue(torch.equal(result.feats, expected))
+
+    @torch.no_grad()
+    def test_vertex_attention_reuses_only_matching_null_contexts(self):
+        layer = SimpleNamespace(
+            num_heads=2, channels=128, to_q=nn.Linear(128, 128),
+            to_kv=nn.Linear(64, 256), to_out=nn.Linear(128, 128),
+        )
+        optimized = kernels.VertexAttention(layer).eval()
+        context = torch.zeros(1, 1374, 64)
+        source = SparseInput(torch.randn(173, 128), torch.randint(64, (173, 4)))
+        changed = source.replace(torch.randn_like(source.feats))
+        expected = kernels.VertexAttention(layer).eval()(changed, context).feats
+        with patch.object(mx.fast, "scaled_dot_product_attention",
+                          wraps=mx.fast.scaled_dot_product_attention) as attention:
+            optimized(source, context).feats.zero_()
+            reused = optimized(changed, context)
+            self.assertTrue(torch.equal(reused.feats, expected))
+            self.assertIs(reused.coords, source.coords)
+            reused.feats.zero_()
+            self.assertTrue(torch.equal(optimized(source, context).feats, expected))
+            self.assertEqual(attention.call_count, 1)
+            # The same context tensor can change in place between calls.
+            context[0, -1, -1] = 1.0
+            positive = optimized(source, context)
+            self.assertEqual(attention.call_count, 2)
+            self.assertFalse(torch.equal(positive.feats, expected))
+            context.zero_()
+            optimized(source, context[:, :-1])
+            optimized(SparseInput(source.feats[:1], source.coords[:1]), context[:, :-1])
+            self.assertEqual(attention.call_count, 4)
 
     @torch.no_grad()
     def test_sparse_1x1_matches_spconv_238_flat_weight_view(self):
