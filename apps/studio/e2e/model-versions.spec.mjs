@@ -195,3 +195,32 @@ test('Studio can still highlight and isolate parts on a legacy split asset', asy
   await expect(highlight).toHaveValue('all');
 
 });
+
+test('library labels and Trash survive a refresh without renaming the stored file', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name: 'original.glb', mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb() });
+  const inventory = page.getByRole('complementary', { name: 'Inventory' });
+  await expect(inventory.getByRole('button', { name: /^original.glb/ })).toBeVisible();
+  const manage = inventory.getByRole('button', { name: 'Manage library' });
+  await manage.click();
+  const dialog = page.getByRole('dialog', { name: 'Manage library' });
+  await dialog.getByLabel('Model name').fill('새 이름');
+  await dialog.getByRole('button', { name: 'Rename' }).click();
+  await expect(dialog.getByRole('button', { name: 'Rename' })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(dialog.getByText('Trash (1)')).toBeVisible();
+  await page.reload();
+  await manage.click();
+  await expect(dialog).toContainText('새 이름');
+  await dialog.getByRole('button', { name: 'Restore' }).click();
+  await expect(dialog.getByText('Trash (0)')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(inventory.getByRole('button', { name: /^새 이름/ })).toBeVisible();
+  await inventory.getByRole('button', { name: 'Filters', exact: true }).click();
+  await inventory.getByRole('checkbox', { name: 'Show all mesh versions' }).check();
+  await expect(inventory.getByRole('button', { name: /^original.glb/ })).toBeVisible();
+});
