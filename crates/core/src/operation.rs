@@ -160,15 +160,7 @@ impl OperationCore {
         execution: JobExecution<'_>,
     ) -> CoreResult<SimplificationResult> {
         execution.stage("load_mesh")?;
-        let source = self
-            .store
-            .get_asset(asset_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-        if source.mime_type != "model/gltf-binary" {
-            return Err(CoreError::InvalidInput(
-                "Simplification requires a GLB mesh asset.".into(),
-            ));
-        }
+        let source = self.mesh_processing_source(asset_id, "mesh.simplify")?;
         let source_artifact = mesh_source_artifact(&source)?;
         let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
         execution.stage("process_mesh")?;
@@ -188,7 +180,8 @@ impl OperationCore {
         Ok(SimplificationResult { asset, report })
     }
 
-    fn mesh_processing_source(&self, asset_id: &str) -> CoreResult<Asset> {
+    /// Shared metadata gate for job submission and offline execution.
+    pub fn mesh_processing_source(&self, asset_id: &str, operation: &str) -> CoreResult<Asset> {
         let source = self
             .store
             .get_asset(asset_id)?
@@ -197,6 +190,13 @@ impl OperationCore {
             return Err(CoreError::InvalidInput(
                 "Mesh processing requires a GLB mesh asset.".into(),
             ));
+        }
+        if source.metadata["compressed"] == true || source.metadata["operation"] == "mesh.compress"
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "Cannot run {operation} on compressed GLB geometry. {}",
+                crate::glb::COMPRESSED_GUIDANCE
+            )));
         }
         Ok(source)
     }
@@ -208,7 +208,7 @@ impl OperationCore {
         asset_id: &str,
         options: crate::QuadRetopologyOptions,
     ) -> CoreResult<crate::QuadRetopologyPreflight> {
-        let source = self.mesh_processing_source(asset_id)?;
+        let source = self.mesh_processing_source(asset_id, "mesh.retopology")?;
         let source_artifact = mesh_source_artifact(&source)?;
         validate_retopology_source_size(source_artifact.byte_size)?;
         let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
@@ -254,7 +254,7 @@ impl OperationCore {
         execution: JobExecution<'_>,
     ) -> CoreResult<MeshOperationResult> {
         execution.stage("load_mesh")?;
-        let source = self.mesh_processing_source(asset_id)?;
+        let source = self.mesh_processing_source(asset_id, operation)?;
         let source_artifact = mesh_source_artifact(&source)?;
         if operation == "mesh.retopology" {
             let backend = self.quadriflow_backend_status();

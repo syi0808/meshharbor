@@ -11,7 +11,7 @@ pub(super) fn read_primitive_indices(
         .and_then(Value::as_u64)
         .ok_or_else(|| {
             CoreError::OperationUnavailable(
-                "Simplification requires indexed triangle primitives.".into(),
+                "Mesh processing requires indexed triangle primitives.".into(),
             )
         })? as usize;
     let accessor = array(document, "accessors")

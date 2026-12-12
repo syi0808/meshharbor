@@ -2060,6 +2060,67 @@ async fn unreachable_simplification_limit_fails_the_job_without_creating_an_asse
 }
 
 #[tokio::test]
+async fn mesh_routes_reject_images_and_compressed_versions_before_queueing() {
+    let root = tempfile::tempdir().unwrap();
+    let core = OperationCore::open(root.path()).unwrap();
+    let image = core.import_asset("image.png", &minimal_png()).unwrap();
+    let mesh = core
+        .import_asset("square.glb", &minimal_triangle_glb())
+        .unwrap();
+    // Older compressed versions only carried the operation, not the new flag.
+    let compressed = core
+        .store()
+        .import_derived_asset(
+            "compressed.glb",
+            &minimal_triangle_glb(),
+            &mesh.id,
+            json!({"operation":"mesh.compress"}),
+        )
+        .unwrap();
+    let app = api_router(
+        AppState {
+            core: core.clone(),
+            scheduler: Arc::new(JobScheduler::default()),
+        },
+        "token".into(),
+    );
+    for (asset, route, data) in [
+        (
+            &image,
+            "simplify",
+            json!({"target_triangles":2,"max_error":1.0}),
+        ),
+        (&image, "cleanup", json!({})),
+        (&compressed, "cleanup", json!({})),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/assets/{}/{route}", asset.id))
+                    .header(header::HOST, "localhost:7432")
+                    .header(header::AUTHORIZATION, "Bearer token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(data.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error = serde_json::from_slice::<Value>(&body).unwrap();
+        let message = error["error"].as_str().unwrap();
+        if asset.id == compressed.id {
+            assert!(message.contains("mesh.cleanup") && message.contains("Version history"));
+        } else {
+            assert!(message.contains("GLB mesh"));
+        }
+    }
+    assert!(core.store().list_jobs(10).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn api_job_returns_accepted_and_completes_against_the_shared_core() {
     let root = std::env::temp_dir().join(format!("meshharbor-job-{}", uuid::Uuid::new_v4()));
     let core = OperationCore::open(&root).unwrap();
