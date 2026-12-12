@@ -23,7 +23,11 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
       for (const url of embeddedUrls) URL.revokeObjectURL(url);
       embeddedUrls.clear();
     };
-    manager.onLoad = releaseUrls;
+    // FBX parse returns before its embedded images finish. Hold a manager
+    // item during parsing so untextured models finish too, and both the
+    // on-demand viewport and the one-shot thumbnail see the final maps.
+    const loaded = new Promise<void>(resolve => { manager.onLoad = resolve; });
+    manager.itemStart('fbx');
     manager.setURLModifier(url => {
       if (isLocalPreviewResource(url, window.location.origin)) {
         if (url.startsWith('blob:')) embeddedUrls.add(url);
@@ -33,10 +37,16 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
       return 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
     });
     try {
-      return new FBXLoader(manager).parse(buffer, '');
-    } catch (error) {
+      const model = new FBXLoader(manager).parse(buffer, '');
+      manager.itemEnd('fbx');
+      await loaded;
+      if (signal.aborted) {
+        disposePreviewModel(model);
+        signal.throwIfAborted();
+      }
+      return model;
+    } finally {
       releaseUrls();
-      throw error;
     }
   }
   ensureEmbeddedGlbResources(buffer);

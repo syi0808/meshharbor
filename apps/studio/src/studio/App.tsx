@@ -52,6 +52,7 @@ import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
+import { createPreviewLoader } from './preview-requests';
 import { CloudNotice } from './CloudNotice';
 import { LibraryManager } from './LibraryManager';
 import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters, type AssetOriginFilter } from './inventory';
@@ -977,10 +978,11 @@ export function App() {
     }
     : null;
 
-  const loadPreview = useCallback((asset: Asset, signal?: AbortSignal) => {
-    if (connection !== 'connected') return Promise.reject(new Error('The local MeshHarbor engine is offline.'));
-    return api.artifact(asset, signal);
-  }, [api, connection]);
+  const loadPreview = useMemo(() => createPreviewLoader(
+    (asset, signal) => connection === 'connected' ? api.artifact(asset, signal)
+      : Promise.reject(new Error('The local MeshHarbor engine is offline.')),
+    () => selectedIdRef.current,
+  ), [api, connection]);
   const reportPreviewError = useCallback((message: string) => notify('error', `Preview: ${message}`), []);
 
   async function updateLibrary(asset: Asset) {

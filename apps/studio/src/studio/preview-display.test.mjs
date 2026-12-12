@@ -106,3 +106,46 @@ test('part isolation follows the selection and restores only visibility it chang
   assert.deepEqual([...meshParts.keys()].map(mesh => mesh.visible), [true, true, true, false]);
   assert.equal(originalVisibility.size, 0);
 });
+
+test('a preview request survives one consumer abort and briefly covers a delayed thumbnail', async () => {
+  const { createPreviewLoader } = await import('./preview-requests.ts');
+  const asset = { id: 'panel' };
+  const signals = [];
+  let complete;
+  const load = createPreviewLoader((_, signal) => {
+    signals.push(signal);
+    return new Promise(resolve => { complete = resolve; });
+  }, () => asset.id);
+  const first = new AbortController();
+  const thumb = load(asset, first.signal);
+  const viewport = load(asset, new AbortController().signal);
+  first.abort();
+  await assert.rejects(thumb, { name: 'AbortError' });
+  assert.equal(signals[0].aborted, false);
+  const blob = new Blob(['model']);
+  complete(blob);
+  assert.equal(await viewport, blob);
+  assert.equal(await load(asset), blob);
+  assert.equal(signals.length, 1);
+});
+
+test('abandoned or failed transfers are not cached and cannot evict a replacement', async () => {
+  const { createPreviewLoader } = await import('./preview-requests.ts');
+  const asset = { id: 'panel' };
+  const transfers = [];
+  const load = createPreviewLoader((_, signal) => new Promise((resolve, reject) => {
+    transfers.push({ signal, resolve, reject });
+  }), () => null);
+  const controller = new AbortController();
+  const pending = load(asset, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(transfers[0].signal.aborted, true);
+  const retry = load(asset);
+  transfers[0].resolve(new Blob());
+  transfers[1].reject(new Error('offline'));
+  await assert.rejects(retry, /offline/);
+  const last = load(asset);
+  transfers[2].resolve(new Blob(['retry']));
+  assert.equal((await last).size, 5);
+});
