@@ -1,7 +1,7 @@
 //! Fetching an existing task is distinct from paid submission. A recovery never
 //! uploads an input, recreates a task, or starts a missing conversion.
 use super::*;
-use meshharbor_core::Job;
+use meshharbor_core::{Artifact, Job};
 
 pub(super) enum Attempt {
     Submitted(Option<Duration>),
@@ -54,21 +54,36 @@ impl Collection<'_> {
                     "This task already belongs to a different stored model.".into(),
                 ));
             }
+            let file = asset
+                .artifacts
+                .iter()
+                .find(|a| {
+                    a.kind == "derived"
+                        && a.sha256 == asset.sha256
+                        && a.byte_size == asset.byte_size
+                        && a.mime_type == asset.mime_type
+                })
+                .ok_or_else(|| {
+                    CoreError::Conflict("Stored model has no matching primary artifact.".into())
+                })?;
+            if !self.verified(file).await? {
+                let (files, bytes) = self.fetch_primary(client, None).await?;
+                self.restore(file, bytes).await?;
+                output = Some(files);
+            }
+            if self.conversion.is_none() {
+                self.conversion = asset.metadata["cloud_conversion_task_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .map(str::to_owned);
+            }
             asset
         } else {
             let delay = match attempt {
                 Attempt::Submitted(delay) => delay,
                 Attempt::Recover => None,
             };
-            store.update_running_job_stage(self.job, "wait_for_cloud_task")?;
-            let files = while_active(store, self.job, client.poll(self.task, delay)).await?;
-            let url = client.download_url(match provider {
-                Provider::Tripo => &files["model_url"],
-                Provider::Meshy => &files["model_urls"]["glb"],
-            })?;
-            store.update_running_job_stage(self.job, "download_cloud_model")?;
-            let bytes =
-                while_active(store, self.job, client.download(url, MAX_ASSET_BYTES)).await?;
+            let (files, bytes) = self.fetch_primary(client, delay).await?;
             output = Some(files);
             let metadata = json!({
                 "operation":MODEL_GENERATION_OPERATION, "input_mode":if self.source.is_some() {"image"} else {"text"},
@@ -99,7 +114,7 @@ impl Collection<'_> {
             "asset_id":asset.id, "backend_id":self.model.backend, "provider":provider,
             "model":self.model.version, "cloud_task_id":self.task, "output_format":format,
         });
-        if format != primary && !asset.artifacts.iter().any(|a| a.kind == "cloud_export") {
+        if format != primary {
             match self.attach_export(client, &asset, output, attempt).await {
                 Ok(()) => {}
                 Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
@@ -116,6 +131,43 @@ impl Collection<'_> {
         Ok(result)
     }
 
+    async fn fetch_primary(
+        &self,
+        client: &CloudClient,
+        delay: Option<Duration>,
+    ) -> CoreResult<(Value, Vec<u8>)> {
+        let store = self.core.store();
+        store.update_running_job_stage(self.job, "wait_for_cloud_task")?;
+        let files = while_active(store, self.job, client.poll(self.task, delay)).await?;
+        let url = client.download_url(match client.provider {
+            Provider::Tripo => &files["model_url"],
+            Provider::Meshy => &files["model_urls"]["glb"],
+        })?;
+        store.update_running_job_stage(self.job, "download_cloud_model")?;
+        let bytes = while_active(store, self.job, client.download(url, MAX_ASSET_BYTES)).await?;
+        Ok((files, bytes))
+    }
+
+    async fn verified(&self, file: &Artifact) -> CoreResult<bool> {
+        let (core, file) = (self.core.clone(), file.clone());
+        let present =
+            tokio::task::spawn_blocking(move || core.store().verify_stored_artifact(&file))
+                .await
+                .map_err(|_| CoreError::Conflict("Could not verify stored artifact.".into()))??;
+        check_cancellation(self.core.store(), self.job)?;
+        Ok(present)
+    }
+
+    async fn restore(&self, file: &Artifact, bytes: Vec<u8>) -> CoreResult<()> {
+        let (core, job, file) = (self.core.clone(), self.job.to_owned(), file.clone());
+        tokio::task::spawn_blocking(move || {
+            check_cancellation(core.store(), &job)?;
+            core.store().restore_missing_artifact(&file, &bytes)
+        })
+        .await
+        .map_err(|_| CoreError::Conflict("Could not restore stored artifact.".into()))?
+    }
+
     async fn attach_export(
         &mut self,
         client: &CloudClient,
@@ -127,6 +179,15 @@ impl Collection<'_> {
         check_cancellation(store, self.job)?;
         client.check_connection(store)?;
         let format = output_format(self.options);
+        let existing = asset.artifacts.iter().find(|a| a.kind == "cloud_export");
+        let attempt = if let Some(file) = existing {
+            if self.verified(file).await? {
+                return Ok(());
+            }
+            Attempt::Recover
+        } else {
+            attempt
+        };
         let limit = MAX_ASSET_BYTES
             .checked_sub(asset.byte_size as usize)
             .filter(|size| *size > 0)
@@ -180,6 +241,9 @@ impl Collection<'_> {
                 while_active(store, self.job, client.download(url, limit)).await?
             }
         };
+        if let Some(file) = existing {
+            return self.restore(file, data).await;
+        }
         let (core, job, asset_id) = (self.core.clone(), self.job.to_owned(), asset.id.clone());
         tokio::task::spawn_blocking(move || {
             core.store()

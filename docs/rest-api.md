@@ -102,7 +102,7 @@ The provider, remote task ID, and non-text settings are stored in the local job.
 
 ### Recover an existing cloud result
 
-Use **Retry download** in Jobs, `meshharbor engine jobs recover-cloud <job_id>`, MCP `engine_jobs` action `recover_cloud`, or `POST /api/v1/jobs/{job_id}/recover-cloud` (no body). A finished cloud job with a recorded remote ID and a connected provider is required. The response is a new job (202) with `parameters.recovery_of`. It checks the existing task and retrieves missing files only, reusing the same model. It never submits a generation or paid conversion, including after an ambiguous failure. If a Tripo conversion ID is unavailable or the provider no longer has the output, use **Convert & export** on a saved GLB. Recovery is explicit, not automatic on startup.
+Use **Retry download** in Jobs, `meshharbor engine jobs recover-cloud <job_id>`, MCP `engine_jobs` action `recover_cloud`, or `POST /api/v1/jobs/{job_id}/recover-cloud` (no body). A finished cloud job with a recorded remote ID and a connected provider is required. The response is a new job (202) with `parameters.recovery_of`. It checks the existing task and retrieves missing files only, reusing the same model. Existing files must pass size and SHA-256 checks. Missing files with saved hashes must match the original bytes; corrupt files are not overwritten. A failed primary check fails the job, while an unavailable extra export produces an `export_warning`. It never submits a generation or paid conversion, including after an ambiguous failure. If a Tripo conversion ID is unavailable or the provider no longer has the output, use **Convert & export** on a saved GLB. Recovery is explicit, not automatic on startup.
 
 ## Job history and execution
 
