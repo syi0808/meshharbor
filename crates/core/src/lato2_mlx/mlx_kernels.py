@@ -81,6 +81,19 @@ class FlowMLP(nn.Sequential):
         return result if dense else source.replace(result)
 
 
+def single_mesh_broadcast(original):
+    """Use a read-only view for the pinned sparse block's per-mesh operands."""
+    def broadcast(input, other):
+        features = input.feats
+        if (not torch.is_grad_enabled() and input.shape[0] == 1
+                and input.layout == [slice(0, len(features))] and other.shape == input.shape
+                and other.dtype == features.dtype and other.device == features.device):
+            return other.expand_as(features)
+        return original(input, other)
+
+    return broadcast
+
+
 class TopologyConnections(nn.Module):
     """Score both endpoint orders without building two FP32 pair buffers on the CPU."""
 
@@ -106,6 +119,7 @@ class VertexAttention(nn.Module):
     def __init__(self, layer):
         super().__init__()
         self.layer = layer
+        self._null_shape = None
 
     def forward(self, source, context=None):
         layer = self.layer
@@ -118,15 +132,21 @@ class VertexAttention(nn.Module):
 
         heads = layer.num_heads
         width = layer.channels // heads
+        # CFG's negative context is all zeros. Every projected key/value is
+        # identical, so the attention result is independent of the queries.
+        # Use an actual full-size evaluation to retain Metal's rounding.
+        null = context is not None and context.shape[1] and not torch.count_nonzero(context)
+        if null and self._null_shape == (x.shape, context.shape):
+            return source.replace(self._null_row.expand_as(x).clone())
         if context is None:
-            # Keep the upstream CPU rotary and normalization math, but don't
-            # stack all three tensors after each transform just to unbind them.
-            packed = layer.to_qkv(x).reshape(len(x), 3, heads, width)
-            q, k, v = packed.unbind(1)
+            # Only Q and K need CPU rotary embedding and normalization. Keep
+            # the original FP16 V projection on Metal until attention.
+            packed = _project(layer.to_qkv, array(x)).reshape(len(x), 3, heads, width)
+            q, k = tensor(packed[:, :2], x.dtype).unbind(1)
+            v = packed[:, 2]
             q, k = layer.rope(q, k, source.coords[:, 1:])
             q = array(layer.q_rms_norm(q))
             k = array(layer.k_rms_norm(k))
-            v = array(v)
         else:
             q = _project(layer.to_q, array(x)).reshape(len(x), heads, width)
             kv = _project(layer.to_kv, array(context)).reshape(-1, 2, heads, width)
@@ -136,7 +156,11 @@ class VertexAttention(nn.Module):
             scale=width ** -0.5,
         )
         output = attended[0].transpose(1, 0, 2).reshape(len(x), layer.channels)
-        return source.replace(tensor(_project(layer.to_out, output), x.dtype))
+        result = tensor(_project(layer.to_out, output), x.dtype)
+        if null and torch.equal(result, result[:1].expand_as(result)):
+            self._null_row = result[:1].clone()
+            self._null_shape = (x.shape, context.shape)
+        return source.replace(result)
 
 
 def _matches_mlp(layers, approximate):

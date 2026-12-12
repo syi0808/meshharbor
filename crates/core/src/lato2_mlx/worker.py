@@ -40,8 +40,10 @@ def main():
     mesh_conditioning.install()
     sys.path.insert(0, str(script.parent.parent))
     import models
+    from modules.sparse import basic
     from utils import load
     sys.modules.pop("flash_attn", None)
+    basic.sparse_batch_broadcast = mlx_kernels.single_mesh_broadcast(basic.sparse_batch_broadcast)
     load.load_latov2_model = load_model
     sys.argv = sys.argv[1:]
     print("LATO.2 MLX Metal worker (CPU preprocessing and host graph)", flush=True)
