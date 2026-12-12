@@ -104,3 +104,37 @@ test('the Empty drop surface accepts images through the workbench', async ({ pag
   await expect(overlay).toHaveCount(0);
   await expect(workbench.getByRole('region', { name: 'Selected asset' }).getByTitle('dropped.png')).toBeVisible();
 });
+
+test('cold thumbnail and viewport share one transfer, then WebGL rests until display changes', async ({ page, studioOrigin }) => {
+  const responses = [];
+  page.on('response', response => {
+    if (response.url().includes('/api/v1/artifacts/')) responses.push(response.status());
+  });
+  await page.addInitScript(() => {
+    window.viewportDraws = 0;
+    const original = WebGL2RenderingContext.prototype.drawElements;
+    WebGL2RenderingContext.prototype.drawElements = function (...args) {
+      if (this.canvas.isConnected) window.viewportDraws++;
+      return original.apply(this, args);
+    };
+  });
+  await page.goto(studioOrigin);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name: 'cold.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() });
+  await expect(page.locator('img[data-asset-thumbnail]')).toHaveJSProperty('naturalWidth', 320);
+  await expect.poll(() => page.evaluate(() => window.viewportDraws)).toBeGreaterThan(0);
+  expect(responses).toEqual([200]);
+  const stableFrame = () => page.evaluate(async () => {
+    const before = window.viewportDraws;
+    for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);
+    return before === window.viewportDraws;
+  });
+  await expect.poll(stableFrame).toBe(true);
+  const before = await page.evaluate(() => window.viewportDraws);
+  await page.getByLabel('Triangle wireframe').click();
+  await expect.poll(() => page.evaluate(() => window.viewportDraws)).toBeGreaterThan(before);
+  await expect.poll(stableFrame).toBe(true);
+});

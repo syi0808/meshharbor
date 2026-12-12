@@ -138,6 +138,7 @@ function PreviewLoading({ children }: { children: string }) {
 }
 
 function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
+  const invalidate = useRef<(() => void) | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -196,6 +197,21 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     controlsRef.current = controls;
 
     let visible = false;
+    let frame: number | null = null;
+    // OrbitControls emits change during damping. Let the next update
+    // schedule another frame only while the camera is still moving.
+    const requestRender = () => {
+      if (!visible || frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (!visible) return;
+        controls.update();
+        renderer.render(scene, camera);
+      });
+    };
+    invalidate.current = requestRender;
+    controls.addEventListener('change', requestRender);
+    renderer.domElement.addEventListener('webglcontextrestored', requestRender);
     const resize = () => {
       const width = host.clientWidth;
       const height = host.clientHeight;
@@ -204,23 +220,17 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
       renderer.setSize(width, height, false);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
+      requestRender();
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
     resize();
 
-    let frame = 0;
-    const render = () => {
-      if (visible) {
-        controls.update();
-        renderer.render(scene, camera);
-      }
-      frame = requestAnimationFrame(render);
-    };
-    render();
-
     return () => {
-      cancelAnimationFrame(frame);
+      invalidate.current = null;
+      if (frame !== null) cancelAnimationFrame(frame);
+      controls.removeEventListener('change', requestRender);
+      renderer.domElement.removeEventListener('webglcontextrestored', requestRender);
       observer.disconnect();
       controls.dispose();
       renderer.dispose();
@@ -245,6 +255,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
 
   useEffect(() => {
     if (sceneRef.current) sceneRef.current.background = new THREE.Color(theme === 'dark' ? '#202020' : '#eeeeef');
+    invalidate.current?.();
   }, [theme]);
 
   useEffect(() => {
@@ -265,6 +276,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
       disposePreviewModel(currentModelRef.current);
       currentModelRef.current = null;
     }
+    invalidate.current?.();
     setModelReady(false);
     setParts(null);
     setLoading(false);
@@ -358,6 +370,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
         currentModelRef.current = model;
         currentAssetIdRef.current = asset.id;
         scene.add(model);
+        invalidate.current?.();
 
         if (!preserveCamera) fitCameraToFrame(camera, controls, frame);
         activeComparisonGroupRef.current = validComparison?.groupId ?? null;
@@ -396,6 +409,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     } else if (visibleDisplay === 'solid' || visibleDisplay === 'wireframe') {
       applyPreviewMaterial(preview.meshes, preview[visibleDisplay], preview.originalMaterials);
     }
+    invalidate.current?.();
   }, [asset?.id, visibleDisplay, partsMode, focusedPart, isolatedPart, modelReady]);
 
   function selectPart(assetId: string, index: number | null) {
@@ -443,6 +457,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   function fitView() {
     if (cameraRef.current && controlsRef.current && frameRef.current) {
       fitCameraToFrame(cameraRef.current, controlsRef.current, frameRef.current);
+      invalidate.current?.();
     }
   }
 
