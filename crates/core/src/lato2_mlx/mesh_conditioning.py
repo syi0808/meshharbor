@@ -71,6 +71,47 @@ def mesh_voxels(vertices, faces, grid_size, aabb):
     return torch.from_numpy(np.argwhere(occupied).astype(np.int32)), None, None
 
 
+def _rasterize(screen, inverse_z, faces, colors, size):
+    """Rasterize the conditioning view in bounded batches of pixel centers."""
+    depth = np.zeros(size * size)
+    pixels = np.zeros((size * size, 3), dtype=np.uint8)
+    corners = screen[faces]
+    first, second, third = corners.transpose(1, 0, 2)
+    across, along = second - first, third - first
+    area = across[:, 0] * along[:, 1] - across[:, 1] * along[:, 0]
+    # Pixel (x, y) samples (x + 0.5, y + 0.5), including points on the boundary.
+    lower = np.ceil(corners.min(axis=1) - 0.5).astype(int).clip(0, size)
+    upper = np.floor(corners.max(axis=1) - 0.5).astype(int).clip(-1, size - 1)
+    width, height = (upper - lower + 1).T
+    counts = np.where(np.abs(area) < 1e-9, 0, width * height)
+    # Prefix sums map a flat pixel range back to its triangle and local
+    # coordinates. A single large triangle can span several batches.
+    starts = np.concatenate(([0], counts.cumsum()))
+    batch = 65536
+    for start in range(0, starts[-1], batch):
+        samples = np.arange(start, min(start + batch, starts[-1]))
+        ids = np.searchsorted(starts[1:], samples, side="right")
+        offsets = samples - starts[ids]
+        x = lower[ids, 0] + offsets % width[ids]
+        y = lower[ids, 1] + offsets // width[ids]
+        dx, dy = x + 0.5 - first[ids, 0], y + 0.5 - first[ids, 1]
+        b = (dx * along[ids, 1] - dy * along[ids, 0]) / area[ids]
+        c = (across[ids, 0] * dy - across[ids, 1] * dx) / area[ids]
+        a = 1 - b - c
+        inside = (a >= 0) & (b >= 0) & (c >= 0)
+        idx = y[inside] * size + x[inside]
+        ids = ids[inside]
+        z0, z1, z2 = inverse_z[faces[ids]].T
+        z = a[inside] * z0 + b[inside] * z1 + c[inside] * z2
+        # Sort nearest first within each pixel. Exact ties keep the first face.
+        order = np.lexsort((-z, idx))
+        nearest = order[np.diff(idx[order], prepend=-1) != 0]
+        keep = nearest[z[nearest] > depth[idx[nearest]]]
+        depth[idx[keep]] = z[keep]
+        pixels[idx[keep]] = colors[ids[keep]]
+    return pixels.reshape(size, size, 3), depth.reshape(size, size)
+
+
 class WhiteModelRenderer:
     def __init__(self, img_res, crop_padding, **options):
         self.resolution = img_res
@@ -93,39 +134,18 @@ class WhiteModelRenderer:
         focal = width / (2 * np.tan(np.deg2rad(25)))
         screen = np.column_stack((width / 2 + centered @ right * focal * inverse_z,
                                   height / 2 - centered @ up * focal * inverse_z))
-        reverse_depth = np.full((height, width), 0.0)
-        pixels = np.zeros((height, width, 3), dtype=np.uint8)
         light = np.array([-0.35, 1, -0.35])
         light /= np.linalg.norm(light)
-        for face in faces:
-            corners = screen[face]
-            minimum = np.floor(corners.min(axis=0)).astype(int).clip(0, width - 1)
-            maximum = np.ceil(corners.max(axis=0)).astype(int).clip(0, width - 1)
-            px, py = np.meshgrid(np.arange(minimum[0], maximum[0] + 1), np.arange(minimum[1], maximum[1] + 1))
-            first, second, third = corners
-            across, along = second - first, third - first
-            signed_area = across[0] * along[1] - across[1] * along[0]
-            if abs(signed_area) < 1e-9:
-                continue
-            column, row = px + 0.5 - first[0], py + 0.5 - first[1]
-            weight_b = (column * along[1] - row * along[0]) / signed_area
-            weight_c = (across[0] * row - across[1] * column) / signed_area
-            weight_a = 1 - weight_b - weight_c
-            closest = weight_a * inverse_z[face[0]] + weight_b * inverse_z[face[1]] + weight_c * inverse_z[face[2]]
-            keep = (weight_a >= 0) & (weight_b >= 0) & (weight_c >= 0) & (closest > reverse_depth[py, px])
-            if not np.any(keep):
-                continue
-            triangle = vertices[face]
-            normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
-            norm = np.linalg.norm(normal)
-            if norm <= 1e-12:
-                continue
-            normal /= norm
-            if normal @ direction < 0:
-                normal *= -1
-            shade = 0.50 + 0.33 * max(normal @ light, 0) + 0.14 * max(normal @ direction, 0)
-            pixels[py[keep], px[keep]] = np.rint(np.array([200, 200, 210]) * shade)
-            reverse_depth[py[keep], px[keep]] = closest[keep]
+        faces = np.asarray(faces)
+        triangles = vertices[faces]
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        lengths = np.linalg.norm(normals, axis=1)
+        valid = lengths > 1e-12
+        normals = normals[valid] / lengths[valid, None]
+        normals[normals @ direction < 0] *= -1
+        shade = 0.50 + 0.33 * np.maximum(normals @ light, 0) + 0.14 * np.maximum(normals @ direction, 0)
+        colors = np.rint(np.array([200, 200, 210]) * shade[:, None]).astype(np.uint8)
+        pixels, reverse_depth = _rasterize(screen, inverse_z, faces[valid], colors, width)
         ys, xs = np.where(reverse_depth != 0)
         if not len(xs):
             raise ValueError("LATO.2 conditioning produced an empty view")

@@ -4,10 +4,42 @@ import unittest
 import numpy as np
 import torch
 
-from mesh_conditioning import mesh_voxels
+from mesh_conditioning import WhiteModelRenderer, _rasterize, mesh_voxels
 
 
 BOUNDS = [[-0.5] * 3, [0.5] * 3]
+
+
+class ConditioningRenderer(unittest.TestCase):
+    def test_clipped_edges_and_depth_ties_in_one_batch(self):
+        screen = np.array([[-0.5, 0.5], [2.5, 0.5], [-0.5, 3.5]])
+        faces = np.array([[0, 1, 2], [0, 2, 1]])
+        colors = np.array([[1, 2, 3], [4, 5, 6]])
+        pixels, depth = _rasterize(screen, np.ones(3), faces, colors, 3)
+        expected = np.array([[1, 1, 1], [1, 1, 0], [1, 0, 0]])
+        np.testing.assert_array_equal(depth, expected)
+        np.testing.assert_array_equal(pixels, expected[:, :, None] * colors[0])
+
+    def test_overlapping_triangles_keep_nearest_pixel_and_first_depth_tie(self):
+        # The first triangle alone spans multiple 65,536-sample batches.
+        corners = [[0, 0], [320, 0], [0, 320]]
+        screen = np.array(corners * 3 + [[0, 0]] * 3, dtype=np.float64)
+        inverse_z = np.array([1, 1, 1, 0.5, 1.5, 0.5, 0.5, 1.5, 0.5, 3, 3, 3])
+        faces = np.arange(12).reshape(-1, 3)
+        colors = np.array([[10, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]])
+        pixels, depth = _rasterize(screen, inverse_z, faces, colors, 320)
+        y, x = np.mgrid[:320, :320] + 0.5
+        # The sloping surface is closer only on the right half.
+        inside = x + y < 320
+        np.testing.assert_array_equal(pixels[inside], colors[(x[inside] > 160).astype(int)])
+        np.testing.assert_allclose(depth[inside], np.maximum(1, 0.5 + x[inside] / 320))
+        self.assertFalse(pixels[x + y > 320].any())
+        self.assertFalse(depth[x + y > 320].any())
+
+    def test_degenerate_faces_cannot_fill_an_empty_view(self):
+        renderer = WhiteModelRenderer(128, 1.2)
+        with self.assertRaisesRegex(ValueError, "empty view"):
+            renderer.render(np.zeros((3, 3)), np.array([[0, 1, 2]]), 1, [45], [30])
 
 
 class MeshVoxels(unittest.TestCase):
