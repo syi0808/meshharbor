@@ -1453,6 +1453,50 @@ mod tests {
                 assets[0].metadata["cloud_conversion_task_id"],
                 saved.parameters["cloud_conversion_task_id"]
             );
+            let store = core.store();
+            let retry_download = async || {
+                let retry = store
+                    .create_running_job(MODEL_GENERATION_OPERATION, None, &saved.parameters)
+                    .unwrap();
+                let result = collection::Recovery::from_job(&saved)
+                    .unwrap()
+                    .run(&client, &core, &retry)
+                    .await;
+                match &result {
+                    Ok(value) => store.finish_job(&retry.id, Ok(value.clone())).unwrap(),
+                    Err(_) => store
+                        .finish_job(&retry.id, Err(CoreError::Conflict("damaged".into())))
+                        .unwrap(),
+                };
+                result
+            };
+            for file in &assets[0].artifacts {
+                fs::remove_file(store.artifact_path(&file.id).unwrap()).unwrap();
+            }
+            let restored = retry_download().await.unwrap();
+            assert_eq!(restored["asset_id"], asset_id);
+            assert!(restored.get("export_warning").is_none());
+            for file in &assets[0].artifacts {
+                let path = store.artifact_path(&file.id).unwrap();
+                let original = store.read_artifact(&file.id).unwrap().bytes;
+                let mut damaged = original.clone();
+                damaged[0] ^= 1;
+                fs::write(&path, &damaged).unwrap();
+                let result = retry_download().await;
+                if file.kind == "cloud_export" {
+                    assert!(
+                        result.unwrap()["export_warning"]
+                            .as_str()
+                            .unwrap()
+                            .contains("SHA-256")
+                    );
+                } else {
+                    assert!(matches!(result, Err(CoreError::Conflict(_))));
+                }
+                assert_eq!(fs::read(&path).unwrap(), damaged);
+                fs::write(path, original).unwrap();
+            }
+            assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
             server.abort();
         }
     }

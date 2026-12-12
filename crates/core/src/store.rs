@@ -1208,6 +1208,30 @@ impl Store {
         self.stored_path(&hash)
     }
 
+    /// A missing file may be downloaded again. A damaged file must never be
+    /// treated as missing or silently replaced, even when its length matches.
+    pub fn verify_stored_artifact(&self, artifact: &Artifact) -> CoreResult<bool> {
+        let Some(path) = self.existing_artifact_path(&artifact.sha256)? else {
+            return Ok(false);
+        };
+        read_verified_artifact(&path, artifact)?;
+        Ok(true)
+    }
+
+    pub fn restore_missing_artifact(&self, artifact: &Artifact, bytes: &[u8]) -> CoreResult<()> {
+        if artifact.byte_size != bytes.len() as u64 {
+            return Err(CoreError::Conflict(
+                "Downloaded file does not match the stored size.".into(),
+            ));
+        }
+        if self.verify_stored_artifact(artifact)? {
+            return Ok(());
+        }
+        // The writer checks the payload SHA-256 against the original content
+        // key before staging, and cannot overwrite a concurrent writer.
+        self.write_content_addressed(&self.stored_path(&artifact.sha256)?, bytes)
+    }
+
     // A missing file is already gone. Never follow a symlink, including a
     // dangling link, or treat permission failures as missing files.
     fn existing_artifact_path(&self, hash: &str) -> CoreResult<Option<PathBuf>> {
@@ -2282,6 +2306,27 @@ mod tests {
 
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restoring_a_missing_artifact_requires_the_original_content() {
+        let root = temp_dir();
+        let store = Store::open(&root).unwrap();
+        let mut bytes = crate::glb::test_png_with_dimensions(1, 1);
+        let asset = store.import_asset("image.png", &bytes).unwrap();
+        let file = &asset.artifacts[0];
+        let path = store.artifact_path(&file.id).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(!store.verify_stored_artifact(file).unwrap());
+        assert!(store.restore_missing_artifact(file, &bytes[1..]).is_err());
+        bytes[0] ^= 1;
+        assert!(store.restore_missing_artifact(file, &bytes).is_err());
+        assert!(!path.exists());
+        bytes[0] ^= 1;
+        store.restore_missing_artifact(file, &bytes).unwrap();
+        assert!(store.verify_stored_artifact(file).unwrap());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
