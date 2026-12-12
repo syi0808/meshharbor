@@ -3,11 +3,13 @@
 //! Runtime setup and model downloads are explicit user-triggered actions in
 //! `runtime.rs`; inference itself remains offline and never authenticates.
 
+mod metrics;
+
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -171,11 +173,12 @@ impl Pixal3dMlxRuntime {
         let weights = std::env::var_os("MESHHARBOR_PIXAL3D_WEIGHTS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| runtime_home.join("weights"));
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
         Self {
-            root,
-            python,
-            home,
-            weights,
+            root: absolute(root),
+            python: absolute(python),
+            home: absolute(home),
+            weights: absolute(weights),
         }
     }
 
@@ -338,6 +341,8 @@ impl Pixal3dMlxRuntime {
             .arg(input)
             .arg("--output")
             .arg(output)
+            .arg("--runtime-report")
+            .arg(output.with_file_name("runtime.json"))
             .arg("--seed")
             .arg(options.seed.to_string())
             .arg("--resolution")
@@ -391,7 +396,8 @@ impl Pixal3dMlxRuntime {
                 "Pinned Pixal3D entrypoint does not match the reviewed NAF path contract; refusing to patch it at runtime.".into(),
             ));
         }
-        let managed = patch_mlx_postprocess(&source.replace(UPSTREAM_NAF_PATH, MANAGED_NAF_PATH))?;
+        let managed = patch_mlx_inference(&source.replace(UPSTREAM_NAF_PATH, MANAGED_NAF_PATH))?;
+        let managed = patch_mlx_postprocess(&managed)?;
         let managed = if tune_samplers {
             patch_mlx_samplers(&managed)?
         } else {
@@ -417,6 +423,43 @@ impl Pixal3dMlxRuntime {
         drop(file);
         Ok(PreparedEntrypoint(target))
     }
+}
+
+// Pin each replacement site. The upstream fallback descends from 1024, but
+// MeshHarbor only supports 512: never silently change the grid or loop below 0.
+fn patch_mlx_inference(source: &str) -> CoreResult<String> {
+    const PREPARE: &str = "    cond_image = prepare_conditioning_image(args.image, args.output, no_rembg=args.no_rembg)";
+    const LOOP: &str = r#"    while True:
+        quant_coords = _requantize_coords(hr_coords_np, decoder_output_res, hr_resolution)
+        num_tokens = len(quant_coords)
+        if num_tokens < args.max_tokens or hr_resolution == 1024:
+            if hr_resolution != args.resolution:
+                print(f"  Resolution reduced to {hr_resolution} ({num_tokens:,} tokens)", flush=True)
+            break
+        hr_resolution -= 128"#;
+    const CHECK: &str =
+        "    quant_coords = _requantize_coords(hr_coords_np, decoder_output_res, hr_resolution)
+    num_tokens = len(quant_coords)
+    _meshharbor_check_tokens(num_tokens, args.max_tokens)
+    runtime.job_metadata['hr_tokens'] = num_tokens";
+    const GENERATE: &str = "def _generate(args, runtime):";
+    if [PREPARE, LOOP, GENERATE]
+        .iter()
+        .any(|site| source.matches(site).count() != 1)
+    {
+        return Err(CoreError::OperationUnavailable(
+            "Pinned Pixal3D entrypoint does not match the fixed-resolution inference contract."
+                .into(),
+        ));
+    }
+    let helpers = include_str!("pixal3d_mlx_input.py");
+    Ok(source
+        .replace(GENERATE, &format!("{helpers}\n{GENERATE}"))
+        .replace(
+            PREPARE,
+            "    cond_image = _meshharbor_conditioning_image(args.image, args.output)",
+        )
+        .replace(LOOP, CHECK))
 }
 
 fn patch_mlx_postprocess(source: &str) -> CoreResult<String> {
@@ -616,16 +659,34 @@ pub(crate) fn run_generation_command_with_input(
     execution: JobExecution<'_>,
     input: Option<&[u8]>,
 ) -> CoreResult<ExitStatus> {
+    let timeout = match std::env::var("MESHHARBOR_GENERATION_TIMEOUT_SECS") {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "MESHHARBOR_GENERATION_TIMEOUT_SECS must be a positive integer.".into(),
+                )
+            })?,
+        Err(_) => 2 * 60 * 60,
+    };
+    run_generation_worker(
+        command,
+        execution.with_timeout(Duration::from_secs(timeout)),
+        input,
+    )
+}
+
+fn run_generation_worker(
+    command: &mut Command,
+    execution: JobExecution<'_>,
+    input: Option<&[u8]>,
+) -> CoreResult<ExitStatus> {
     let tracked = execution.is_tracked();
-    if !tracked && input.is_none() {
-        return Ok(command
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()?);
-    }
     execution.checkpoint()?;
     #[cfg(unix)]
-    if tracked {
+    {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -656,17 +717,12 @@ pub(crate) fn run_generation_command_with_input(
             let written = stdin.write_all(bytes);
             drop(stdin);
             if let Err(error) = written {
-                if tracked {
-                    stop_generation_worker(&mut child)?;
-                } else {
-                    let _ = child.kill();
-                    child.wait()?;
-                }
+                crate::job_execution::stop_child(&mut child)?;
                 return Err(error.into());
             }
         }
         if !tracked {
-            return Ok(child.wait()?);
+            return execution.wait_for_child(&mut child);
         }
         let trace = trace.expect("tracked generation command");
         let stdout = child
@@ -705,20 +761,7 @@ pub(crate) fn run_generation_command_with_input(
                 })?;
                 stage_result
             });
-            let status = loop {
-                if let Err(error) = execution.checkpoint() {
-                    stop_generation_worker(&mut child)?;
-                    break Err(error);
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => thread::sleep(Duration::from_millis(100)),
-                    Err(error) => {
-                        stop_generation_worker(&mut child)?;
-                        break Err(error.into());
-                    }
-                }
-            };
+            let status = execution.wait_for_child(&mut child);
             let stdout_result = stdout.join().expect("generation stdout reader");
             let stderr_result = stderr.join().expect("generation stderr reader");
             let status = status?;
@@ -731,20 +774,6 @@ pub(crate) fn run_generation_command_with_input(
         trace.finish(&result.as_ref().copied());
     }
     result
-}
-
-fn stop_generation_worker(child: &mut Child) -> CoreResult<()> {
-    #[cfg(unix)]
-    if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let stopped = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        if matches!(stopped, Ok(()) | Err(rustix::io::Errno::SRCH)) {
-            child.wait()?;
-            return Ok(());
-        }
-    }
-    child.kill()?;
-    child.wait()?;
-    Ok(())
 }
 
 fn generation_worker_stage(line: &str) -> Option<&'static str> {
@@ -841,6 +870,9 @@ pub(crate) fn generate_model(
     if let Some(target) = target_vertices {
         metadata["target_vertices"] = json!(target);
     }
+    if let Some(metrics) = metrics::read(&work_dir, selected_backend_id) {
+        metadata["inference"] = metrics;
+    }
     let asset = core.store().import_generated_asset(
         (&output_name, &output, descriptor),
         input.asset_id(),
@@ -892,12 +924,6 @@ fn generate_from_images(
     let elapsed_ms = match selected_backend_id {
         "pixal3d-mlx" => {
             let runtime = Pixal3dMlxRuntime::discover(core.store().root());
-            if !runtime.readiness().ready {
-                return Err(CoreError::OperationUnavailable(format!(
-                    "Pixal3D MLX runtime is not ready: {}",
-                    runtime.readiness().missing.join("; ")
-                )));
-            }
             runtime
                 .generate(&input_paths[0], output_path, options, execution)?
                 .elapsed_ms
@@ -970,10 +996,19 @@ impl Drop for WorkDir {
 mod tests {
     use super::*;
 
-    const MLX_ENTRYPOINT_FIXTURE: &str = concat!(
-        "    naf_path = os.path.join(os.path.dirname(__file__), \"weights\", \"naf_release.safetensors\")\n",
-        "    from generate import _cleanup_and_simplify_mesh\n",
-    );
+    const MLX_ENTRYPOINT_FIXTURE: &str =
+        include_str!("../../../runtimes/pixal3d/mlx/upstream/generate_pixal3d.py");
+
+    #[test]
+    fn managed_inference_never_descends_below_the_fixed_resolution() {
+        let source = MLX_ENTRYPOINT_FIXTURE;
+        let patched = patch_mlx_inference(source).unwrap();
+        assert!(!patched.contains("hr_resolution -= 128"));
+        assert!(patched.contains("_meshharbor_check_tokens(num_tokens, args.max_tokens)"));
+        assert!(patched.contains("cond_image = _meshharbor_conditioning_image("));
+        assert!(patch_mlx_inference(&source.replace("hr_resolution -= 128", "pass")).is_err());
+        assert!(patch_mlx_inference(&source.repeat(2)).is_err());
+    }
 
     fn imported_image_with_source_path(core: &OperationCore) -> (Asset, PathBuf) {
         let png = crate::glb::test_png_with_dimensions(1, 1);
@@ -994,7 +1029,35 @@ mod tests {
             "os.path.join(os.path.dirname(__file__), \"weights\"))\n",
             "    naf_path = os.path.join(naf_weights_dir, \"naf_release.safetensors\")"
         );
-        patch_mlx_postprocess(&source.replace(UPSTREAM_NAF_PATH, MANAGED_NAF_PATH)).unwrap()
+        patch_mlx_postprocess(
+            &patch_mlx_inference(&source.replace(UPSTREAM_NAF_PATH, MANAGED_NAF_PATH)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_deadline_stops_the_worker_and_finishes_the_trace() {
+        let root = std::env::temp_dir().join(format!("generation-timeout-{}", Uuid::new_v4()));
+        let store = crate::Store::open(&root).unwrap();
+        let job = store
+            .create_running_job(MODEL_GENERATION_OPERATION, None, &json!({}))
+            .unwrap();
+        let execution =
+            JobExecution::for_job(&store, &job.id).with_timeout(Duration::from_millis(100));
+        let error = run_generation_worker(
+            Command::new("sh").args(["-c", "sleep 30 & wait"]),
+            execution,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        let steps = store.job_steps(&job.id).unwrap();
+        let command = steps.iter().flat_map(|step| &step.commands).next().unwrap();
+        assert!(command.ended_at.is_some());
+        assert!(command.outcome.as_deref().unwrap().contains("timed out"));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -40,6 +40,8 @@ In **Settings → Environment**, prepare the shared tools, then select **Sign in
 
 Generation uses the fixed reviewed 512 profile, the local pinned Pixal3D/DINOv3/NAF files, Hugging Face offline mode, no background-removal model, and the fan hole filler. The first DINOv3 cache revision must be the pinned revision `ea8dc2863c51be0a264bab82070e3e8836b02d51`. The managed HF cache is dedicated to MeshHarbor and avoids changing/deleting the user's existing HF cache.
 
+The managed worker applies EXIF orientation and composites transparency over black without cropping, running a segmentation model, or changing the source file. Fully transparent references are rejected. The high-resolution token budget is inclusive: empty or over-budget grids fail rather than reducing the fixed 512 resolution. Increase the budget only if memory allows. The memory guideline must exceed the combined model cache (decimal GB), feature cache (MiB) and 128 MiB allocator cache; it is not a hard process limit.
+
 ### Mesh postprocessing
 
 [Official Pixal3D export](https://github.com/TencentARC/Pixal3D/blob/master/inference.py) uses CUDA O-Voxel remeshing and simplification. The managed MLX path does not implement that CUDA remesher. It reuses the pinned MLX runtime's component filter, simplifier, edge repair, hole filling, and winding correction. The MeshHarbor overlay filters only the original disconnected components, runs simplification before splitting non-manifold edges, and then repairs the result. It does not delete newly separated parts as debris or rerun simplification on split edges. Model sampling, texture baking, and the upstream source snapshot are unchanged.

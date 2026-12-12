@@ -104,6 +104,19 @@ const TARGET_FACES: Parameter = Parameter {
 };
 
 const TEXTURED_PARAMETERS: &[Parameter] = &[RESOLUTION, TEXTURE_SIZE, TARGET_FACES, SEED];
+// Both Pixal workers derive up to three additional seeds by addition.
+const PIXAL_PARAMETERS: &[Parameter] = &[
+    RESOLUTION,
+    TEXTURE_SIZE,
+    TARGET_FACES,
+    Parameter {
+        constraint: Constraint::Integer {
+            min: 0,
+            max: Some(u64::MAX - 3),
+        },
+        ..SEED
+    },
+];
 const GEOMETRY_PARAMETERS: &[Parameter] = &[RESOLUTION, TARGET_FACES, SEED];
 const TEXT_GEOMETRY_PARAMETERS: &[Parameter] = &[TARGET_FACES, SEED];
 const LATO2_PARAMETERS: &[Parameter] = &[
@@ -187,6 +200,8 @@ fn profile(
 ) -> GenerationProfile {
     let core_parameters = if lato2::is_backend(id) {
         LATO2_PARAMETERS
+    } else if matches!(id, "pixal3d-mlx" | "pixal3d-cuda") {
+        PIXAL_PARAMETERS
     } else if textured {
         TEXTURED_PARAMETERS
     } else if !input_modes.contains(&GenerationInputMode::Image) {
@@ -436,6 +451,31 @@ mod tests {
                 .id
                 .starts_with("pixal3d-")
         );
+    }
+
+    #[test]
+    fn pixal_settings_obey_worker_limits_before_submission() {
+        let mut options = GenerationOptions::default();
+        for backend in ["pixal3d-mlx", "pixal3d-cuda"] {
+            options.seed = u64::MAX - 3;
+            options.validate_for_backend(backend).unwrap();
+            options.seed += 1;
+            assert!(options.validate_for_backend(backend).is_err());
+        }
+        options.seed = 42;
+        options.tuning.insert("fov_degrees".into(), json!(151));
+        assert!(options.validate_for_backend("pixal3d-cuda").is_err());
+        options.validate_for_backend("pixal3d-mlx").unwrap();
+        options.tuning.insert("fov_degrees".into(), json!(150));
+        options.validate_for_backend("pixal3d-cuda").unwrap();
+        options.tuning.insert("memory_budget_gb".into(), json!(2.4));
+        assert!(options.validate_for_backend("pixal3d-mlx").is_err());
+        options
+            .tuning
+            .insert("memory_budget_gb".into(), json!(2.41));
+        options.validate_for_backend("pixal3d-mlx").unwrap();
+        options.tuning.insert("feature_cache_mb".into(), json!(512));
+        assert!(options.validate_for_backend("pixal3d-mlx").is_err());
     }
 
     #[test]
