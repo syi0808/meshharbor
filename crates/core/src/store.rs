@@ -270,7 +270,8 @@ impl Store {
                 metadata_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS assets_created_at_idx ON assets(created_at DESC);
+            CREATE INDEX IF NOT EXISTS assets_page_idx ON assets(created_at DESC,id ASC);
+            DROP INDEX IF EXISTS assets_created_at_idx;
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
                 asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
@@ -799,113 +800,92 @@ impl Store {
     }
 
     fn read_asset(conn: &Connection, id: &str) -> CoreResult<Option<Asset>> {
-        let row = conn
-            .query_row(
-                "SELECT version.id,version.name,version.kind,version.mime_type,version.sha256,version.byte_size,
-                        version.source_asset_id,version.metadata_json,version.created_at,
-                        root.id,COALESCE(item.label,root.name),
-                        root.source_asset_id IS NOT NULL OR json_extract(root.metadata_json,'$.origin') IS 'generated',
-                        head.current_asset_id,version.model_version,COALESCE(item.trashed,0)
-                 FROM assets AS version LEFT JOIN assets AS root ON root.id=version.model_id
-                 LEFT JOIN library_items AS item ON item.root_id=COALESCE(version.model_id,version.id)
-                 LEFT JOIN model_heads AS head ON head.model_id=root.id WHERE version.id=?1",
-                [id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                        row.get::<_, bool>(11)?,
-                        row.get::<_, Option<String>>(12)?,
-                        row.get::<_, Option<i64>>(13)?,
-                        row.get::<_,bool>(14)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            id,
-            name,
-            kind,
-            mime_type,
-            sha256,
-            byte_size,
-            source_asset_id,
-            metadata_json,
-            created_at,
-            model_id,
-            model_name,
-            model_generated,
-            current_asset_id,
-            model_version,
-            trashed,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        let mut artifact_statement = conn.prepare(
-            "SELECT id,kind,sha256,byte_size,mime_type FROM artifacts WHERE asset_id=?1
-             ORDER BY CASE WHEN sha256=(SELECT sha256 FROM assets WHERE id=?1) THEN 0 ELSE 1 END, created_at,id",
+        Ok(Self::read_assets(conn, &[id])?.pop())
+    }
+
+    /// Load one bounded page in request order, with the primary artifact first.
+    /// The JSON array carries the page order as well as the IDs, so we can
+    /// reuse a single prepared statement for every page size and direct lookup.
+    fn read_assets(conn: &Connection, ids: &[&str]) -> CoreResult<Vec<Asset>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = conn.prepare_cached(
+            "SELECT version.id,version.name,version.kind,version.mime_type,version.sha256,version.byte_size,
+                    version.source_asset_id,version.metadata_json,version.created_at,
+                    root.id,COALESCE(item.label,root.name),
+                    root.source_asset_id IS NOT NULL OR json_extract(root.metadata_json,'$.origin') IS 'generated',
+                    head.current_asset_id,version.model_version,COALESCE(item.trashed,0),
+                    f.id,f.kind,f.sha256,f.byte_size,f.mime_type
+             FROM json_each(?1) AS requested
+             JOIN assets AS version ON version.id=requested.value
+             LEFT JOIN assets AS root ON root.id=version.model_id
+             LEFT JOIN library_items AS item ON item.root_id=COALESCE(version.model_id,version.id)
+             LEFT JOIN model_heads AS head ON head.model_id=root.id
+             LEFT JOIN artifacts AS f ON f.asset_id=version.id
+             ORDER BY requested.key, (f.sha256=version.sha256) DESC, f.created_at, f.id",
         )?;
-        let artifact_rows = artifact_statement.query_map([&id], |row| {
-            Ok(Artifact {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                sha256: row.get(2)?,
-                byte_size: row.get::<_, i64>(3)? as u64,
-                mime_type: row.get(4)?,
-            })
-        })?;
-        let artifacts = artifact_rows.collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(Asset {
-            id,
-            name,
-            kind: AssetKind::from_str(&kind)?,
-            mime_type,
-            sha256,
-            byte_size: byte_size as u64,
-            source_asset_id,
-            metadata: serde_json::from_str(&metadata_json)?,
-            created_at,
-            artifacts,
-            trashed,
-            model_version: model_version.map(|number| number as u64),
-            model: match (model_id, model_name, current_asset_id) {
-                (Some(id), Some(name), Some(current_asset_id)) => Some(ModelIdentity {
+        let mut rows = statement.query([serde_json::to_string(ids)?])?;
+        let mut assets = Vec::<Asset>::with_capacity(ids.len());
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if assets.last().is_none_or(|previous| previous.id != id) {
+                let model = match (row.get(9)?, row.get(10)?, row.get(12)?) {
+                    (Some(id), Some(name), Some(current_asset_id)) => Some(ModelIdentity {
+                        id,
+                        name,
+                        generated: row.get(11)?,
+                        current_asset_id,
+                    }),
+                    _ => None,
+                };
+                assets.push(Asset {
                     id,
-                    name,
-                    generated: model_generated,
-                    current_asset_id,
-                }),
-                _ => None,
-            },
-        }))
+                    name: row.get(1)?,
+                    kind: AssetKind::from_str(&row.get::<_, String>(2)?)?,
+                    mime_type: row.get(3)?,
+                    sha256: row.get(4)?,
+                    byte_size: row.get::<_, i64>(5)? as u64,
+                    source_asset_id: row.get(6)?,
+                    metadata: serde_json::from_str(&row.get::<_, String>(7)?)?,
+                    created_at: row.get(8)?,
+                    artifacts: Vec::new(),
+                    trashed: row.get(14)?,
+                    model_version: row.get::<_, Option<i64>>(13)?.map(|n| n as u64),
+                    model,
+                });
+            }
+            if let Some(id) = row.get(15)? {
+                assets
+                    .last_mut()
+                    .expect("current asset")
+                    .artifacts
+                    .push(Artifact {
+                        id,
+                        kind: row.get(16)?,
+                        sha256: row.get(17)?,
+                        byte_size: row.get::<_, i64>(18)? as u64,
+                        mime_type: row.get(19)?,
+                    });
+            }
+        }
+        Ok(assets)
     }
 
     pub fn list_assets(&self, limit: usize) -> CoreResult<Vec<Asset>> {
+        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let transaction = conn.unchecked_transaction()?;
         let ids = {
-            let conn = self.connection.lock().expect("SQLite mutex poisoned");
             let mut statement =
-                conn.prepare("SELECT id FROM assets WHERE COALESCE(model_id,id) NOT IN (SELECT root_id FROM library_items WHERE trashed=1) ORDER BY created_at DESC,id LIMIT ?1")?;
+                transaction.prepare("SELECT id FROM assets WHERE COALESCE(model_id,id) NOT IN (SELECT root_id FROM library_items WHERE trashed=1) ORDER BY created_at DESC,id LIMIT ?1")?;
             let rows =
                 statement.query_map([limit.clamp(1, 200) as i64], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        ids.iter()
-            .filter_map(|id| match self.get_asset(id) {
-                Ok(Some(asset)) => Some(Ok(asset)),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let items = Self::read_assets(&transaction, &ids)?;
+        transaction.commit()?;
+        Ok(items)
     }
 
     /// Read one stable page of assets ordered newest first. Cursor pagination keeps older
@@ -1004,12 +984,11 @@ impl Store {
         let next_cursor = has_more
             .then(|| page_ids.last().map(|(root, _)| root.clone()))
             .flatten();
-        let mut items = Vec::with_capacity(page_ids.len());
-        for (_, id) in page_ids {
-            if let Some(asset) = Self::read_asset(&transaction, id)? {
-                items.push(asset);
-            }
-        }
+        let ids = page_ids
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>();
+        let items = Self::read_assets(&transaction, &ids)?;
         transaction.commit()?;
         Ok(AssetPage { items, next_cursor })
     }
@@ -2171,6 +2150,64 @@ mod tests {
         assert_eq!(older.items[0].asset_id, "generated");
         assert_eq!(older.items[0].number, 1);
         assert!(older.next_before.is_none());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batched_pages_preserve_order_versions_and_all_artifacts() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let png = crate::glb::test_png_with_dimensions(2, 2);
+        let image = store.import_asset("image.png", &png).unwrap();
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let original = store.import_asset("panel.glb", &mesh).unwrap();
+        let edited = store
+            .save_mesh_version(
+                &original,
+                "cleaned",
+                &mesh,
+                json!({}),
+                &[("preview", "image/png", &png)],
+            )
+            .unwrap();
+        let next = store.import_asset("next.glb", &mesh).unwrap();
+        // Force tied timestamps, including the two artifacts of the edited model.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE assets SET created_at='1'; UPDATE artifacts SET created_at='1';")
+            .unwrap();
+        let models = store.list_models_page(50, None, None, None).unwrap();
+        assert_eq!(models.items.len(), 2);
+        let root_ids = models
+            .items
+            .iter()
+            .map(|asset| asset.model.as_ref().unwrap().id.as_str())
+            .collect::<Vec<_>>();
+        assert!(root_ids.is_sorted());
+        assert!(root_ids.contains(&original.id.as_str()) && root_ids.contains(&next.id.as_str()));
+        let version = models
+            .items
+            .iter()
+            .find(|item| item.id == edited.id)
+            .unwrap();
+        assert_eq!(version.model_version, Some(2));
+        assert_eq!(version.artifacts.len(), 2);
+        assert_eq!(version.artifacts[0].sha256, edited.sha256);
+        assert_eq!(version.artifacts[1].sha256, image.sha256);
+        let all = store.list_assets(200).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().map(|item| &item.id).is_sorted());
+        assert_eq!(
+            all.iter().map(|item| item.artifacts.len()).sum::<usize>(),
+            5
+        );
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
