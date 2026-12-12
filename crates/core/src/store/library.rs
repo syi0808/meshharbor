@@ -87,13 +87,23 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let mut trash=tx.prepare(
-            "SELECT l.root_id,COALESCE(l.label,a.name),a.kind,
-             CASE WHEN a.model_id IS NULL THEN 1 ELSE (SELECT COUNT(*) FROM assets WHERE model_id=l.root_id) END
-             FROM library_items l JOIN assets a ON a.id=l.root_id
-             WHERE l.trashed=1 AND l.root_id>?1 ORDER BY l.root_id LIMIT 51")?
-            .query_map([cursor.unwrap_or("")],|r|Ok(TrashEntry{id:r.get(0)?,name:r.get(1)?,kind:r.get(2)?,versions:r.get(3)?}))?
-            .collect::<Result<Vec<_>,_>>()?;
+        let mut trash = tx
+            .prepare(
+                "SELECT l.root_id, COALESCE(l.label,a.name), a.kind,
+                    CASE WHEN a.model_id IS NULL THEN 1
+                         ELSE (SELECT COUNT(*) FROM assets WHERE model_id=l.root_id) END
+                 FROM library_items l JOIN assets a ON a.id=l.root_id
+                 WHERE l.trashed=1 AND l.root_id>?1 ORDER BY l.root_id LIMIT 51",
+            )?
+            .query_map([cursor.unwrap_or("")], |row| {
+                Ok(TrashEntry {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: row.get(2)?,
+                    versions: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = (trash.len() > 50).then(|| trash[49].id.clone());
         trash.truncate(50);
         tx.commit()?;
@@ -116,9 +126,16 @@ impl Store {
             INSERT INTO removed SELECT id FROM assets WHERE COALESCE(model_id,id)
                 IN (SELECT root_id FROM library_items WHERE trashed=1);",
         )?;
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE source_asset_id IN removed AND id NOT IN removed)
-            OR EXISTS(SELECT 1 FROM jobs WHERE state NOT IN ('failed','cancelled','succeeded'))",[],|r|r.get::<_,bool>(0))? {
-            return Err(CoreError::Conflict("Keep reference images used by other assets and finish or recover unfinished jobs before emptying Trash.".into()));
+        let blocked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE source_asset_id IN removed AND id NOT IN removed)
+             OR EXISTS(SELECT 1 FROM jobs WHERE state NOT IN ('failed','cancelled','succeeded'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if blocked {
+            return Err(CoreError::Conflict(
+                "Keep reference images used by other assets and finish or recover unfinished jobs before emptying Trash.".into(),
+            ));
         }
         let files = tx
             .prepare(
@@ -197,13 +214,30 @@ impl Store {
     }
 
     fn snapshot_to(&self, destination: &Path) -> CoreResult<()> {
-        fs::create_dir(destination)?;
-        if let Err(error) = self.copy_snapshot(destination) {
-            // Never remove a pre-existing directory; create_dir above is exclusive.
-            let _ = fs::remove_dir_all(destination);
-            return Err(error);
+        if destination.try_exists()? {
+            return Err(CoreError::Conflict(
+                "Choose a new destination directory.".into(),
+            ));
         }
-        Ok(())
+        // Copy privately, then publish the database last. Failed verification
+        // must never expose a half-restored store or remove a user's directory.
+        let staging =
+            destination.with_file_name(format!(".meshharbor-snapshot-{}", Uuid::new_v4()));
+        fs::create_dir(&staging)?;
+        let result = self.copy_snapshot(&staging).and_then(|()| {
+            fs::create_dir(destination)?;
+            let artifacts = staging.join("artifacts");
+            if artifacts.try_exists()? {
+                fs::rename(artifacts, destination.join("artifacts"))?;
+            }
+            fs::rename(
+                staging.join("meshharbor.sqlite3"),
+                destination.join("meshharbor.sqlite3"),
+            )?;
+            Ok(())
+        });
+        let _ = fs::remove_dir_all(staging);
+        result
     }
 
     fn copy_snapshot(&self, destination: &Path) -> CoreResult<()> {
@@ -216,6 +250,13 @@ impl Store {
         drop(conn);
         let snapshot =
             Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String =
+            snapshot.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if integrity != "ok" || snapshot.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(CoreError::Conflict(
+                "Library database verification failed.".into(),
+            ));
+        }
         let mut stmt =
             snapshot.prepare("SELECT sha256,byte_size FROM artifacts GROUP BY sha256,byte_size")?;
         for row in stmt.query_map([], |r| {
@@ -246,6 +287,62 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn purging_requires_complete_dependencies_and_idle_jobs() {
+        let root = super::super::tests::temp_dir();
+        let store = Store::open(&root).unwrap();
+        let image = store
+            .import_asset("image.png", &crate::glb::test_png_with_dimensions(1, 1))
+            .unwrap();
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let model = store
+            .import_generated_asset("image-generated.glb", &mesh, Some(&image.id), json!({}))
+            .unwrap();
+        store
+            .organize(
+                &model.id,
+                LibraryAction::Rename {
+                    name: "Name 1.2".into(),
+                },
+            )
+            .unwrap();
+        let source = store.get_asset(&model.id).unwrap().unwrap();
+        let edited = store
+            .save_mesh_version(&source, "cleaned", &mesh, json!({}), &[])
+            .unwrap();
+        assert_eq!(edited.name, "image-generated-cleaned.glb");
+        store.organize(&image.id, LibraryAction::Trash).unwrap();
+        assert!(matches!(
+            store.empty_trash_exclusive(),
+            Err(CoreError::Conflict(_))
+        ));
+        assert!(store.read_artifact(&image.artifacts[0].id).is_ok());
+        let job = store
+            .create_running_job("mesh.cleanup", Some(&model.id), &json!({}))
+            .unwrap();
+        store.organize(&model.id, LibraryAction::Trash).unwrap();
+        assert!(matches!(
+            store.empty_trash_exclusive(),
+            Err(CoreError::Conflict(_))
+        ));
+        store.finish_job(&job.id, Ok(json!({}))).unwrap();
+        assert_eq!(store.empty_trash_exclusive().unwrap(), 2);
+        assert!(
+            store
+                .get_job(&job.id)
+                .unwrap()
+                .unwrap()
+                .input_asset_id
+                .is_none()
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn labels_and_trash_follow_branches_and_preserve_shared_files() {
         let root = super::super::tests::temp_dir();
