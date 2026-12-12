@@ -4,6 +4,10 @@
 
 The backend outputs a geometry-only GLB. It uses the original CLIP context (77 tokens), default 25 + 25 flow steps, weighted dual vertices, and learned triangulation. It has no texture baking or adjustable resolution. The CLI and job inputs support a seed and a soft face target. MLX and CUDA do not share an RNG, so the same seed does not imply identical models. The worker rejects samples over 32,768 occupied cells rather than silently truncating detail.
 
+After MLX decoding, the CPU surface extractor stores signed distances and deformation vectors only at corners touched by decoded cells. A padded integer grid maps corners to those rows. Negative corners mark their incident cells, including at the grid boundary. Shared corners retain the original FP32 accumulation order; the learned dual-vertex and face calculations are unchanged. This reduces CPU memory use on sparse surfaces, not the size of the MLX models.
+
+Run `python -B -m unittest scripts/test_trellis_text_mlx.py` with NumPy to check corner averages, surface cases, winding and table loading without model downloads.
+
 ## Install in Studio
 
 Set up **Settings → Environment** and sign in to Hugging Face in **Connections**. In **Settings → Models → TRELLIS Text Large → Apple MLX**, select **Install model** and review the terms in the confirmation dialog. After you confirm, MeshHarbor prepares a private environment using the shared Python 3.12 installation and downloads the pinned source and weights.
