@@ -76,7 +76,7 @@ fn validate_image_size(size: usize) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn validate_image_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
+fn validate_image_dimensions(width: u32, height: u32, max_pixels: u64) -> Result<(), CoreError> {
     if width == 0 || height == 0 {
         return Err(CoreError::InvalidInput(
             "Image dimensions must be greater than zero.".into(),
@@ -85,17 +85,16 @@ fn validate_image_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(|| CoreError::InvalidInput("Image dimensions are too large.".into()))?;
-    if pixels > MAX_IMAGE_PIXELS {
+    if pixels > max_pixels {
         return Err(CoreError::InvalidInput(format!(
             "Images must not exceed {} megapixels.",
-            MAX_IMAGE_PIXELS / 1_000_000
+            max_pixels / 1_000_000
         )));
     }
     Ok(())
 }
 
-fn validate_png(bytes: &[u8]) -> Result<(), CoreError> {
-    validate_image_size(bytes.len())?;
+fn validate_png(bytes: &[u8], max_pixels: u64) -> Result<(), CoreError> {
     if !bytes.starts_with(PNG_SIGNATURE) {
         return Err(CoreError::InvalidInput("PNG signature is invalid.".into()));
     }
@@ -164,7 +163,7 @@ fn validate_png(bytes: &[u8]) -> Result<(), CoreError> {
                     "PNG IHDR fields are invalid.".into(),
                 ));
             }
-            validate_image_dimensions(width, height)?;
+            validate_image_dimensions(width, height, max_pixels)?;
             dimensions = Some((width, height, bit_depth, color_type));
         } else if chunk_type == b"IHDR" {
             return Err(CoreError::InvalidInput(
@@ -241,7 +240,7 @@ fn is_jpeg_sof(marker: u8) -> bool {
     )
 }
 
-fn jpeg_sof_details(data: &[u8]) -> Result<(u32, u32, Vec<u8>), CoreError> {
+fn jpeg_sof_details(data: &[u8], max_pixels: u64) -> Result<(u32, u32, Vec<u8>), CoreError> {
     if data.len() < 6 || data[0] == 0 || data[0] > 16 {
         return Err(CoreError::InvalidInput(
             "JPEG frame header is invalid.".into(),
@@ -255,7 +254,7 @@ fn jpeg_sof_details(data: &[u8]) -> Result<(u32, u32, Vec<u8>), CoreError> {
             "JPEG frame header is invalid.".into(),
         ));
     }
-    validate_image_dimensions(width, height)?;
+    validate_image_dimensions(width, height, max_pixels)?;
     let mut component_ids = Vec::with_capacity(component_count);
     for component in data[6..].chunks_exact(3) {
         if component_ids.contains(&component[0]) {
@@ -268,8 +267,7 @@ fn jpeg_sof_details(data: &[u8]) -> Result<(u32, u32, Vec<u8>), CoreError> {
     Ok((width, height, component_ids))
 }
 
-fn validate_jpeg(bytes: &[u8]) -> Result<(), CoreError> {
-    validate_image_size(bytes.len())?;
+fn validate_jpeg(bytes: &[u8], max_pixels: u64) -> Result<(), CoreError> {
     if bytes.get(..2) != Some(&[0xff, 0xd8][..]) {
         return Err(CoreError::InvalidInput("JPEG signature is invalid.".into()));
     }
@@ -342,7 +340,7 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), CoreError> {
                     "JPEG contains duplicate frame headers.".into(),
                 ));
             }
-            frame_components = Some(jpeg_sof_details(segment_data)?.2);
+            frame_components = Some(jpeg_sof_details(segment_data, max_pixels)?.2);
         }
 
         if marker == 0xda {
@@ -647,7 +645,8 @@ pub(crate) fn test_png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
 pub fn inspect_asset(filename: &str, bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
     validate_asset_size(bytes.len())?;
     if bytes.starts_with(PNG_SIGNATURE) {
-        validate_png(bytes)?;
+        validate_image_size(bytes.len())?;
+        validate_png(bytes, MAX_IMAGE_PIXELS)?;
         return Ok(AssetDescriptor {
             kind: AssetKind::Image,
             mime_type: "image/png",
@@ -655,7 +654,8 @@ pub fn inspect_asset(filename: &str, bytes: &[u8]) -> Result<AssetDescriptor, Co
         });
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        validate_jpeg(bytes)?;
+        validate_image_size(bytes.len())?;
+        validate_jpeg(bytes, MAX_IMAGE_PIXELS)?;
         return Ok(AssetDescriptor {
             kind: AssetKind::Image,
             mime_type: "image/jpeg",
@@ -3325,6 +3325,14 @@ mod tests {
             |glb| glb.document["buffers"][0]["uri"] = json!("model.bin"),
             |glb| glb.document["images"] = json!([{"uri": "albedo.png"}]),
             |glb| glb.binary = None,
+            |glb| glb.document["nodes"][0]["mesh"] = json!(1),
+            |glb| glb.document["scenes"] = json!([{"nodes":[]}]),
+            |glb| glb.document["scene"] = json!(4),
+            |glb| glb.document["nodes"][0]["children"] = json!([88]),
+            |glb| glb.binary.as_mut().unwrap()[48..].fill(0),
+            |glb| glb.binary.as_mut().unwrap()[..48].fill(0),
+            |glb| glb.document["images"] = json!([{"bufferView":0,"mimeType":"image/png"}]),
+            |glb| glb.document["images"] = json!([{"uri":"data:image/jpeg;base64,AAAA"}]),
             |glb| glb.document["bufferViews"][0]["byteOffset"] = json!(u64::MAX),
             |glb| glb.document["accessors"][0]["count"] = json!(5),
             |glb| glb.binary.as_mut().unwrap()[48] = 4,
@@ -3339,6 +3347,19 @@ mod tests {
             inspect_glb(&bytes).unwrap();
             assert!(validate_generated_glb(&bytes).is_err(), "{}", glb.document);
         }
+    }
+
+    #[test]
+    fn generated_mesh_can_have_partial_degeneracy_nested_nodes_and_4k_textures() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut glb = GlbFile::parse(&tetrahedron_glb()).unwrap();
+        glb.binary.as_mut().unwrap()[48..54].fill(0);
+        glb.document["nodes"] = json!([{"children":[1]}, {"mesh":0}]);
+        glb.document["scenes"] = json!([{"nodes":[0]}]);
+        glb.document["images"] = json!([{"uri":format!("data:image/png;base64,{}",STANDARD.encode(minimal_png(4096,4096)))}]);
+        validate_generated_glb(&glb.write().unwrap()).unwrap();
+        glb.document["nodes"][0]["children"] = json!([0]);
+        assert!(validate_generated_glb(&glb.write().unwrap()).is_err());
     }
 
     #[test]
