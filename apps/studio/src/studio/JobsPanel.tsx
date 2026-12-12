@@ -67,7 +67,7 @@ function olderCursor(page: Job[]) {
   return page.length === JOB_PAGE_SIZE ? page[page.length - 1].id : null;
 }
 
-export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobId, selectedGeneration, connection, loaded, resultBlocked, retryBlocked,
+export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobId, selectedGeneration, connection, loaded, unavailable, resultBlocked, retryBlocked,
   operationLabel, onReconnect, onRefresh, onLoadOlder, onViewResult, onStop, onDetails, onRetry }: {
   api: MeshHarborApi;
   jobs: Job[];
@@ -77,6 +77,7 @@ export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobI
   selectedGeneration: Job | null;
   connection: 'disconnected' | 'connecting' | 'connected';
   loaded: boolean;
+  unavailable: boolean;
   resultBlocked: boolean;
   retryBlocked: boolean;
   operationLabel: (operation: string) => string;
@@ -216,6 +217,7 @@ export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobI
   }
 
   return <div className="grid min-w-0 gap-3 p-3 text-xs">
+      {unavailable && <p role="status">Job updates unavailable. Retrying automatically.</p>}
       <div className="flex justify-end">
         <Button variant="outline" size="sm" disabled={refreshing || connection === 'connecting'} onClick={() => {
           if (connection === 'disconnected') onReconnect();
@@ -249,7 +251,7 @@ export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobI
           </ItemGroup> : <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon"><ListChecksIcon aria-hidden="true" /></EmptyMedia>
-              <EmptyTitle>{loaded ? 'Nothing in progress' : connection === 'disconnected' ? 'Engine unavailable' : 'Checking the local engine…'}</EmptyTitle>
+              <EmptyTitle>{unavailable ? 'Activity unknown' : loaded ? 'Nothing in progress' : connection === 'disconnected' ? 'Engine unavailable' : 'Checking the local engine…'}</EmptyTitle>
             </EmptyHeader>
           </Empty>}
         </CardContent>

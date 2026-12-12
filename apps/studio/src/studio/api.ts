@@ -721,7 +721,7 @@ export class MeshHarborApi {
   }
 
   runtime(): Promise<RuntimeInfo> {
-    return this.request('/api/v1/runtime');
+    return this.request('/api/v1/runtime', { signal: AbortSignal.timeout(15_000) });
   }
 
   connectCloud(provider: CloudModel['provider'], apiKey: string): Promise<CloudModel> {
@@ -823,7 +823,7 @@ export class MeshHarborApi {
   }
 
   operations(): Promise<Operation[]> {
-    return this.request('/api/v1/operations');
+    return this.request('/api/v1/operations', { signal: AbortSignal.timeout(15_000) });
   }
 
   assetPage(limit = 50, cursor: string | null = null, filters: AssetPageFilters = {}): Promise<AssetPage> {
@@ -855,7 +855,7 @@ export class MeshHarborApi {
     const params = new URLSearchParams({ limit: String(boundedLimit) });
     if (options.includeActive) params.set('include_active', 'true');
     if (options.before) params.set('before', options.before);
-    return this.request(`/api/v1/jobs?${params}`);
+    return this.request(`/api/v1/jobs?${params}`, { signal: AbortSignal.timeout(15_000) });
   }
 
   importGlb(file: File): Promise<Asset> {
@@ -950,7 +950,7 @@ export class MeshHarborApi {
   }
 
   job(jobId: string): Promise<Job> {
-    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(15_000) });
   }
 
   jobSteps(jobId: string, signal?: AbortSignal): Promise<JobStep[]> {

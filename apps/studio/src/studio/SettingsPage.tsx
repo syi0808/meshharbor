@@ -64,6 +64,7 @@ interface Props {
   section: SettingsSection | null;
   backendId: string | null;
   runtime: RuntimeInfo | null;
+  runtimeFailed: boolean;
   connection: 'disconnected' | 'connecting' | 'connected';
   busy: boolean;
   theme: StudioTheme;
@@ -82,7 +83,7 @@ interface Props {
   onSetupEnvironment: () => void;
 }
 
-export function SettingsPage({ api, section, backendId, runtime, connection, busy, theme, jobs, operationLabel, onJobDetails, onVisit, onClose, onOpenJobs, onActivityChange, onReconnect, onRefreshJobs, onThemeChange, onRuntimeChange, onRuntimeAction, onSetupEnvironment }: Props) {
+export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, connection, busy, theme, jobs, operationLabel, onJobDetails, onVisit, onClose, onOpenJobs, onActivityChange, onReconnect, onRefreshJobs, onThemeChange, onRuntimeChange, onRuntimeAction, onSetupEnvironment }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const removalTrigger = useRef<HTMLButtonElement | null>(null);
   const [checkingAccount, setCheckingAccount] = useState(false);
@@ -312,6 +313,8 @@ export function SettingsPage({ api, section, backendId, runtime, connection, bus
           <AlertTitle><h2>{connection === 'connecting' ? 'Connecting to the local engine' : 'Local engine is offline'}</h2></AlertTitle>
           {connection === 'disconnected' && <AlertDescription>Start <code>meshharbor serve</code> to connect.</AlertDescription>}
           <Button disabled={connection === 'connecting'} onClick={onReconnect}>Retry connection</Button>
+        </Alert> : !runtime ? <Alert role="status">
+          <AlertTitle>{runtimeFailed ? 'Runtime status unavailable. Use Refresh status to try again.' : 'Checking runtime status…'}</AlertTitle>
         </Alert> : <>
           {section === 'environment' && <EnvironmentSetup
             environment={runtime?.environment} disabled={disabled} onSetup={onSetupEnvironment} onConnections={() => onVisit('connections')} />}

@@ -21,6 +21,8 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
   const observedJobStates = useRef(new Map<string, Job['state']>());
   const localGenerations = useRef(new Set<string>());
   const [jobFeedLoaded, setJobFeedLoaded] = useState(false);
+  const [jobFeedFailed, setJobFeedFailed] = useState(false);
+  const firstPage = useRef(true);
   const jobFeedInFlight = useRef<Promise<boolean> | null>(null);
   const observedJobResults = useRef(new Set<string>());
   const [pendingSelection, setPendingSelection] = useState<Job | null>(null);
@@ -83,14 +85,6 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
     jobFeedInFlight.current = null;
   }, []);
 
-  const seedJobFeed = useCallback((jobs: Job[]) => {
-    setHistoryPage(jobs.filter(saved => !isActiveJob(saved)));
-    observedJobResults.current = new Set(jobs.flatMap(saved => savedJobAssetId(saved) ? [saved.id] : []));
-    setJobSnapshot(current => mergeJobRecords(jobs, current.filter(saved =>
-      localGenerations.current.has(saved.id) || saved.id === pendingSelectionRef.current?.id)));
-    setJobFeedLoaded(true);
-  }, []);
-
   useEffect(() => {
     const observed = new Map<string, Job['state']>();
     let newestGenerationResult: Job | undefined;
@@ -131,6 +125,14 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
         jobs = [...jobs, ...fetched.filter((saved): saved is Job => saved !== null)];
       }
       if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
+      // A delayed first page is a baseline, not a burst of new results.
+      // Keep following submissions made while the feed was unavailable.
+      if (firstPage.current) {
+        for (const saved of page) {
+          if (savedJobAssetId(saved) && !tracked.has(saved.id)) observedJobResults.current.add(saved.id);
+        }
+        firstPage.current = false;
+      }
       setHistoryPage(page);
       setJobSnapshot(current => {
         const retained = new Set(jobs.map(saved => saved.id));
@@ -138,6 +140,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
           || localGenerations.current.has(saved.id) || saved.id === jobRef.current?.id));
       });
       setJobFeedLoaded(true);
+      setJobFeedFailed(false);
       for (const saved of jobs) {
         const assetId = savedJobAssetId(saved);
         if (!assetId || observedJobResults.current.has(saved.id)) continue;
@@ -155,6 +158,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
       return true;
     }).catch(cause => {
       if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
+      setJobFeedFailed(true);
       const message = cause instanceof Error ? `Could not refresh recent job records. ${cause.message}` : 'Could not refresh recent job records.';
       throw new Error(message);
     }).finally(() => {
@@ -185,7 +189,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
       }
     };
     const onVisibilityChange = () => { if (document.visibilityState === 'visible') void poll(); };
-    timer = window.setTimeout(poll, 2000);
+    void poll();
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       stopped = true;
@@ -195,8 +199,8 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
   }, [connected, refreshRecentJobs]);
 
   return {
-    recentJobs, historyJobs, historyPage, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
+    recentJobs, historyJobs, historyPage, jobFeedLoaded, jobFeedFailed, selectedPendingJob, pendingSelectionRef, generationResult,
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
-    invalidateFeed, seedJobFeed, refreshRecentJobs,
+    invalidateFeed, refreshRecentJobs,
   };
 }
