@@ -69,10 +69,11 @@ import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
+import { useEngineResource } from './useEngineResource';
 import { useJobFeed } from './useJobFeed';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
-import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
+import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, PosedViewMode, RuntimeBackendId } from './types';
 
 type Connection = 'disconnected' | 'connecting' | 'connected';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
@@ -176,8 +177,13 @@ export function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [showPanel]);
-  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
-  const [operations, setOperations] = useState<Operation[]>([]);
+  const api = useMemo(() => new MeshHarborApi(), []);
+  const connectionGuard = useRef(new LatestRequestGuard());
+  const runtimeStatus = useEngineResource(connection === 'connected', useCallback(() => api.runtime(), [api]));
+  const operationStatus = useEngineResource(connection === 'connected', useCallback(() => api.operations(), [api]));
+  const { value: runtime, refresh: refreshRuntime } = runtimeStatus;
+  const { value: catalog, refresh: refreshOperations } = operationStatus;
+  const operations = catalog ?? [];
   const [assets, setAssets] = useState<Asset[]>([]);
   const [inventoryAssets, setInventoryAssets] = useState<Asset[]>([]);
   const [assetSearchInput, setAssetSearchInput] = useState('');
@@ -242,7 +248,6 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inventoryInputRef = useRef<HTMLInputElement>(null);
   const importBatchInFlight = useRef(false);
-  const api = useMemo(() => new MeshHarborApi(), []);
   const publishInventoryAsset = useCallback((asset: Asset) => {
     const filters = assetFiltersRef.current;
     const current = filters.allVersions || !asset.model || asset.model.current_asset_id === asset.id;
@@ -261,9 +266,9 @@ export function App() {
     setAssets(current => mergeCachedAssets([asset], current));
   }, [publishInventoryAsset]);
   const {
-    recentJobs, historyJobs, historyPage, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
+    recentJobs, historyJobs, historyPage, jobFeedLoaded, jobFeedFailed, selectedPendingJob, pendingSelectionRef, generationResult,
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
-    invalidateFeed, seedJobFeed, refreshRecentJobs,
+    invalidateFeed, refreshRecentJobs,
   } = useJobFeed({
     api, connected: connection === 'connected', job, jobRef, assetFiltersRef,
     onAsset: receiveJobAsset, operationLabel: studioOperationLabel,
@@ -567,18 +572,18 @@ export function App() {
     notify('info', 'Installing QuadriFlow.');
     try {
       await api.installQuadriflowBackend();
-      const [runtimeInfo, operationList] = await Promise.all([api.runtime(), api.operations()]);
-      setRuntime(runtimeInfo);
-      setOperations(operationList);
+      void refreshRuntime();
+      void refreshOperations();
       notify('success', 'QuadriFlow backend installation completed.');
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'QuadriFlow backend installation failed.');
     } finally {
       setInstallingBackend(false);
     }
-  }, [api, installingBackend, quadriflowBackend?.install_available]);
+  }, [api, installingBackend, quadriflowBackend?.install_available, refreshRuntime, refreshOperations]);
 
   const connect = useCallback(async (announce = false) => {
+    const request = connectionGuard.current.begin();
     historySelectionGuard.current.invalidate();
     invalidateFeed();
     assetPageRequestGuard.current.invalidate();
@@ -588,13 +593,10 @@ export function App() {
     setConnection('connecting');
     try {
       const health = await api.health();
+      if (!connectionGuard.current.isCurrent(request)) return;
       if (health.service !== 'meshharbor' || health.status !== 'ok') throw new Error('This does not look like a MeshHarbor server.');
-      const [runtimeInfo, operationList, assetPage, jobList] = await Promise.all([
-        api.runtime(), api.operations(), api.assetPage(ASSET_PAGE_SIZE, null, toAssetPageFilters(assetFiltersRef.current)),
-        api.jobs(JOB_PAGE_SIZE, { includeActive: true }),
-      ]);
-      setRuntime(runtimeInfo);
-      setOperations(operationList);
+      const assetPage = await api.assetPage(ASSET_PAGE_SIZE, null, toAssetPageFilters(assetFiltersRef.current));
+      if (!connectionGuard.current.isCurrent(request)) return;
       setInventoryAssets(assetPage.items);
       setAssets((current) => {
         const selectedPair = comparisonPairRef.current
@@ -608,7 +610,6 @@ export function App() {
         return mergeCachedAssets(assetPage.items, current.filter((asset) => preservedIds.has(asset.id) && !pageIds.has(asset.id)));
       });
       setAssetNextCursor(assetPage.next_cursor);
-      seedJobFeed(jobList);
       setSelectedId((current) => {
         const next = pendingSelectionRef.current ? null : current && (assetPage.items.some((item) => item.id === current)
           || current === selectedIdRef.current)
@@ -621,14 +622,19 @@ export function App() {
       setConnection('connected');
       if (announce) notify('success', 'Connected to the local engine.');
     } catch (cause) {
+      if (!connectionGuard.current.isCurrent(request)) return;
       setAssetPageLoading(false);
       setConnection('disconnected');
       const message = cause instanceof Error ? cause.message : 'Could not connect to MeshHarbor.';
       notify('error', 'Could not connect to the local engine.', message);
     }
-  }, [api, invalidateFeed, pendingSelectionRef, seedJobFeed]);
+  }, [api, invalidateFeed, pendingSelectionRef]);
 
-  useEffect(() => { void connect(); }, [connect]);
+  useEffect(() => {
+    const requests = connectionGuard.current;
+    void connect();
+    return () => requests.invalidate();
+  }, [connect]);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -726,24 +732,14 @@ export function App() {
         if (latest.state === 'running' && jobRef.current.state === 'queued') {
           notify('info', `${studioOperationLabel(latest.operation)} started.`);
         }
+        setJob(latest);
+        if (!isActiveJob(latest) && latest.operation.startsWith('runtime.')) {
+          void refreshRuntime();
+          void refreshOperations();
+        }
         if (latest.state === 'succeeded') {
           if (latest.operation.startsWith('runtime.')) {
-            let refreshed: [RuntimeInfo, Operation[]] | null = null;
-            try {
-              refreshed = await Promise.all([api.runtime(), api.operations()]);
-            } catch (cause) {
-              if (!stopped) {
-                setJob(latest);
-                notify('warning', cause instanceof Error ? `Runtime setup finished, but status could not be refreshed. ${cause.message}` : 'Runtime setup finished, but status could not be refreshed.');
-              }
-              return;
-            }
-            if (stopped || !refreshed) return;
-            const [runtimeInfo, operationList] = refreshed;
-            setJob(latest);
             setReportJob(null);
-            setRuntime(runtimeInfo);
-            setOperations(operationList);
             notify('success', latest.operation === 'runtime.models.install'
               ? (latest.parameters?.backend_id?.startsWith('geosam2-')
                 ? 'GeoSAM2 backend and weights installed for the command-line prototype.'
@@ -763,7 +759,6 @@ export function App() {
                     : 'The NAF checkpoint is converted and the Pixal3D runtime is ready.');
             return;
           }
-          setJob(latest);
           const resultReport = latest.result?.report ?? {};
           if (latest.operation === 'mesh.cleanup') {
             const removed = Math.max(
@@ -803,29 +798,13 @@ export function App() {
           return;
         }
         if (latest.state === 'failed') {
-          let refreshed: [RuntimeInfo, Operation[]] | null = null;
-          if (latest.operation.startsWith('runtime.')) {
-            try {
-              refreshed = await Promise.all([api.runtime(), api.operations()]);
-            } catch {
-              // The job failure remains the primary actionable result.
-            }
-          }
-          if (stopped) return;
-          setJob(latest);
-          if (refreshed) {
-            setRuntime(refreshed[0]);
-            setOperations(refreshed[1]);
-          }
           notify('error', `${studioOperationLabel(latest.operation)} failed.`, latest.error?.message);
           return;
         }
         if (latest.state === 'cancelled') {
-          setJob(latest);
           notify('success', cancelJobNotice(latest));
           return;
         }
-        setJob(latest);
         timer = window.setTimeout(poll, 700);
       } catch (cause) {
         if (!stopped) {
@@ -843,7 +822,7 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [api, job?.id, job?.state]);
+  }, [api, job?.id, job?.state, refreshOperations, refreshRuntime, setJob]);
 
   const previewAsset = selectedAsset;
   // Keep the viewing frame while the active job temporarily hides comparison controls.
@@ -1285,7 +1264,7 @@ export function App() {
   const validTriangleLimit = Number.isInteger(targetTriangles) && targetTriangles >= 1 && targetTriangles <= triangleInputMax;
   const canSimplify = editableMesh && validTriangleLimit && validMaxError
     && operations.some(operation => operation.id === 'mesh.simplify' && operation.implemented);
-  const canGenerate = selectedGenerationProfile?.ready === true
+  const canGenerate = catalog !== null && selectedGenerationProfile?.ready === true
     && (cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
   const isComparingResult = selectedComparisonPair
     ? selectedComparisonPair.resultAssetId === selectedId
@@ -1348,7 +1327,20 @@ export function App() {
   }
 
   function inspectorBody() {
+    const needsRuntime = openInspector === 'generation' || isMeshToMesh || isRetopology;
     return <>
+      {connection === 'connected' && needsRuntime && !runtime && <div className="grid gap-2 p-4 text-xs" role="status">
+        {runtimeStatus.failed ? <>
+          Runtime status unavailable. Existing GLBs can still be opened and exported.
+          <Button size="sm" variant="outline" onClick={() => void refreshRuntime()}>Retry runtime status</Button>
+        </> : 'Checking runtime status…'}
+      </div>}
+      {connection === 'connected' && !catalog && <div className="grid gap-2 p-4 text-xs" role="status">
+        {operationStatus.failed ? <>
+          The list of available operations could not be loaded.
+          <Button size="sm" variant="outline" onClick={() => void refreshOperations()}>Retry operations</Button>
+        </> : 'Checking available operations…'}
+      </div>}
       {(openInspector === 'optimize' || meshTool) && (
         <div className="grid min-w-0 gap-1 border-b px-4 py-3 text-xs">
           <span className="text-muted-foreground">Selected model</span>
@@ -1484,7 +1476,7 @@ export function App() {
                 }))} />
             </section>}
           </>}
-          {(!selectedGenerationProfile && !hasCloudGeneration || selectedGenerationProfile?.ready && !canGenerate) && <Empty className="border">
+          {runtime && catalog && (!selectedGenerationProfile && !hasCloudGeneration || selectedGenerationProfile?.ready && !canGenerate) && <Empty className="border">
             <EmptyHeader>
               <EmptyTitle>No generation model is ready.</EmptyTitle>
               <EmptyDescription>You can still open and edit existing GLBs.</EmptyDescription>
@@ -1502,8 +1494,8 @@ export function App() {
         {isRetopology && !meshToolAvailable && quadriflowBackend && (
           <p className="text-muted-foreground">{quadriflowBackend.message}</p>
         )}
-        {isMeshToMesh ? <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={processingTool}
-          disabled={!editableMesh || busy || connection !== 'connected' || isRunning}
+        {isMeshToMesh ? runtime && <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={processingTool}
+          disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning}
           onRun={parameters => void runMeshOperation('mesh.retopology_lato2', parameters)}
           onSetup={() => openSettings('models')} /> : <div className="grid gap-2">
           {meshParameters.map(field => <Field key={field.name}>
@@ -1582,7 +1574,7 @@ export function App() {
         </div>}
       </section>}
 
-      {openInspector === 'mesh.retopology' && <Disclosure className="mx-4 mb-4 border-y py-2 text-xs/relaxed" title="Retopology availability">
+      {openInspector === 'mesh.retopology' && runtime && <Disclosure className="mx-4 mb-4 border-y py-2 text-xs/relaxed" title="Retopology availability">
         <div className="my-2 flex flex-wrap items-center justify-between gap-x-2">
           <span>QuadriFlow backend</span>
           <div className="flex items-center gap-1 text-muted-foreground">
@@ -1645,13 +1637,13 @@ export function App() {
       <Toaster theme={theme} closeButton visibleToasts={3} containerAriaLabel="Notifications"
         offset={{ right: 12, bottom: sidebar.narrow ? 80 : 12 }}
         mobileOffset={{ left: 12, right: 12, bottom: 80 }} />
-      <SettingsPage api={api} section={settingsSection} backendId={settingsBackend} runtime={runtime}
+      <SettingsPage api={api} section={settingsSection} backendId={settingsBackend} runtime={runtime} runtimeFailed={runtimeStatus.failed}
         connection={connection} busy={busy || isRunning || installingBackend}
         jobs={recentJobs} operationLabel={studioOperationLabel} onJobDetails={showJobDetails}
         theme={theme} onThemeChange={setTheme}
         onVisit={openSettings} onClose={closeSettings}
         onOpenJobs={() => openJobs()} onActivityChange={setSettingsActivity}
-        onReconnect={() => void connect(true)} onRefreshJobs={refreshRecentJobs} onRuntimeChange={setRuntime}
+        onReconnect={() => void connect(true)} onRefreshJobs={refreshRecentJobs} onRuntimeChange={runtimeStatus.update}
         onRuntimeAction={runRuntimeAction} onSetupEnvironment={() => void startRuntimeAction(() => api.setupModelEnvironment())} />
       <div className={`${settingsSection ? 'hidden' : 'flex'} h-dvh min-w-0 flex-col overflow-hidden bg-background`} onDragOver={(event) => {
       if (!event.dataTransfer.types.includes('Files')) return;
@@ -1688,7 +1680,7 @@ export function App() {
             <WorkbenchLayout state={settingsSection && sidebar.narrow ? { ...sidebar, open: false } : sidebar} inspector={toolInspector} tools={toolRail}
               content={sidebar.panel === 'jobs' ?
                 <JobsPanel api={api} jobs={historyJobs} historyPage={historyPage} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
-                  connection={connection} loaded={jobFeedLoaded} resultBlocked={isRunning} retryBlocked={busy || isRunning}
+                  connection={connection} loaded={jobFeedLoaded} unavailable={jobFeedFailed} resultBlocked={isRunning} retryBlocked={busy || isRunning}
                   operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect(true)}
                   onStop={requestStop} onDetails={showJobDetails}
                   onRetry={(target, trigger) => { retryTrigger.current = trigger; setRetryTarget(target); }}

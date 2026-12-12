@@ -339,3 +339,70 @@ test('a transient result read cannot override a later model selection', async ({
   await expect(selected.getByTitle('other.glb')).toBeVisible();
   expect(reads).toBe(2);
 });
+
+test('a slow or failed runtime does not block the local inventory, edits or export', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await openPanels(page, 'panels.glb');
+  const release = Promise.withResolvers();
+  let failed = true;
+  await page.route('**/api/v1/runtime', async route => {
+    await release.promise;
+    return failed ? route.fulfill({ status: 503, json: { error: 'Status unavailable' } }) : route.continue();
+  });
+  await page.reload();
+  await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  await expect(selected.getByTitle('panels.glb')).toBeVisible();
+  await expect(page.getByText('Checking runtime status…')).toBeVisible();
+  release.resolve();
+  const retry = page.getByRole('button', { name: 'Retry runtime status' });
+  await expect(retry).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Generate 3D' })).toHaveCount(0);
+  const inventory = page.getByRole('complementary', { name: 'Inventory' });
+  await expect(inventory.getByRole('button', { name: 'Manage library' })).toBeEnabled();
+  await inventory.getByRole('button', { name: /^panels\.glb/ }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export selected GLB' }).click(),
+  ]);
+  expect(await readFile(await download.path())).toEqual(disconnectedPartsGlb());
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await page.getByRole('button', { name: 'Run Cleanup' }).click();
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+  await page.getByRole('button', { name: 'New model', exact: true }).click();
+  failed = false;
+  const response = page.waitForResponse('**/api/v1/runtime');
+  await retry.click();
+  expect((await response).ok()).toBeTruthy();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByText('Checking runtime status…')).toHaveCount(0);
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+});
+
+test('operation and job outages recover independently without resetting the selected model', async ({ page, studioOrigin }) => {
+  let offline = true;
+  const unavailable = { status: 503, json: { error: 'Temporarily unavailable' } };
+  const old = {
+    id: 'old', operation: 'mesh.cleanup', state: 'succeeded', progress: 100,
+    created_at: '1000', updated_at: '2000', input_asset_name: 'old.glb', result: { asset_id: 'old_result' },
+  };
+  let staleReads = 0;
+  await page.route('**/api/v1/assets/old_result', route => { staleReads++; return route.fulfill(unavailable); });
+  await page.route('**/api/v1/operations', route => offline ? route.fulfill(unavailable) : route.continue());
+  await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill(offline ? unavailable : { json: [old] }));
+  await page.goto(studioOrigin);
+  await expect(page.getByRole('button', { name: 'Retry operations' })).toBeVisible();
+  await openPanels(page, 'panels.glb');
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  const run = page.getByRole('button', { name: 'Run Cleanup' });
+  await expect(run).toBeDisabled();
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await expect(page.getByText('Job updates unavailable. Retrying automatically.')).toBeVisible();
+  offline = false;
+  await page.getByRole('button', { name: 'Retry operations' }).click();
+  await expect(run).toBeEnabled();
+  await expect(page.getByRole('region', { name: 'History' }).getByText('old.glb')).toBeVisible();
+  await expect(page.getByText('Job updates unavailable. Retrying automatically.')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle('panels.glb')).toBeVisible();
+  expect(staleReads).toBe(0);
+});
