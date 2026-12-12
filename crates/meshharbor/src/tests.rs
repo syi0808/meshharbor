@@ -2082,6 +2082,24 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
             json!({"has_animations":true}),
         )
         .unwrap();
+    let morph = core
+        .store()
+        .import_derived_asset(
+            "morph.glb",
+            &minimal_triangle_glb(),
+            &mesh.id,
+            json!({"has_morph_targets":true}),
+        )
+        .unwrap();
+    let skinned = core
+        .store()
+        .import_derived_asset(
+            "skin.glb",
+            &minimal_triangle_glb(),
+            &mesh.id,
+            json!({"has_skins":true}),
+        )
+        .unwrap();
     // Older compressed versions only carried the operation, not the new flag.
     let compressed = core
         .store()
@@ -2107,6 +2125,16 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
         ),
         (&image, "cleanup", json!({})),
         (&discarded, "cleanup", json!({})),
+        (&morph, "cleanup", json!({})),
+        (&skinned, "cleanup", json!({})),
+        (&mesh, "simplify", json!({"target_triangles":2})),
+        (&mesh, "voxel-remesh", json!({"resolution":161})),
+        (&mesh, "unwrap-uv", json!({"padding":99})),
+        (
+            &mesh,
+            "optimize-rendering",
+            json!({"overdraw_threshold":0.5}),
+        ),
         (&discarded, "simplify", json!({"target_triangles":1})),
         (&compressed, "cleanup", json!({})),
         (&animated, "cleanup", json!({})),
@@ -2145,6 +2173,16 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
             assert!(message.contains("mesh.cleanup") && message.contains("Version history"));
         } else if asset.id == animated.id {
             assert!(message.contains("animated GLB") && message.contains("static GLB"));
+        } else if asset.id == mesh.id {
+            let key = match route {
+                "simplify" => "target_triangles",
+                "voxel-remesh" => "resolution",
+                "unwrap-uv" => "padding",
+                _ => "overdraw_threshold",
+            };
+            assert!(message.contains(key), "{message}");
+        } else if asset.id == morph.id || asset.id == skinned.id {
+            assert!(message.contains("skins or morph targets"));
         } else {
             assert!(message.contains("GLB mesh"));
         }

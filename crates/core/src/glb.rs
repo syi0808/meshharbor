@@ -707,10 +707,12 @@ fn describe_glb(glb: &GlbFile) -> Result<AssetDescriptor, CoreError> {
     let accessors = array(&glb.document, "accessors");
     let meshes = array(&glb.document, "meshes");
     let mut primitive_count = 0u64;
+    let mut has_morph_targets = false;
     let mut triangles = 0u64;
     for mesh in meshes {
         for primitive in array(mesh, "primitives") {
             primitive_count += 1;
+            has_morph_targets |= !array(primitive, "targets").is_empty();
             let mode = primitive.get("mode").and_then(Value::as_u64).unwrap_or(4);
             if mode == 4 {
                 let count = primitive
@@ -743,6 +745,12 @@ fn describe_glb(glb: &GlbFile) -> Result<AssetDescriptor, CoreError> {
     }
     metadata.insert("mesh_count".into(), json!(meshes.len()));
     metadata.insert("primitive_count".into(), json!(primitive_count));
+    if has_skins(&glb.document) {
+        metadata.insert("has_skins".into(), json!(true));
+    }
+    if has_morph_targets {
+        metadata.insert("has_morph_targets".into(), json!(true));
+    }
     metadata.insert("triangles".into(), json!(triangles));
     metadata.insert(
         "material_count".into(),
@@ -1513,6 +1521,15 @@ pub(crate) fn cleanup_glb_with_options(
     ))
 }
 
+pub(crate) fn validate_overdraw_threshold(overdraw_threshold: f32) -> Result<(), CoreError> {
+    if !overdraw_threshold.is_finite() || !(1.0..=1.5).contains(&overdraw_threshold) {
+        return Err(CoreError::InvalidInput(
+            "overdraw_threshold must be finite and between 1.0 and 1.5.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reorders opaque and alpha-masked indexed triangle primitives for the GPU
 /// vertex cache and overdraw, without changing vertex streams or triangle count.
 /// Translucent primitives are preserved byte-for-byte because their order can
@@ -1522,11 +1539,7 @@ pub fn optimize_render_glb(
     overdraw_threshold: f32,
 ) -> Result<(Vec<u8>, RenderOptimizationReport), CoreError> {
     const CACHE_SIZE: usize = 16;
-    if !overdraw_threshold.is_finite() || !(1.0..=1.5).contains(&overdraw_threshold) {
-        return Err(CoreError::InvalidInput(
-            "overdraw_threshold must be finite and between 1.0 and 1.5.".into(),
-        ));
-    }
+    validate_overdraw_threshold(overdraw_threshold)?;
     let mut glb = GlbFile::parse(bytes)?;
     validate_static_glb(&glb.document)?;
     let binary = glb
@@ -1802,16 +1815,10 @@ fn simulate_vertex_cache_misses(indices: &[u32], cache_size: usize) -> u64 {
     misses
 }
 
-/// Simplifies triangle primitives in a GLB with meshoptimizer and returns an
-/// independently encoded derived GLB plus an auditable summary. Returns an
-/// error if the hard triangle limit across all primitives cannot be met.
-/// Vertex streams, materials, and textures stay byte-for-byte unchanged;
-/// only primitive index references are replaced.
-pub fn simplify_glb(
-    bytes: &[u8],
+pub(crate) fn validate_simplify_options(
     target_triangles: u64,
     max_error: f32,
-) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
+) -> Result<(), CoreError> {
     if target_triangles == 0 {
         return Err(CoreError::InvalidInput(
             "target_triangles must be greater than zero.".into(),
@@ -1823,6 +1830,39 @@ pub fn simplify_glb(
         ));
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_triangle_budget(
+    target_triangles: u64,
+    total_triangles: u64,
+    primitive_count: u64,
+) -> Result<(), CoreError> {
+    if target_triangles >= total_triangles {
+        return Err(CoreError::InvalidInput(format!(
+            "target_triangles ({target_triangles}) must be lower than the input triangle count ({total_triangles})."
+        )));
+    }
+    if target_triangles < primitive_count {
+        return Err(CoreError::InvalidInput(format!(
+            "The {target_triangles}-triangle limit is below the minimum of {primitive_count} needed to keep every primitive. Increase the triangle limit. No result was saved."
+        )));
+    }
+
+    Ok(())
+}
+
+/// Simplifies triangle primitives in a GLB with meshoptimizer and returns an
+/// independently encoded derived GLB plus an auditable summary. Returns an
+/// error if the hard triangle limit across all primitives cannot be met.
+/// Vertex streams, materials, and textures stay byte-for-byte unchanged;
+/// only primitive index references are replaced.
+pub fn simplify_glb(
+    bytes: &[u8],
+    target_triangles: u64,
+    max_error: f32,
+) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
+    validate_simplify_options(target_triangles, max_error)?;
     let mut glb = GlbFile::parse(bytes)?;
     validate_static_glb(&glb.document)?;
     let binary = glb
@@ -1865,18 +1905,8 @@ pub fn simplify_glb(
             "GLB contains no indexed triangle primitives to simplify.".into(),
         ));
     }
-    if target_triangles >= total_triangles {
-        return Err(CoreError::InvalidInput(format!(
-            "target_triangles ({target_triangles}) must be lower than the input triangle count ({total_triangles})."
-        )));
-    }
     let primitive_count = primitives.len() as u64;
-    if target_triangles < primitive_count {
-        return Err(CoreError::OperationUnavailable(format!(
-            "The {target_triangles}-triangle limit is below the minimum of {primitive_count} needed to keep every primitive. Increase the triangle limit. No result was saved."
-        )));
-    }
-
+    validate_triangle_budget(target_triangles, total_triangles, primitive_count)?;
     let simplify_primitive = |mesh_index, primitive_index, triangle_budget, max_error| {
         let primitive = &array(&meshes[mesh_index], "primitives")[primitive_index];
         let indices = read_primitive_indices(&glb.document, binary, primitive)?;
@@ -2653,6 +2683,13 @@ fn compressed_geometry(document: &Value) -> bool {
         })
 }
 
+fn has_skins(document: &Value) -> bool {
+    !array(document, "skins").is_empty()
+        || array(document, "nodes")
+            .iter()
+            .any(|node| node.get("skin").is_some())
+}
+
 fn validate_static_glb(document: &Value) -> Result<(), CoreError> {
     if compressed_geometry(document) {
         return Err(CoreError::OperationUnavailable(format!(
@@ -2664,11 +2701,7 @@ fn validate_static_glb(document: &Value) -> Result<(), CoreError> {
             "Animated GLB assets are not supported by this mesh operation.".into(),
         ));
     }
-    if !array(document, "skins").is_empty()
-        || array(document, "nodes")
-            .iter()
-            .any(|node| node.get("skin").is_some())
-    {
+    if has_skins(document) {
         return Err(CoreError::OperationUnavailable(
             "Skinned GLB assets are not supported by this mesh operation.".into(),
         ));
@@ -3327,6 +3360,16 @@ mod tests {
             validate_generated_glb(&compressed).unwrap().metadata["compressed"],
             true
         );
+    }
+
+    #[test]
+    fn inspection_marks_skin_and_morph_restrictions_for_submission() {
+        let mut glb = GlbFile::parse(&tetrahedron_glb()).unwrap();
+        glb.document["nodes"][0]["skin"] = json!(0);
+        glb.document["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+        let metadata = inspect_glb(&glb.write().unwrap()).unwrap().metadata;
+        assert_eq!(metadata["has_skins"], true);
+        assert_eq!(metadata["has_morph_targets"], true);
     }
 
     #[test]

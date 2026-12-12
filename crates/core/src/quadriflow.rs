@@ -708,7 +708,7 @@ pub(crate) fn quadriflow_sidecar_available_at(data_root: &Path) -> bool {
     quadriflow_sidecar_path(data_root).is_some()
 }
 
-fn validate_quad_target(target_quads: Option<u32>) -> CoreResult<()> {
+pub(crate) fn validate_quad_target(target_quads: Option<u32>) -> CoreResult<()> {
     if target_quads.is_some_and(|target| !(4..=MAX_QUAD_TARGET).contains(&target)) {
         return Err(CoreError::InvalidInput(format!(
             "target_quads must be between 4 and {MAX_QUAD_TARGET}."

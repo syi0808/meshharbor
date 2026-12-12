@@ -108,7 +108,7 @@ Use **Retry download** in Jobs, `meshharbor engine jobs recover-cloud <job_id>`,
 
 ## Job history and execution
 
-Mesh edits require a static, uncompressed GLB. Images and known compressed or animated GLBs are rejected before queueing (400). Choose an earlier compatible version or import a static, uncompressed GLB.
+Mesh edits require a static, uncompressed GLB. Images and known compressed, animated, skinned or morph-target GLBs are rejected before queueing (400), as are out-of-range parameters and impossible triangle limits identifiable from stored metadata. Older assets without these flags and constraints requiring geometry inspection are still checked during execution. Choose an earlier compatible version or import a static, uncompressed GLB.
 
 Job submissions return `202 Accepted` with `state: "running"` and `started_at` set if the engine can start them immediately. One local slot handles mesh and runtime work and local generation; an independent single slot handles hosted generation and recovery. A slow remote task does not reserve local compute. Only work that waits for the engine slot starts in `queued`.
 
