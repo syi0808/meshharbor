@@ -121,7 +121,7 @@ export function WorkbenchLayout({
               <Sidebar collapsible="none" side="right" className="w-full">
                 <aside id="workbench-sidebar-dock" aria-labelledby="workbench-sidebar-title" className="flex h-full min-h-0 min-w-0 flex-col"
                   onKeyDown={event => {
-                    if (event.key === 'Escape') {
+                    if (event.key === 'Escape' && event.currentTarget.contains(event.target as Node)) {
                       event.stopPropagation();
                       onCollapse();
                     }

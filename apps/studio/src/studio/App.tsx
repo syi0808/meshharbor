@@ -24,7 +24,6 @@ import {
   type AssetComparisonPair,
   type AssetComparisonSide,
   type AssetImportProgress,
-  type AssetPageFilters,
   type JobReportCardModel,
 } from './api';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
@@ -52,6 +51,8 @@ import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
+import { LibraryManager } from './LibraryManager';
+import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters, type AssetOriginFilter } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
 import { JOB_PAGE_SIZE, generationJobName, jobStage, mergeJobRecords } from './job-activity';
 import { MeshStudy } from './MeshStudy';
@@ -67,10 +68,9 @@ import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
-import type { Artifact, Asset, AssetKind, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
+import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
 
 type Connection = 'disconnected' | 'connecting' | 'connected';
-type AssetOriginFilter = 'all' | 'original' | 'derived';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
 const viewLabels: Record<GenerationViewMode, string> = { single: '1 view', four: '4 views', six: '6 views', custom: 'Custom views' };
 const inputModeLabels: Record<GenerationInputMode, string> = { image: 'Image', text: 'Text' };
@@ -80,13 +80,6 @@ const generationModelGroups = [
   { provider: 'meshy', label: 'Meshy (cloud)' },
 ] as const;
 const MAX_PROMPT_BYTES = 4096;
-interface AssetBrowserFilters {
-  query: string;
-  kind: AssetKind;
-  origin: AssetOriginFilter;
-  allVersions?: boolean;
-}
-
 const ASSET_PAGE_SIZE = 50;
 const DEFAULT_VOXEL_RESOLUTION = 96;
 const MIN_VOXEL_RESOLUTION = 16;
@@ -101,7 +94,6 @@ const meshParameterFields = {
   ],
 } as const;
 const ASSET_GALLERY_GRID = 'grid min-w-0 grid-cols-2 gap-2 @min-[380px]:grid-cols-3';
-const EMPTY_ASSET_BROWSER_FILTERS: AssetBrowserFilters = { query: '', kind: 'mesh', origin: 'all' };
 const artifactExtensions: Record<string, string> = {
   'model/gltf-binary': '.glb', 'model/gltf+json': '.gltf', 'application/vnd.autodesk.fbx': '.fbx',
   'model/obj': '.obj', 'model/stl': '.stl', 'model/vnd.usdz+zip': '.usdz', 'model/3mf': '.3mf',
@@ -112,54 +104,6 @@ function jobsFromLocation() {
   return window.location.pathname === '/jobs'
     ? { jobId: new URLSearchParams(window.location.search).get('job') }
     : null;
-}
-
-function toAssetPageFilters(filters: AssetBrowserFilters): AssetPageFilters {
-  const query = filters.query.trim();
-  return {
-    ...(query ? { query } : {}),
-    kind: filters.kind,
-    ...(filters.kind === 'mesh' && !filters.allVersions ? { modelsOnly: true } : {}),
-    ...(filters.origin === 'all' ? {} : { derived: filters.origin === 'derived' }),
-  };
-}
-
-function matchesAssetBrowserFilters(asset: Asset, filters: AssetBrowserFilters): boolean {
-  const displayName = filters.allVersions ? asset.name : asset.model?.name ?? asset.name;
-  const derived = filters.allVersions ? Boolean(asset.source_asset_id || asset.metadata.origin === 'generated')
-    : asset.model?.generated ?? Boolean(asset.source_asset_id);
-  return (!filters.query || displayName.toLowerCase().includes(filters.query.toLowerCase()))
-    && asset.kind === filters.kind
-    && (filters.origin === 'all' || derived === (filters.origin === 'derived'));
-}
-
-function inventoryAssetKey(asset: Asset, filters: AssetBrowserFilters): string {
-  return filters.allVersions ? asset.id : asset.model?.id ?? asset.id;
-}
-
-function mergeCachedAssets(incoming: Asset[], cached: Asset[]): Asset[] {
-  const ids = new Set(incoming.map(asset => asset.id));
-  const models = new Map(incoming.flatMap(asset => asset.model ? [[asset.model.id, asset.model] as const] : []));
-  return [...incoming, ...cached.filter(asset => !ids.has(asset.id)).map(asset => {
-    const model = asset.model && models.get(asset.model.id);
-    return model && model.current_asset_id !== asset.model?.current_asset_id ? { ...asset, model } : asset;
-  })];
-}
-
-function clampAssetSearchQuery(query: string): string {
-  let byteLength = 0;
-  let bounded = '';
-  for (const character of query.trim()) {
-    const characterBytes = new TextEncoder().encode(character).byteLength;
-    if (byteLength + characterBytes > 256) break;
-    bounded += character;
-    byteLength += characterBytes;
-  }
-  return bounded;
-}
-
-function formatSize(size: number) {
-  return size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(0)} KiB` : `${(size / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 const meshOperationOptions: Array<{ id: MeshOperationId; title: string; label?: string; icon: Icon; description: string }> = [
@@ -335,7 +279,7 @@ export function App() {
   const pinnedKeys = new Set(assets.filter(asset => pinnedAssetIds.has(asset.id)).map(asset => inventoryAssetKey(asset, assetFilters)));
   const pinnedAssets = assets.filter(asset => {
     const key = inventoryAssetKey(asset, assetFilters);
-    if (asset.kind !== assetFilters.kind || (!assetFilters.allVersions && asset.model && asset.id !== asset.model.current_asset_id)
+    if (asset.trashed || asset.kind !== assetFilters.kind || (!assetFilters.allVersions && asset.model && asset.id !== asset.model.current_asset_id)
       || !pinnedKeys.has(key) || shownAssetKeys.has(key)) return false;
     shownAssetKeys.add(key);
     return true;
@@ -1034,6 +978,22 @@ export function App() {
     return api.artifact(asset, signal);
   }, [api, connection]);
   const reportPreviewError = useCallback((message: string) => notify('error', `Preview: ${message}`), []);
+
+  async function updateLibrary(asset: Asset) {
+    invalidateHistoryRequests();
+    if (asset.trashed) {
+      selectAssetId(null);
+      setComparisonPair(null);
+      setReportJob(null);
+      setGenerationSource(source => source?.id === asset.id ? null : source);
+      setPosedDrafts(drafts => Object.fromEntries(Object.entries(drafts).map(([mode, views]) => [
+        mode, views.map(view => view.image?.id === asset.id ? { ...view, image: null } : view),
+      ])));
+    }
+    setAssets(current => mergeCachedAssets([asset], current));
+    const problem = await requestAssetPage(assetFiltersRef.current, false);
+    if (problem) notify('error', problem);
+  }
 
   function selectAsset(asset: Asset) {
     invalidateHistoryRequests();
@@ -1838,6 +1798,8 @@ export function App() {
                       onClick={() => (assetFilters.kind === 'mesh' ? fileInputRef : inventoryInputRef).current?.click()}>
                       {assetFilters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open GLB</> : <><PlusIcon aria-hidden="true" /> Import images</>}
                     </Button>
+                    <LibraryManager api={api} selected={selectedAsset?.kind === assetFilters.kind ? selectedAsset : null}
+                      disabled={busy || isRunning || connection !== 'connected'} onChange={updateLibrary} />
                     <Button variant="ghost" size="icon-sm" aria-label="Refresh assets" title="Refresh assets"
                       onClick={() => void refreshAssets()} disabled={connection !== 'connected'}><ArrowsClockwiseIcon aria-hidden="true" /></Button>
                   </div>

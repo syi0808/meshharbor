@@ -9,7 +9,18 @@ export interface Artifact {
   mime_type: string;
 }
 
+export type LibraryAction = { action: 'rename'; name: string } | { action: 'trash' | 'restore' };
+
+export interface LibraryStatus {
+  stored_bytes: number;
+  trash_bytes: number;
+  trash_count: number;
+  trash: { id: string; name: string; kind: AssetKind; versions: number }[];
+  next_cursor: string | null;
+}
+
 export interface Asset {
+  trashed?: boolean;
   id: string;
   name: string;
   kind: AssetKind;

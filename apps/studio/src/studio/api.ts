@@ -1,4 +1,4 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 
 export const MAX_ASSET_IMPORT_FILES = 10;
 export const MAX_IMAGE_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -968,6 +968,17 @@ export class MeshHarborApi {
   retryJob(jobId: string, confirmDownload: boolean): Promise<Job> {
     return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}/retry`, {
       method: 'POST', body: JSON.stringify({ confirm_download: confirmDownload }),
+    });
+  }
+
+  library(cursor?: string, signal?: AbortSignal): Promise<LibraryStatus> {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    return this.request(`/api/v1/library${query}`, { signal });
+  }
+
+  organize(assetId: string, change: LibraryAction): Promise<Asset> {
+    return this.request(`/api/v1/library/${encodeURIComponent(assetId)}`, {
+      method: 'PUT', body: JSON.stringify(change),
     });
   }
 
