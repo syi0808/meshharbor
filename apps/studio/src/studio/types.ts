@@ -233,9 +233,11 @@ export interface Job {
   state: 'queued' | 'running' | 'validating' | 'succeeded' | 'failed' | 'cancelling' | 'cancelled';
   input_asset_id?: string | null;
   input_asset_name?: string | null;
-  parameters?: { input_mode?: GenerationInputMode; backend_id?: string; provider?: CloudModel['provider']; cloud_task_id?: string };
+  parameters?: { input_mode?: GenerationInputMode; backend_id?: string; provider?: CloudModel['provider'];
+    cloud_task_id?: string; cloud_conversion_task_id?: string; cloud_asset_id?: string; recovery_of?: string };
   progress: number;
   result?: {
+    export_warning?: string;
     asset_id?: string;
     report?: Record<string, unknown>;
     backend_id?: string;

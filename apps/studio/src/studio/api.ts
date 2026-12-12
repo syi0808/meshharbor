@@ -242,6 +242,17 @@ const meshFeatures: Record<MeshOperationId, string> = {
   'mesh.retopology_lato2': 'retopology-lato2',
 };
 
+// A cloud task may stop after the primary save, before its export finishes.
+export function savedJobAssetId(job: Job): string | undefined {
+  if (isActiveJob(job)) return undefined;
+  return job.result?.asset_id ?? (job.parameters?.provider ? job.parameters.cloud_asset_id : undefined);
+}
+
+export function canRecoverCloudJob(job: Job): boolean {
+  return job.operation === 'model.generate' && Boolean(job.parameters?.provider && job.parameters.cloud_task_id)
+    && (job.state === 'cancelled' || job.state === 'failed' || (job.state === 'succeeded' && Boolean(job.result?.export_warning)));
+}
+
 export function isJobRetryable(job: Job): boolean {
   if (job.state !== 'failed' && job.state !== 'cancelled') return false;
   if (job.parameters?.provider) return false;
@@ -963,6 +974,10 @@ export class MeshHarborApi {
       }
       throw cancelError;
     }
+  }
+
+  recoverCloudJob(jobId: string): Promise<Job> {
+    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}/recover-cloud`, { method: 'POST' });
   }
 
   retryJob(jobId: string, confirmDownload: boolean): Promise<Job> {

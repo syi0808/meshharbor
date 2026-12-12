@@ -178,6 +178,6 @@ meshharbor --data-dir ./restored library restore ./snapshot
 meshharbor --data-dir ./restored serve
 ```
 
-A snapshot includes the SQLite inventory, Trash, history (including prompts and provider task IDs) and SHA-256-verified artifacts, not credentials, runtimes or model weights. Keep it private and restore only trusted backups. Finish jobs first to include their results. Neither command replaces the original library.
+A snapshot includes the SQLite inventory, Trash, history (including job logs and provider task IDs) and SHA-256-verified artifacts, not credentials, runtimes or model weights. Keep it private and restore only trusted backups. Finish jobs first to include their results. Neither command replaces the original library.
 
 In Studio, open **Manage library** to rename models, move a model with all versions or an image to Trash, and restore items. To preview permanent removal run `meshharbor --data-dir ./library library empty-trash`. To proceed, stop the engine and other users of this directory, then repeat with `--confirm`. This irreversible step removes all trashed assets but keeps shared files and job history. Resolve unfinished jobs and restore any reference images still used by other models first.

@@ -833,3 +833,15 @@ test('result cards keep all warnings, bound metric lists, and preserve job asset
   assert.equal(jobReportMatchesAsset(job, null), false);
   assert.equal(jobReportMatchesAsset({ ...job, state: 'failed' }, 'input-1'), false);
 });
+
+test('cloud estimates follow request defaults, optional textures and conversions', async () => {
+  const { estimateCloudCost: cost } = await import('./cloud-pricing.ts');
+  assert.equal(cost('meshy-t25', 'image'), '15 credits');
+  assert.equal(cost('meshy-6-lite', 'text', { should_texture: false }), '5 credits');
+  assert.equal(cost('meshy-75', 'image', { texture_resolution: '8k', geometry_resolution: '4k' }), '40 credits');
+  assert.equal(cost('tripo-h35', 'text', { geometry_quality: 'detailed', output_format: 'fbx' }), '$0.60');
+  assert.equal(cost('tripo-h31', 'image', { quad: true, output_format: 'fbx' }), '$0.35');
+  assert.equal(cost('tripo-p1', 'text', { texture: false }), '$0.30');
+  assert.match(cost('tripo-p2', 'text', { quad: true }), /before any quad surcharge/);
+  assert.equal(cost('tripo-h30', 'image'), null);
+});
