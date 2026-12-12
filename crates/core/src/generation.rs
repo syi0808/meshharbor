@@ -841,9 +841,13 @@ pub(crate) fn generate_model(
     if let Some(target) = target_vertices {
         metadata["target_vertices"] = json!(target);
     }
-    let asset =
-        core.store()
-            .import_generated_asset(&output_name, &output, input.asset_id(), metadata)?;
+    let asset = core.store().import_generated_asset(
+        &output_name,
+        &output,
+        input.asset_id(),
+        options.view_input.as_ref(),
+        metadata,
+    )?;
     drop(cleanup);
     Ok(GenerationResult {
         asset,

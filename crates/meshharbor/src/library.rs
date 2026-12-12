@@ -41,12 +41,7 @@ pub(super) fn run(command: Command, root: &std::path::Path) -> Result<(), BoxErr
             println!("Library backed up to {}", destination.display());
         }
         Command::Status | Command::EmptyTrash { confirm: false } => {
-            let mut page = store.library_status(None)?;
-            while let Some(cursor) = page.next_cursor.take() {
-                let next = store.library_status(Some(&cursor))?;
-                page.trash.extend(next.trash);
-                page.next_cursor = next.next_cursor;
-            }
+            let page = store.library_overview()?;
             println!("{}", serde_json::to_string_pretty(&page)?);
             if matches!(command, Command::EmptyTrash { .. }) {
                 eprintln!(
