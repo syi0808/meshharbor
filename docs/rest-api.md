@@ -18,7 +18,7 @@ Do not expose the server through a public proxy. These browser-origin checks are
 
 ## Endpoints
 
-Paths in the tables are relative to `/api/v1`. Submit new work through its feature endpoint. An asynchronous submission returns `202 Accepted` and a job record; follow that record through `GET /jobs/{job_id}`. There is no `POST /jobs`.
+Paths in the tables are relative to `/api/v1`. Submit new work through its feature endpoint. An asynchronous submission returns `202 Accepted` and a job record; follow that record through `GET /jobs/{job_id}`. There is no `POST /jobs`. On both library lists, `q` matches a literal substring after Unicode lowercasing, not accent folding or wildcard expansion.
 
 | Feature | Endpoints |
 | --- | --- |

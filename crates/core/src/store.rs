@@ -248,6 +248,14 @@ impl Store {
         fs::create_dir_all(&artifact_root)?;
         fs::create_dir_all(&staging_root)?;
         let mut connection = Connection::open(root.join("meshharbor.sqlite3"))?;
+        // Match Studio's literal toLowerCase().includes() for non-ASCII names.
+        use rusqlite::functions::FunctionFlags;
+        connection.create_scalar_function(
+            "unicode_lower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get_raw(0).as_str()?.to_lowercase()),
+        )?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.execute_batch(
@@ -942,18 +950,7 @@ impl Store {
                 "Asset search query exceeds {MAX_SEARCH_BYTES} bytes."
             )));
         }
-        let search_pattern = query.map(|value| {
-            let mut pattern = String::with_capacity(value.len() + 2);
-            pattern.push('%');
-            for character in value.chars() {
-                if matches!(character, '%' | '_' | '\\') {
-                    pattern.push('\\');
-                }
-                pattern.push(character);
-            }
-            pattern.push('%');
-            pattern
-        });
+        let search_pattern = query.map(str::to_lowercase);
 
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
         let transaction = conn.unchecked_transaction()?;
@@ -978,7 +975,7 @@ impl Store {
                  LEFT JOIN model_heads ON ?7 AND model_heads.model_id=assets.id
                  LEFT JOIN library_items AS item ON item.root_id=COALESCE(assets.model_id,assets.id)
                  WHERE COALESCE(item.trashed,0)=0
-                   AND (?1 IS NULL OR (CASE WHEN ?7 THEN COALESCE(item.label,name) ELSE name END) LIKE ?1 ESCAPE '\\')
+                   AND (?1 IS NULL OR instr(unicode_lower(CASE WHEN ?7 THEN COALESCE(item.label,name) ELSE name END), ?1)>0)
                    AND (?2 IS NULL OR kind = ?2)
                    AND (NOT ?7 OR assets.model_id=assets.id)
                    AND (?3 IS NULL OR ?3 = (
@@ -2224,6 +2221,47 @@ mod tests {
         assert!(empty.items.is_empty());
         assert_eq!(empty.next_cursor, None);
 
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_search_lowercases_unicode_and_treats_wildcards_literally() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let asset = store.import_asset("school.glb", &mesh).unwrap();
+        store
+            .organize(
+                &asset.id,
+                LibraryAction::Rename {
+                    name: "École_학교".into(),
+                },
+            )
+            .unwrap();
+        for query in ["ÉCOLE", "école", "e_학", "학교"] {
+            assert_eq!(
+                store
+                    .list_models_page(10, None, Some(query), None)
+                    .unwrap()
+                    .items
+                    .len(),
+                1
+            );
+        }
+        for query in ["ecole", "école%", "é_ole"] {
+            assert!(
+                store
+                    .list_models_page(10, None, Some(query), None)
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+        }
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
