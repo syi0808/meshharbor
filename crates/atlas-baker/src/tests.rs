@@ -203,6 +203,42 @@ fn normal_ray_does_not_borrow_color_from_a_laterally_displaced_surface() {
 }
 
 #[test]
+fn normal_ray_reports_unfilled_islands_even_when_direct_coverage_passes() {
+    let source = fixture(false, false, false);
+    // A small disconnected chart lies entirely beyond the ray distance limit.
+    let target = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.1],
+        [0.2, 0.0, 0.1],
+        [0.0, 0.2, 0.1],
+    ];
+    let error = bake_normal_ray_projected_mesh(
+        &source,
+        &target,
+        &[[0.0, 0.0, 1.0]; 7],
+        &[0, 1, 2, 0, 2, 3, 4, 5, 6],
+        AtlasBakeOptions {
+            resolution: 256,
+            padding: 4,
+        },
+        0.03,
+    )
+    .unwrap_err();
+    let AtlasBakeError::Native(message) = error else {
+        panic!("expected native projection failure, got {error}")
+    };
+    let (projected, attempted) = projection_failure_counts(&message);
+    let unfilled = projection_failure_count(&message, "unfilled=");
+    assert!(projected * 100 >= attempted * 95);
+    assert!(unfilled * 200 > attempted);
+    assert_eq!(projection_failure_count(&message, "infilled="), 0);
+    assert_eq!(projected + unfilled, attempted);
+}
+
+#[test]
 fn normal_ray_rejects_a_close_opposing_surface() {
     let source = opposing_shell_fixture();
     let target = [

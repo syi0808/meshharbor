@@ -652,9 +652,13 @@ BakedTextures bake_projected_textures(
             else ++result.gutter;
         }
     }
-    if (normal_rays && (result.projection_attempted - result.projection_projected - result.projection_infilled) * 200
-        > result.projection_attempted)
-        throw std::runtime_error("more than 0.5% of occupied texels remained unfilled after normal-ray projection");
+    const uint64_t unfilled = result.projection_attempted - result.projection_projected - result.projection_infilled;
+    if (normal_rays && unfilled * 200 > result.projection_attempted)
+        throw std::runtime_error(
+            "more than 0.5% of occupied texels remained unfilled after normal-ray projection [projected=" +
+            std::to_string(result.projection_projected) + "/" + std::to_string(result.projection_attempted) +
+            ", infilled=" + std::to_string(result.projection_infilled) +
+            ", unfilled=" + std::to_string(unfilled) + "]");
     result.base = encode_png(output_base);
     if (has_mr) result.mr = encode_png(output_mr);
     return result;
