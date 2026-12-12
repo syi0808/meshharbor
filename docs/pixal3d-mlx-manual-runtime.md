@@ -42,6 +42,18 @@ Generation uses the fixed reviewed 512 profile, the local pinned Pixal3D/DINOv3/
 
 The managed worker applies EXIF orientation and composites transparency over black without cropping, running a segmentation model, or changing the source file. Fully transparent references are rejected. The high-resolution token budget is inclusive: empty or over-budget grids fail rather than reducing the fixed 512 resolution. Increase the budget only if memory allows. The memory guideline must exceed the combined model cache (decimal GB), feature cache (MiB) and 128 MiB allocator cache; it is not a hard process limit.
 
+### Sampling presets
+
+In Studio, select **New model → Pixal3D → Sampling preset**. These shortcuts change only the four step counts and structure precision. Manual edits remain available. Seed, camera settings, output settings and guidance are preserved.
+
+| Preset | SS / LR / HR / texture steps | Structure precision |
+| --- | --- | --- |
+| Standard (default) | 12 / 12 / 12 / 12 | float32 |
+| Quick draft | 8 / 8 / 8 / 8 | float32 |
+| Lower memory | 12 / 12 / 12 / 12 | mixed |
+
+Quick draft trades fidelity for fewer sampling steps. Lower memory targets the structure stage, not a hard memory cap. Neither option guarantees identical geometry or textures. The API uses the existing `parameters.tuning` fields `ss_steps`, `lr_steps`, `hr_steps`, `texture_steps`, and `ss_precision`.
+
 ### Mesh postprocessing
 
 [Official Pixal3D export](https://github.com/TencentARC/Pixal3D/blob/master/inference.py) uses CUDA O-Voxel remeshing and simplification. The managed MLX path does not implement that CUDA remesher. It reuses the pinned MLX runtime's component filter, simplifier, edge repair, hole filling, and winding correction. The MeshHarbor overlay filters only the original disconnected components, runs simplification before splitting non-manifold edges, and then repairs the result. It does not delete newly separated parts as debris or rerun simplification on split edges. Model sampling, texture baking, and the upstream source snapshot are unchanged.

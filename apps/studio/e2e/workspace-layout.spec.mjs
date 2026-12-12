@@ -236,7 +236,16 @@ test('generation uses its explicit reference and opens and selects the new inven
       ],
       model_backends: [
         { id: 'pixal3d-mlx', status: 'ready', installable: true, ready: true,
-          generation: { id: 'pixal3d-mlx', label: 'Apple MLX', parameters: parameters([512, 1024], 42) } },
+          generation: { id: 'pixal3d-mlx', label: 'Apple MLX', parameters: [
+            ...parameters([512, 1024], 42),
+            ...['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps'].map(id => ({
+              id, kind: 'integer', tuning: true, section: 'Sampling', label: id, min: 1, max: 100, default: 12,
+            })),
+            { id: 'ss_precision', kind: 'choice', tuning: true, section: 'Performance', label: 'Structure precision', values: ['float32', 'mixed'], default: 'float32' },
+            ...Object.entries({ memory_budget_gb: 10, model_cache_gb: 2, feature_cache_mb: 256 }).map(([id, value]) => ({
+              id, kind: 'number', tuning: true, section: 'Performance', label: id, default: value,
+            })),
+          ] } },
         { id: 'pixal3d-cuda', status: 'ready', installable: true, ready: true,
           generation: { id: 'pixal3d-cuda', label: 'NVIDIA CUDA', parameters: [
             ...parameters([1024, 2048], 7),
@@ -283,7 +292,27 @@ test('generation uses its explicit reference and opens and selects the new inven
   const seed = generate.getByLabel('Seed', { exact: true });
   await expect(seed).toHaveValue('42');
   await seed.fill('17');
+  const preset = generate.getByLabel('Sampling preset', { exact: true });
+  await expect(preset).toHaveValue('standard');
+  await preset.selectOption('draft');
+  for (const id of ['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps']) {
+    await expect(generate.getByLabel(id, { exact: true })).toHaveValue('8');
+  }
+  await generate.getByLabel('hr_steps', { exact: true }).fill('11');
+  await expect(preset).toHaveValue('custom');
+  await preset.selectOption('memory');
+  await expect(generate.getByLabel('hr_steps', { exact: true })).toHaveValue('12');
+  await generate.getByRole('button', { name: 'Performance', exact: true }).click();
+  await expect(generate.getByLabel('Structure precision')).toHaveValue('mixed');
+  const memory = generate.getByLabel('memory_budget_gb');
+  await memory.fill('2.4');
+  await expect(generate.getByRole('alert')).toContainText('128 MiB');
+  await expect(generate.getByRole('button', { name: 'Generate 3D' })).toBeDisabled();
+  await memory.fill('2.41');
+  await expect(generate.getByRole('button', { name: 'Generate 3D' })).toBeEnabled();
+  await expect(seed).toHaveValue('17');
   await model.selectOption('second-model');
+  await expect(preset).toHaveCount(0);
   await expect(seed).toHaveValue('7');
   await expect(generate.getByRole('spinbutton', { name: 'Geometry resolution', exact: true })).toHaveAttribute('readonly', '');
   await generate.getByRole('button', { name: 'About Geometry resolution', exact: true }).focus();
