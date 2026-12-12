@@ -30,6 +30,10 @@ use crate::{
     model_format::ModelFormat as OutputFormat,
 };
 
+mod collection;
+pub(crate) use collection::recover;
+use collection::{Attempt, Collection, primary_format};
+
 const MAX_KEY_BYTES: usize = 512;
 const MAX_API_BYTES: usize = 256 * 1024;
 const POLL_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -766,13 +770,7 @@ impl CloudClient {
     ) -> CoreResult<Value> {
         let started = Instant::now();
         let store = core.store();
-        let format = output_format(options);
-        let native_fbx = self.provider == Provider::Tripo && native_tripo_fbx(format, options);
-        let primary_format = if native_fbx {
-            OutputFormat::Fbx
-        } else {
-            OutputFormat::Glb
-        };
+        let primary_format = primary_format(self.provider, options);
         check_cancellation(store, job_id)?;
         model.check_availability()?;
         self.check_connection(store)?;
@@ -823,91 +821,18 @@ impl CloudClient {
             .await?;
         store.record_cloud_generation_task(job_id, &task_id)?;
         drop(provider_input);
-        store.update_running_job_stage(job_id, "wait_for_cloud_task")?;
-        let output = while_active(store, job_id, self.poll(&task_id, poll_delay)).await?;
-        let url = self.download_url(match self.provider {
-            Provider::Tripo => &output["model_url"],
-            Provider::Meshy => &output["model_urls"]["glb"],
-        })?;
-        let conversion = if self.provider == Provider::Tripo
-            && requires_tripo_conversion(format, options)
-        {
-            check_cancellation(store, job_id)?;
-            self.check_connection(store)?;
-            store.update_running_job_stage(job_id, "submit_cloud_conversion")?;
-            let mut args = Options::from([
-                ("input".into(), json!(task_id)),
-                (
-                    "format".into(),
-                    json!(format.extension().to_ascii_uppercase()),
-                ),
-            ]);
-            if let Some(orientation) = options.get("export_orientation") {
-                args.insert("export_orientation".into(), orientation.clone());
-            }
-            let (conversion_id, delay) = self.submit_task("/models/convert", &args).await?;
-            store.record_cloud_conversion_task(job_id, &conversion_id)?;
-            store.update_running_job_stage(job_id, "wait_for_cloud_conversion")?;
-            let converted = while_active(store, job_id, self.poll(&conversion_id, delay)).await?;
-            Some((conversion_id, self.download_url(&converted["model_url"])?))
-        } else {
-            None
-        };
-        check_cancellation(store, job_id)?;
-        store.update_running_job_stage(job_id, "download_cloud_model")?;
-        let bytes = while_active(store, job_id, self.download(url, MAX_ASSET_BYTES)).await?;
-        let export = if format == primary_format {
-            None
-        } else {
-            store.update_running_job_stage(job_id, "download_cloud_export")?;
-            let limit = MAX_ASSET_BYTES - bytes.len();
-            let data = if let Some((_, url)) = &conversion {
-                while_active(store, job_id, self.download(url.clone(), limit)).await?
-            } else {
-                while_active(store, job_id, self.meshy_export(&output, format, limit)).await?
-            };
-            Some((format.delivered_mime(&data), data))
-        };
-        let elapsed_ms = started.elapsed().as_millis();
-        let metadata = json!({
-            "operation": MODEL_GENERATION_OPERATION,
-            "input_mode": input.mode(),
-            "backend": model.backend,
-            "provider": self.provider,
-            "model": model.version,
-            "cloud_task_id": task_id,
-            "output_format": format,
-            "cloud_conversion_task_id": conversion.as_ref().map(|(id, _)| id),
-            "elapsed_ms": elapsed_ms,
-        });
-        let commit_core = core.clone();
-        let commit_job = job_id.to_owned();
-        let source_id = input.asset_id().map(str::to_owned);
-        let asset = tokio::task::spawn_blocking(move || {
-            let artifact = export
-                .as_ref()
-                .map(|(mime, bytes)| ("cloud_export", *mime, bytes.as_slice()));
-            commit_core.commit_cloud_generation_for_job(
-                &commit_job,
-                &name,
-                &bytes,
-                source_id.as_deref(),
-                metadata,
-                artifact.as_slice(),
-            )
-        })
+        Collection {
+            core,
+            job: job_id,
+            model,
+            options,
+            source: input.asset_id(),
+            task: &task_id,
+            name,
+            conversion: None,
+        }
+        .collect(&self, Attempt::Submitted(poll_delay), started)
         .await
-        .map_err(|_| self.provider.error("Could not save the generated model."))??;
-        Ok(json!({
-            "asset_id": asset.id,
-            "backend_id": model.backend,
-            "provider": self.provider,
-            "model": model.version,
-            "cloud_task_id": task_id,
-            "output_format": format,
-            "cloud_conversion_task_id": conversion.as_ref().map(|(id, _)| id),
-            "elapsed_ms": elapsed_ms,
-        }))
     }
 }
 
@@ -1146,17 +1071,19 @@ mod tests {
 
     #[tokio::test]
     async fn all_available_models_generate_assets_for_their_advertised_inputs() {
-        let root = tempfile::tempdir().unwrap();
-        let core = OperationCore::open(root.path()).unwrap();
-        let imported = core.import_asset("example.png", &minimal_png()).unwrap();
-        for provider in Provider::ALL {
-            provider.save_key(root.path(), KEY).unwrap();
-        }
         for model in MODELS
             .iter()
             .filter(|model| model.available_at(SystemTime::now()))
         {
             for &mode in &model.input_modes {
+                let root = tempfile::tempdir().unwrap();
+                let core = OperationCore::open(root.path()).unwrap();
+                let imported = core
+                    .import_asset(&format!("{}.png", "장".repeat(78)), &minimal_png())
+                    .unwrap();
+                for provider in Provider::ALL {
+                    provider.save_key(root.path(), KEY).unwrap();
+                }
                 let input = match mode {
                     GenerationInputMode::Image => GenerationInput::Image {
                         asset_id: imported.id.clone(),
@@ -1285,6 +1212,130 @@ mod tests {
                 );
                 server.abort();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovering_a_partial_result_after_restart_never_repeats_a_paid_request() {
+        for backend in ["tripo-h35", "meshy-75"] {
+            let root = tempfile::tempdir().unwrap();
+            let model = Model::for_backend(backend).unwrap();
+            let provider = model.provider;
+            let tripo = provider == Provider::Tripo;
+            provider.save_key(root.path(), KEY).unwrap();
+            let tuning: Options = serde_json::from_value(if tripo {
+                json!({"output_format":"fbx","export_orientation":"-y"})
+            } else {
+                json!({"output_format":"fbx"})
+            })
+            .unwrap();
+            let core = OperationCore::open(root.path()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mock = MockProvider {
+                model,
+                options: tuning.clone(),
+                origin: origin.clone(),
+                image: false,
+                submissions: Arc::new(AtomicUsize::new(0)),
+                polls: Arc::new(AtomicUsize::new(0)),
+            };
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let count = downloads.clone();
+            let app = Router::new()
+                .route(
+                    "/signed.fbx",
+                    axum::routing::get(move || {
+                        let attempt = count.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            if attempt == 0 {
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            } else {
+                                FBX.into_response()
+                            }
+                        }
+                    }),
+                )
+                .fallback(mock_provider)
+                .with_state(mock.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut client = CloudClient::new(provider, api_key(KEY).unwrap()).unwrap();
+            client.base = format!("{origin}{}", if tripo { "/v3" } else { "/openapi/v2" });
+            client.mock_origin = Some(origin.clone());
+            let parameters = json!({"backend_id":backend,"provider":provider,"input_mode":"text","tuning":tuning});
+            let job = core
+                .store()
+                .create_running_job(MODEL_GENERATION_OPERATION, None, &parameters)
+                .unwrap();
+            let result = client
+                .run(
+                    &core,
+                    &job.id,
+                    model,
+                    &GenerationInput::Text {
+                        prompt: PROMPT.into(),
+                    },
+                    &tuning,
+                )
+                .await
+                .unwrap();
+            assert!(
+                result["export_warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("GLB is saved")
+            );
+            let asset_id = result["asset_id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                core.store()
+                    .get_asset(&asset_id)
+                    .unwrap()
+                    .unwrap()
+                    .artifacts
+                    .len(),
+                1
+            );
+            core.store().finish_job(&job.id, Ok(result)).unwrap();
+            drop(core);
+            let core = OperationCore::open(root.path()).unwrap();
+            let saved = core.store().get_job(&job.id).unwrap().unwrap();
+            // No POST route exists during recovery, including the Tripo conversion.
+            server.abort();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mut mock = mock;
+            mock.origin = origin.clone();
+            let app = Router::new()
+                .fallback(axum::routing::get(mock_provider))
+                .with_state(mock.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut client = CloudClient::new(provider, api_key(KEY).unwrap()).unwrap();
+            client.base = format!("{origin}{}", if tripo { "/v3" } else { "/openapi/v2" });
+            client.mock_origin = Some(origin);
+            for _ in 0..2 {
+                let recovery = collection::Recovery::from_job(&saved).unwrap();
+                let retry = core
+                    .store()
+                    .create_running_job(MODEL_GENERATION_OPERATION, None, &saved.parameters)
+                    .unwrap();
+                let result = recovery.run(&client, &core, &retry).await.unwrap();
+                assert_eq!(result["asset_id"], asset_id);
+                assert!(result.get("export_warning").is_none());
+                core.store().finish_job(&retry.id, Ok(result)).unwrap();
+            }
+            assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
+            let assets = core
+                .store()
+                .list_models_page(10, None, None, None)
+                .unwrap()
+                .items;
+            assert_eq!(assets.len(), 1);
+            assert_eq!(assets[0].artifacts.len(), 2);
+            assert_eq!(
+                assets[0].metadata["cloud_conversion_task_id"],
+                saved.parameters["cloud_conversion_task_id"]
+            );
+            server.abort();
         }
     }
 

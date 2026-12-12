@@ -466,7 +466,6 @@ impl OperationCore {
         bytes: &[u8],
         source_asset_id: Option<&str>,
         mut metadata: Value,
-        artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
         let execution = JobExecution::for_job(&self.store, job_id);
         execution.stage("validate_output")?;
@@ -477,12 +476,13 @@ impl OperationCore {
         };
         metadata["validation"] = json!(descriptor.metadata);
         execution.stage("save_model")?;
-        execution.begin_commit()?;
+        // This commit checks cancellation inside the write transaction. Keep
+        // the job cancellable while optional export retrieval is still running.
         self.store.import_hosted_generation(
+            job_id,
             (name, bytes, descriptor),
             source_asset_id,
             metadata,
-            artifacts,
         )
     }
 

@@ -10,7 +10,7 @@ Run `meshharbor serve` (or the background service), then start the stdio adapter
 | `generate_model` | Generate from typed `input` and backend `parameters`; see [generation inputs](rest-api.md#generation-inputs). |
 | `engine_mesh` | `simplify`, `cleanup`, `voxel_remesh`, `unwrap_uv`, `optimize_rendering`, `compress`, `retopology`, `retopology_lato2`, `preflight`. |
 | `engine_generation_queue` | `list` or `swap` adjacent waiting generation jobs. |
-| `engine_jobs` | `list`, `show`, `steps`, `cancel`, `retry` an existing job. |
+| `engine_jobs` | `list`, `show`, `steps`, `cancel`, `retry` an existing job. Use `recover_cloud` with a job ID to retrieve an existing paid result without resubmitting. |
 | `engine_runtime` | `health`, `status`, `operations`, `jobs`, `setup_environment`, `install`, `remove_model_files`, `quadriflow`, `install_quadriflow`. |
 | `engine_connections` | `check_account`, `check_model_access`, `login_start`, `login_status`, `login_cancel`, `disconnect` for the `mlx` or `cuda` account scope. |
 | `engine_blender` | `status`, `download_addon`, `send`, `transfer`. |

@@ -220,6 +220,7 @@ pub struct ArtifactContent {
 
 enum SavedName<'a> {
     Exact(String),
+    Hosted { name: String, job_id: &'a str },
     Version { root: &'a str, suffix: &'a str },
 }
 
@@ -380,18 +381,25 @@ impl Store {
 
     pub(crate) fn import_hosted_generation(
         &self,
+        job_id: &str,
         file: (&str, &[u8], AssetDescriptor),
         source_asset_id: Option<&str>,
         mut metadata: Value,
-        artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
         metadata["origin"] = Value::String("generated".into());
         self.save_asset(
-            (SavedName::Exact(sanitize_filename(file.0)?), file.1, file.2),
+            (
+                SavedName::Hosted {
+                    name: sanitize_filename(file.0)?,
+                    job_id,
+                },
+                file.1,
+                file.2,
+            ),
             source_asset_id,
             "derived",
             metadata,
-            artifacts,
+            &[],
         )
     }
 
@@ -557,6 +565,34 @@ impl Store {
         };
         let safe_name = match name {
             SavedName::Exact(value) => value,
+            SavedName::Hosted { name, job_id } => {
+                let (Some(provider), Some(task)) = (
+                    metadata["provider"].as_str(),
+                    metadata["cloud_task_id"].as_str(),
+                ) else {
+                    return Err(CoreError::InvalidInput(
+                        "Missing hosted result identity.".into(),
+                    ));
+                };
+                // Serialize duplicate recoveries across engines. Commit the model ID
+                // with its bytes so a crash before the job finishes is recoverable.
+                let existing = cloud_asset_id(&transaction, provider, task)?;
+                let saved_id = existing.as_ref().unwrap_or(&asset_id);
+                let changed = transaction.execute(
+                    "UPDATE jobs SET parameters_json=json_set(parameters_json,'$.cloud_asset_id',?1),updated_at=?2
+                    WHERE id=?3 AND state='running' AND json_extract(parameters_json,'$.cloud_task_id')=?4",
+                    params![saved_id,created_at,job_id,task])?;
+                if changed != 1 {
+                    return Err(CoreError::Cancelled);
+                }
+                if let Some(existing) = existing {
+                    let saved = Self::read_asset(&transaction, &existing)?
+                        .ok_or_else(|| CoreError::NotFound("Missing cloud model.".into()))?;
+                    transaction.commit()?;
+                    return Ok(saved);
+                }
+                name
+            }
             SavedName::Version { root, suffix } => {
                 let version = model_version
                     .ok_or_else(|| CoreError::InvalidInput("Expected a mesh version.".into()))?;
@@ -635,6 +671,41 @@ impl Store {
         self.get_asset(&asset_id)?.ok_or_else(|| {
             CoreError::Conflict("Imported asset was not visible after commit.".into())
         })
+    }
+
+    pub fn cloud_asset(&self, provider: &str, task: &str) -> CoreResult<Option<Asset>> {
+        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        match cloud_asset_id(&conn, provider, task)? {
+            Some(id) => Self::read_asset(&conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn attach_cloud_export(
+        &self,
+        job: &str,
+        asset_id: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> CoreResult<()> {
+        let hash = digest(bytes);
+        let path = self.artifact_path_for_hash(&hash);
+        self.write_content_addressed(&path, bytes)?;
+        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if job_state_from_transaction(&tx, job)? != JobState::Running {
+            return Err(CoreError::Cancelled);
+        }
+        let asset = Self::read_asset(&tx, asset_id)?
+            .ok_or_else(|| CoreError::NotFound("The original model is missing.".into()))?;
+        if !asset.artifacts.iter().any(|a| a.kind == "cloud_export") {
+            tx.execute("INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
+              VALUES (?1,?2,'cloud_export',?3,?4,?5,?6,?7)", params![format!("artifact_{}",Uuid::new_v4().simple()),asset_id,hash,bytes.len() as i64,mime,path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(),timestamp()?])?;
+            tx.execute("UPDATE assets SET metadata_json=json_set(metadata_json,'$.cloud_conversion_task_id',
+                (SELECT json_extract(parameters_json,'$.cloud_conversion_task_id') FROM jobs WHERE id=?2)) WHERE id=?1",params![asset_id,job])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn add_artifact(
@@ -1654,6 +1725,13 @@ fn verify_existing_content_addressed(
         )));
     }
     Ok(())
+}
+
+fn cloud_asset_id(conn: &Connection, provider: &str, task: &str) -> CoreResult<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT id FROM assets WHERE id=model_id AND json_extract(metadata_json,'$.provider')=?1
+        AND json_extract(metadata_json,'$.cloud_task_id')=?2 LIMIT 1",
+        params![provider, task], |row| row.get(0)).optional()?)
 }
 
 fn migrate_model_versions(transaction: &Transaction<'_>) -> CoreResult<()> {
