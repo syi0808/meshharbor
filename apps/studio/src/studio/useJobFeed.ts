@@ -17,6 +17,7 @@ type JobFeedOptions = {
 
 export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAsset, operationLabel }: JobFeedOptions) {
   const [jobSnapshot, setJobSnapshot] = useState<Job[]>([]);
+  const [historyPage, setHistoryPage] = useState<Job[]>([]);
   const observedJobStates = useRef(new Map<string, Job['state']>());
   const localGenerations = useRef(new Set<string>());
   const [jobFeedLoaded, setJobFeedLoaded] = useState(false);
@@ -83,6 +84,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
   }, []);
 
   const seedJobFeed = useCallback((jobs: Job[]) => {
+    setHistoryPage(jobs.filter(saved => !isActiveJob(saved)));
     observedJobResults.current = new Set(jobs.flatMap(saved => savedJobAssetId(saved) ? [saved.id] : []));
     setJobSnapshot(current => mergeJobRecords(jobs, current.filter(saved =>
       localGenerations.current.has(saved.id) || saved.id === pendingSelectionRef.current?.id)));
@@ -119,6 +121,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
     if (jobFeedInFlight.current) return jobFeedInFlight.current;
     const requestId = recentJobsRequestGuard.current.begin();
     const request = api.jobs(JOB_PAGE_SIZE, { includeActive: true }).then(async jobs => {
+      const page = jobs.filter(saved => !isActiveJob(saved));
       const known = new Set(jobs.map(saved => saved.id));
       const tracked = new Set(localGenerations.current);
       if (isActiveJob(pendingSelectionRef.current)) tracked.add(pendingSelectionRef.current.id);
@@ -128,6 +131,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
         jobs = [...jobs, ...fetched.filter((saved): saved is Job => saved !== null)];
       }
       if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
+      setHistoryPage(page);
       setJobSnapshot(current => {
         const retained = new Set(jobs.map(saved => saved.id));
         return mergeJobRecords(jobs, current.filter(saved => retained.has(saved.id) || tracked.has(saved.id)
@@ -191,7 +195,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
   }, [connected, refreshRecentJobs]);
 
   return {
-    recentJobs, historyJobs, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
+    recentJobs, historyJobs, historyPage, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
     invalidateFeed, seedJobFeed, refreshRecentJobs,
   };

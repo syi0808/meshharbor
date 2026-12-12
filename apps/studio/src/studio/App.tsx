@@ -261,7 +261,7 @@ export function App() {
     setAssets(current => mergeCachedAssets([asset], current));
   }, [publishInventoryAsset]);
   const {
-    recentJobs, historyJobs, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
+    recentJobs, historyJobs, historyPage, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
     invalidateFeed, seedJobFeed, refreshRecentJobs,
   } = useJobFeed({
@@ -1682,7 +1682,7 @@ export function App() {
           <input ref={inventoryInputRef} className="sr-only" aria-label="Choose image files" tabIndex={-1} type="file" multiple accept=".png,.jpg,.jpeg,image/png,image/jpeg" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
             <WorkbenchLayout state={settingsSection && sidebar.narrow ? { ...sidebar, open: false } : sidebar} inspector={toolInspector} tools={toolRail}
               content={sidebar.panel === 'jobs' ?
-                <JobsPanel api={api} jobs={historyJobs} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
+                <JobsPanel api={api} jobs={historyJobs} historyPage={historyPage} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
                   connection={connection} loaded={jobFeedLoaded} resultBlocked={isRunning} retryBlocked={busy || isRunning}
                   operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect(true)}
                   onStop={requestStop} onDetails={showJobDetails}
