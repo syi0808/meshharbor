@@ -18,10 +18,9 @@ use serde_json::{Value, json};
 use utoipa_swagger_ui::Config;
 
 use crate::{
-    ApiErrorBody, AppState, AssetPageQuery, CancelJobQuery, EnvironmentSetupConfirmation,
-    GenerationQueueSwap, HuggingFaceConnectionRequest, JobHistoryQuery, ModelPageQuery,
-    ModelVersionsQuery, RestoreModelVersion, RuntimeRemovalConfirmation, UploadQuery, actions,
-    asset_export, blender_bridge, browser_login, cloud_generation,
+    ApiErrorBody, AppState, CancelJobQuery, EnvironmentSetupConfirmation, GenerationQueueSwap,
+    HuggingFaceConnectionRequest, JobHistoryQuery, RuntimeRemovalConfirmation, actions,
+    asset_export, blender_bridge, browser_login, cloud_generation, library,
 };
 
 const SPEC_PATH: &str = "/openapi.json";
@@ -184,10 +183,22 @@ fn document() -> Value {
         "Install the verified QuadriFlow sidecar",
         200,
     );
+    api.get::<meshharbor_core::LibraryStatus>(
+        "/library",
+        "Get stored file usage and page through Trash",
+    )
+    .query::<library::TrashQuery>();
+    api.json::<Asset>(
+        "put",
+        "/library/{asset_id}",
+        "Rename a model, move an item to Trash or restore it",
+        200,
+    )
+    .body::<meshharbor_core::LibraryAction>();
     api.get::<AssetPage>("/assets", "Page through imported assets and mesh versions")
-        .query::<AssetPageQuery>();
+        .query::<library::AssetPageQuery>();
     api.post::<Asset>("/assets", "Import raw PNG, JPEG, or GLB bytes", 200)
-        .query::<UploadQuery>()
+        .query::<library::UploadQuery>()
         .request_content(binary_content(&[
             "application/octet-stream",
             "image/png",
@@ -198,7 +209,7 @@ fn document() -> Value {
         "/models",
         "Page through the current version of each 3D model",
     )
-    .query::<ModelPageQuery>();
+    .query::<library::ModelPageQuery>();
     api.get::<Asset>("/assets/{asset_id}", "Get an asset");
     api.add(
         "post",
@@ -260,14 +271,14 @@ fn document() -> Value {
     )
     .body::<QuadRetopologyOptions>();
     api.get::<ModelVersionPage>("/models/{model_id}/versions", "Page through model versions")
-        .query::<ModelVersionsQuery>();
+        .query::<library::ModelVersionsQuery>();
     api.json::<Asset>(
         "put",
         "/models/{model_id}/current",
         "Restore a model version",
         200,
     )
-    .body::<RestoreModelVersion>();
+    .body::<library::RestoreModelVersion>();
     api.add(
         "get",
         "/artifacts/{artifact_id}",

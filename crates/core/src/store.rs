@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 use crate::{AssetDescriptor, inspect_asset};
 
+mod library;
+pub use library::{LibraryAction, LibraryStatus};
+
 const MAX_STORED_ARTIFACT_BYTES: u64 = crate::MAX_ASSET_BYTES as u64;
 
 #[derive(Debug, Error)]
@@ -88,6 +91,8 @@ pub struct Asset {
     pub metadata: Value,
     pub created_at: String,
     pub artifacts: Vec<Artifact>,
+    #[serde(default)]
+    pub trashed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +342,12 @@ impl Store {
              END;",
         )?;
         migrate_model_versions(&migration)?;
+        migration.execute_batch(
+            "CREATE TABLE IF NOT EXISTS library_items (
+            root_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE RESTRICT,
+            label TEXT, trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))
+        );",
+        )?;
         migration.commit()?;
         Ok(Self {
             root,
@@ -750,10 +761,11 @@ impl Store {
             .query_row(
                 "SELECT version.id,version.name,version.kind,version.mime_type,version.sha256,version.byte_size,
                         version.source_asset_id,version.metadata_json,version.created_at,
-                        root.id,root.name,
+                        root.id,COALESCE(item.label,root.name),
                         root.source_asset_id IS NOT NULL OR json_extract(root.metadata_json,'$.origin') IS 'generated',
-                        head.current_asset_id,version.model_version
+                        head.current_asset_id,version.model_version,COALESCE(item.trashed,0)
                  FROM assets AS version LEFT JOIN assets AS root ON root.id=version.model_id
+                 LEFT JOIN library_items AS item ON item.root_id=COALESCE(version.model_id,version.id)
                  LEFT JOIN model_heads AS head ON head.model_id=root.id WHERE version.id=?1",
                 [id],
                 |row| {
@@ -772,6 +784,7 @@ impl Store {
                         row.get::<_, bool>(11)?,
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, Option<i64>>(13)?,
+                        row.get::<_,bool>(14)?,
                     ))
                 },
             )
@@ -791,6 +804,7 @@ impl Store {
             model_generated,
             current_asset_id,
             model_version,
+            trashed,
         )) = row
         else {
             return Ok(None);
@@ -820,6 +834,7 @@ impl Store {
             metadata: serde_json::from_str(&metadata_json)?,
             created_at,
             artifacts,
+            trashed,
             model_version: model_version.map(|number| number as u64),
             model: match (model_id, model_name, current_asset_id) {
                 (Some(id), Some(name), Some(current_asset_id)) => Some(ModelIdentity {
@@ -837,7 +852,7 @@ impl Store {
         let ids = {
             let conn = self.connection.lock().expect("SQLite mutex poisoned");
             let mut statement =
-                conn.prepare("SELECT id FROM assets ORDER BY created_at DESC,id LIMIT ?1")?;
+                conn.prepare("SELECT id FROM assets WHERE COALESCE(model_id,id) NOT IN (SELECT root_id FROM library_items WHERE trashed=1) ORDER BY created_at DESC,id LIMIT ?1")?;
             let rows =
                 statement.query_map([limit.clamp(1, 200) as i64], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -927,7 +942,9 @@ impl Store {
             let mut statement = transaction.prepare(
                 "SELECT id, COALESCE(model_heads.current_asset_id, id) FROM assets
                  LEFT JOIN model_heads ON ?7 AND model_heads.model_id=assets.id
-                 WHERE (?1 IS NULL OR name LIKE ?1 ESCAPE '\\')
+                 LEFT JOIN library_items AS item ON item.root_id=COALESCE(assets.model_id,assets.id)
+                 WHERE COALESCE(item.trashed,0)=0
+                   AND (?1 IS NULL OR (CASE WHEN ?7 THEN COALESCE(item.label,name) ELSE name END) LIKE ?1 ESCAPE '\\')
                    AND (?2 IS NULL OR kind = ?2)
                    AND (NOT ?7 OR assets.model_id=assets.id)
                    AND (?3 IS NULL OR ?3 = (
@@ -1860,7 +1877,7 @@ mod tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir() -> PathBuf {
+    pub(super) fn temp_dir() -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("meshharbor-core-{}-{n}", std::process::id()))
     }
