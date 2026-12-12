@@ -1911,6 +1911,20 @@ fn finish_job(
     }
 }
 
+// A successful local asset worker already committed its job and result with
+// the asset. Only errors (including panics) need a separate terminal write.
+fn finish_asset_worker(
+    core: &OperationCore,
+    job_id: &str,
+    result: Result<Result<(), CoreError>, task::JoinError>,
+) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => finish_job(core, job_id, Ok(Err(error))),
+        Err(error) => finish_job(core, job_id, Err(error)),
+    }
+}
+
 async fn start_simplify_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
@@ -1934,16 +1948,16 @@ async fn start_simplify_job(
         let worker_core = core.clone();
         let worker_job_id = job_id.clone();
         let result = task::spawn_blocking(move || {
-            let result = worker_core.simplify_asset_for_job(
+            worker_core.simplify_asset_for_job(
                 &worker_asset_id,
                 target_triangles,
                 max_error,
                 &worker_job_id,
             )?;
-            Ok(json!({"asset_id": result.asset.id, "report": result.report}))
+            Ok(())
         })
         .await;
-        finish_job(&core, &job_id, result);
+        finish_asset_worker(&core, &job_id, result);
         drop(permit);
     });
     Ok(job)
@@ -1973,16 +1987,16 @@ async fn start_mesh_operation_job(
             let _runtime_lock = (worker_operation == meshharbor_core::LATO2_OPERATION)
                 .then(|| acquire_generation_runtime_lock(worker_core.store().root()))
                 .transpose()?;
-            let result = worker_core.process_mesh_asset_for_job(
+            worker_core.process_mesh_asset_for_job(
                 &worker_asset_id,
                 &worker_operation,
                 worker_parameters,
                 &worker_job_id,
             )?;
-            Ok(json!({"asset_id": result.asset.id, "report": result.report}))
+            Ok(())
         })
         .await;
-        finish_job(&core, &job_id, result);
+        finish_asset_worker(&core, &job_id, result);
         drop(permit);
     });
     Ok(job)
@@ -2050,29 +2064,11 @@ async fn start_generation_job(
                 .store()
                 .update_running_job_stage(&worker_job_id, "check_runtime")?;
             let _runtime_lock = acquire_generation_runtime_lock(&worker_data_dir)?;
-            let result = worker_core.generate_model_for_job(&input, options, &worker_job_id)?;
-            let mut payload = json!({
-                "asset_id": result.asset.id,
-                "backend_id": result.backend_id,
-                "seed": result.seed,
-                "elapsed_ms": result.elapsed_ms,
-            });
-            if let Some(target) = result.target_faces {
-                payload["target_faces"] = json!(target);
-            }
-            if let Some(target) = result.target_vertices {
-                payload["target_vertices"] = json!(target);
-            }
-            if let Some(resolution) = result.resolution {
-                payload["resolution"] = json!(resolution);
-            }
-            if let Some(size) = result.texture_size {
-                payload["texture_size"] = json!(size);
-            }
-            Ok(payload)
+            worker_core.generate_model_for_job(&input, options, &worker_job_id)?;
+            Ok(())
         })
         .await;
-        finish_job(&core, &job_id, result);
+        finish_asset_worker(&core, &job_id, result);
         drop(permit);
     });
     Ok(job)

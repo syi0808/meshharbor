@@ -56,7 +56,6 @@ impl OperationCore {
         execution.stage("process_mesh")?;
         let (output, report) = simplify_glb(&bytes, target_triangles, max_error)?;
         let report_value = serde_json::to_value(&report)?;
-        execution.begin_commit()?;
         let asset = self.store.save_mesh_version(
             &source,
             "simplified",
@@ -66,6 +65,7 @@ impl OperationCore {
                 "simplification": report_value,
             }),
             &[],
+            execution.begin_asset_commit(json!({"report": report_value}))?,
         )?;
         Ok(SimplificationResult { asset, report })
     }
@@ -204,7 +204,6 @@ impl OperationCore {
                     execution,
                 )?;
                 let report_value = serde_json::to_value(&report)?;
-                execution.begin_commit()?;
                 let asset = self.store.save_mesh_version(
                     &source,
                     "quad-retopologized",
@@ -215,6 +214,7 @@ impl OperationCore {
                         "quad_topology_artifact": true,
                     }),
                     &[("quad_topology", "model/obj", &quad_obj)],
+                    execution.begin_asset_commit(json!({"report": report_value}))?,
                 )?;
                 return Ok(MeshOperationResult {
                     asset,
@@ -247,7 +247,6 @@ impl OperationCore {
                 ("atlas-unwrapped", output, serde_json::to_value(report)?)
             }
         };
-        execution.begin_commit()?;
         let asset = self.store.save_mesh_version(
             &source,
             suffix,
@@ -257,6 +256,7 @@ impl OperationCore {
                 "report": report.clone(),
             }),
             &[],
+            execution.begin_asset_commit(json!({"report": report}))?,
         )?;
         Ok(MeshOperationResult { asset, report })
     }

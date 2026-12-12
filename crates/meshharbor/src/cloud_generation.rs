@@ -411,22 +411,44 @@ impl CloudClient {
         })
     }
 
-    async fn json(&self, mut response: Response) -> CoreResult<Value> {
+    async fn json(&self, response: Response) -> CoreResult<Value> {
+        self.decode_response(response, false).await
+    }
+
+    fn unknown_submission(&self) -> CoreError {
+        self.provider.error(
+            "Submission outcome is unknown. Check your provider dashboard before trying again.",
+        )
+    }
+
+    async fn decode_response(&self, mut response: Response, submission: bool) -> CoreResult<Value> {
+        // A successful HTTP status followed by a lost/malformed body may
+        // already represent a paid task. Preserve explicit provider rejections.
+        let unreadable = |error| {
+            if submission {
+                self.unknown_submission()
+            } else {
+                error
+            }
+        };
         // Meshy includes the submitted input in its task object, including our image data URI.
         let limit = match self.provider {
             Provider::Tripo => MAX_API_BYTES,
             Provider::Meshy => MAX_API_BYTES + MAX_IMAGE_BYTES.div_ceil(3) * 4,
         };
-        let bytes = self.read_response(&mut response, limit).await?;
+        let bytes = self
+            .read_response(&mut response, limit)
+            .await
+            .map_err(unreadable)?;
         let payload: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| self.provider.error("Unexpected API response."))?;
+            .map_err(|_| unreadable(self.provider.error("Unexpected API response.")))?;
         if self.provider == Provider::Tripo {
             return match payload["code"].as_i64() {
                 Some(0) => Ok(payload["data"].clone()),
                 Some(code) => Err(self.provider.error(&format!(
                     "API error {code}. Check your account or the provider dashboard."
                 ))),
-                None => Err(self.provider.error("Unexpected API response.")),
+                None => Err(unreadable(self.provider.error("Unexpected API response."))),
             };
         }
         Ok(payload)
@@ -549,11 +571,7 @@ impl CloudClient {
     ) -> CoreResult<(String, Option<Duration>)> {
         let request = self.request(reqwest::Method::POST, path).json(body);
         // An ambiguous submission is never repeated: the provider may already have accepted it.
-        let unknown = || {
-            self.provider.error(
-                "Submission outcome is unknown. Check your provider dashboard before trying again.",
-            )
-        };
+        let unknown = || self.unknown_submission();
         let response = request.send().await.map_err(|_| unknown())?;
         if response.status().is_server_error() || response.status() == StatusCode::REQUEST_TIMEOUT {
             return Err(unknown());
@@ -562,7 +580,7 @@ impl CloudClient {
             return Err(self.status_error(response.status()));
         }
         let first_poll_delay = retry_after(&response);
-        let payload = self.json(response).await?;
+        let payload = self.decode_response(response, true).await?;
         let field = if self.provider == Provider::Tripo {
             "task_id"
         } else {
@@ -906,6 +924,28 @@ mod tests {
     const FBX: &[u8] = b"; FBX 7.4.0 project file\nFBXHeaderExtension: {\n\tFBXVersion: 7400\n}\n";
     const OBJ: &[u8] = b"mtllib signed.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
     const MTL: &[u8] = b"newmtl material\nmap_Kd texture_0.png\n";
+
+    #[tokio::test]
+    async fn unreadable_paid_response_is_ambiguous_but_explicit_rejection_is_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = CloudClient::new(Provider::Tripo, api_key(KEY).unwrap()).unwrap();
+        client.base = format!("http://{}", listener.local_addr().unwrap());
+        let server = Router::new()
+            .route("/bad", axum::routing::post(|| async { "{" }))
+            .route(
+                "/reject",
+                axum::routing::post(|| async { Json(json!({"code":1001})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        for (path, expected) in [
+            ("/bad", "outcome is unknown"),
+            ("/reject", "API error 1001"),
+        ] {
+            let err = client.submit_task(path, &Options::new()).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        server.abort();
+    }
 
     #[derive(Clone)]
     struct MockProvider {

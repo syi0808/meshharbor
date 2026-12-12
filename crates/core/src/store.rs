@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{AssetDescriptor, inspect_asset};
+use crate::{AssetDescriptor, inspect_asset, job_execution::AssetJob};
 
 mod library;
 mod schema;
@@ -231,6 +231,13 @@ enum SavedName<'a> {
     Version { suffix: &'a str },
 }
 
+#[derive(Default)]
+struct SaveExtras<'a> {
+    artifacts: &'a [(&'a str, &'a str, &'a [u8])],
+    views: Option<&'a crate::PosedGenerationInput>,
+    job: Option<AssetJob<'a>>,
+}
+
 pub struct Store {
     root: PathBuf,
     artifact_root: PathBuf,
@@ -298,6 +305,7 @@ impl Store {
         source_asset_id: Option<&str>,
         views: Option<&crate::PosedGenerationInput>,
         mut metadata: Value,
+        job: Option<AssetJob<'_>>,
     ) -> CoreResult<Asset> {
         if bytes.is_empty() {
             return Err(CoreError::InvalidInput("Asset file is empty.".into()));
@@ -312,8 +320,11 @@ impl Store {
             source_asset_id,
             "derived",
             metadata,
-            &[],
-            views,
+            SaveExtras {
+                views,
+                job,
+                ..Default::default()
+            },
         )
     }
 
@@ -337,8 +348,7 @@ impl Store {
             source_asset_id,
             "derived",
             metadata,
-            &[],
-            None,
+            SaveExtras::default(),
         )
     }
 
@@ -403,8 +413,10 @@ impl Store {
             source_asset_id,
             artifact_kind,
             extra_metadata,
-            additional_artifacts,
-            None,
+            SaveExtras {
+                artifacts: additional_artifacts,
+                ..Default::default()
+            },
         )
     }
 
@@ -415,6 +427,7 @@ impl Store {
         bytes: &[u8],
         metadata: Value,
         artifacts: &[(&str, &str, &[u8])],
+        job: Option<AssetJob<'_>>,
     ) -> CoreResult<Asset> {
         let descriptor = inspect_asset("result.glb", bytes)?;
         self.save_asset(
@@ -422,8 +435,11 @@ impl Store {
             Some(&source.id),
             "derived",
             metadata,
-            artifacts,
-            None,
+            SaveExtras {
+                artifacts,
+                job,
+                ..Default::default()
+            },
         )
     }
 
@@ -433,8 +449,11 @@ impl Store {
         source_asset_id: Option<&str>,
         artifact_kind: &str,
         extra_metadata: Value,
-        additional_artifacts: &[(&str, &str, &[u8])],
-        views: Option<&crate::PosedGenerationInput>,
+        SaveExtras {
+            artifacts: additional_artifacts,
+            views,
+            job,
+        }: SaveExtras<'_>,
     ) -> CoreResult<Asset> {
         let mut metadata = descriptor.metadata;
         if let (Some(base), Some(extra)) = (metadata.as_object_mut(), extra_metadata.as_object()) {
@@ -624,6 +643,21 @@ impl Store {
                 )?;
             }
         }
+        if let Some(AssetJob { id, mut result }) = job {
+            result["asset_id"] = Value::String(asset_id.clone());
+            // Do this before publication: a rejected transition must not leave
+            // a new file, model version, head pointer or successful job behind.
+            let changed = transaction.execute(
+                "UPDATE jobs SET state='succeeded',progress=100,result_json=?2,error_json=NULL,updated_at=?3
+                 WHERE id=?1 AND state='validating'",
+                params![id, serde_json::to_string(&result)?, timestamp()?],
+            )?;
+            if changed != 1 {
+                return Err(CoreError::Conflict(
+                    "Asset job is no longer committing.".into(),
+                ));
+            }
+        }
         for file in staged {
             file.publish()?;
         }
@@ -651,7 +685,7 @@ impl Store {
     ) -> CoreResult<()> {
         let hash = digest(bytes);
         let path = self.artifact_path_for_hash(&hash);
-        self.write_content_addressed(&path, bytes)?;
+        let staged = StagedArtifact::prepare(&path, bytes)?;
         let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if job_state_from_transaction(&tx, job)? != JobState::Running {
@@ -664,6 +698,7 @@ impl Store {
               VALUES (?1,?2,'cloud_export',?3,?4,?5,?6,?7)", params![format!("artifact_{}",Uuid::new_v4().simple()),asset_id,hash,bytes.len() as i64,mime,path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(),timestamp()?])?;
             tx.execute("UPDATE assets SET metadata_json=json_set(metadata_json,'$.cloud_conversion_task_id',
                 (SELECT json_extract(parameters_json,'$.cloud_conversion_task_id') FROM jobs WHERE id=?2)) WHERE id=?1",params![asset_id,job])?;
+            staged.publish()?;
         }
         tx.commit()?;
         Ok(())
@@ -1897,6 +1932,101 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_or_duplicate_cloud_exports_do_not_publish_unused_files() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let asset = store.import_asset("mesh.glb", &mesh).unwrap();
+        let job = store
+            .create_running_job("model.generate", None, &json!({}))
+            .unwrap();
+        let attach = |bytes| store.attach_cloud_export(&job.id, &asset.id, "model/obj", bytes);
+        attach(b"wanted").unwrap();
+        attach(b"duplicate").unwrap();
+        store.request_job_cancellation(&job.id, false).unwrap();
+        assert!(matches!(attach(b"cancelled"), Err(CoreError::Cancelled)));
+        assert!(store.artifact_path_for_hash(&digest(b"wanted")).exists());
+        assert!(!store.artifact_path_for_hash(&digest(b"duplicate")).exists());
+        assert!(!store.artifact_path_for_hash(&digest(b"cancelled")).exists());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn asset_and_job_outcomes_survive_restart_as_a_unit() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let job = store
+            .create_running_job("model.generate", None, &json!({}))
+            .unwrap();
+        let execution = crate::job_execution::JobExecution::for_job(&store, &job.id);
+        let save = |job| {
+            store.import_generated_asset(
+                (
+                    "generated.glb",
+                    &mesh,
+                    inspect_asset("generated.glb", &mesh).unwrap(),
+                ),
+                None,
+                None,
+                json!({}),
+                Some(job),
+            )
+        };
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_finalization BEFORE UPDATE OF state ON jobs
+             WHEN NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,'write error'); END;",
+            )
+            .unwrap();
+        assert!(save(execution.begin_asset_commit(json!({})).unwrap().unwrap()).is_err());
+        assert!(store.list_assets(10).unwrap().is_empty());
+        assert!(!store.artifact_path_for_hash(&digest(&mesh)).exists());
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_finalization")
+            .unwrap();
+        store
+            .finish_job(&job.id, Err(CoreError::Conflict("write error".into())))
+            .unwrap();
+
+        let retry = store
+            .create_running_job("model.generate", None, &json!({}))
+            .unwrap();
+        let execution = crate::job_execution::JobExecution::for_job(&store, &retry.id);
+        let asset = save(
+            execution
+                .begin_asset_commit(json!({"seed":42}))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        // No separate finish_job() call before reopening the database.
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        assert!(store.recover_interrupted_jobs().unwrap().is_empty());
+        let saved = store.get_job(&retry.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Succeeded);
+        assert_eq!(saved.result, Some(json!({"seed":42,"asset_id":asset.id})));
+        assert_eq!(store.list_assets(10).unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn generated_models_without_source_assets_have_their_own_lineage_and_filter() {
         let dir = temp_dir();
         let store = Store::open(&dir).unwrap();
@@ -1919,6 +2049,7 @@ mod tests {
                 None,
                 None,
                 json!({"input_mode": "text"}),
+                None,
             )
             .unwrap();
         assert!(generated.source_asset_id.is_none());
@@ -2027,6 +2158,7 @@ mod tests {
                 &mesh,
                 json!({}),
                 &[("preview", "image/png", &png)],
+                None,
             )
             .unwrap();
         let next = store.import_asset("next.glb", &mesh).unwrap();
