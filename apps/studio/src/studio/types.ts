@@ -164,7 +164,7 @@ export interface CloudModel {
 export interface RuntimeInfo {
   status: string;
   platform: string;
-  environment: { ready: boolean; python_versions: string[]; uv_found?: boolean; python_versions_found?: string[] };
+  environment: { detecting?: boolean; ready: boolean; python_versions: string[]; uv_found?: boolean; python_versions_found?: string[] };
   operations: string[];
   cloud_models?: CloudModel[];
   model_catalog: Array<{ id: string; title: string; status: string; backend_ids: string[]; category?: 'generation' | 'repart'; output?: 'textured_glb' | 'geometry_glb' }>;

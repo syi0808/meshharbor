@@ -11,10 +11,11 @@ import { HelpTip } from './HelpTip';
 import { notify } from './notify';
 import type { Asset, ModelVersion, ModelVersionPage } from './types';
 
-export function ModelVersionHistory({ api, model, viewingId, disabled, operationLabel, onView }: {
+export function ModelVersionHistory({ api, model, viewingId, readOnly, disabled, operationLabel, onView }: {
   api: MeshHarborApi;
   model: NonNullable<Asset['model']>;
   viewingId: string;
+  readOnly: boolean;
   disabled: boolean;
   operationLabel: (operation: string) => string;
   onView: (asset: Asset) => void;
@@ -58,7 +59,7 @@ export function ModelVersionHistory({ api, model, viewingId, disabled, operation
   }
 
   async function viewVersion(version: ModelVersion, restore: boolean) {
-    if (working || disabled) return;
+    if (working || disabled || (restore && readOnly)) return;
     setWorking(true);
     try {
       const asset = restore ? await api.restoreModelVersion(model.id, version.asset_id) : await api.derivedAsset(version.asset_id);
@@ -114,7 +115,7 @@ export function ModelVersionHistory({ api, model, viewingId, disabled, operation
                   <ItemActions className="flex-wrap">
                     <Button variant="ghost" size="sm" disabled={working || disabled || viewing}
                       onClick={() => void viewVersion(version, false)} aria-label={`Preview version ${version.number}`}>Preview</Button>
-                    {!current && <Button variant="outline" size="sm" disabled={working || disabled}
+                    {!readOnly && !current && <Button variant="outline" size="sm" disabled={working || disabled}
                       onClick={() => void viewVersion(version, true)} aria-label={`Restore version ${version.number}`}>Restore</Button>}
                   </ItemActions>
                 </Item>;

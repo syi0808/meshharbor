@@ -15,7 +15,6 @@ import {
   isGenerationOperation,
   jobReportMatchesAsset,
   jobResultCardModel,
-  jobPollRetryDelay,
   LatestRequestGuard,
   preferTrackedTerminalJob,
   shouldDeferTrackedJobCompletion,
@@ -70,6 +69,7 @@ import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type Setting
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useEngineResource } from './useEngineResource';
+import { useTrackedJob } from './useTrackedJob';
 import { useJobFeed } from './useJobFeed';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
@@ -183,6 +183,16 @@ export function App() {
   const operationStatus = useEngineResource(connection === 'connected', useCallback(() => api.operations(), [api]));
   const { value: runtime, refresh: refreshRuntime } = runtimeStatus;
   const { value: catalog, refresh: refreshOperations } = operationStatus;
+  const detectingTools = runtime?.environment?.detecting === true;
+  const wasDetecting = useRef(false);
+  useEffect(() => {
+    if (wasDetecting.current && runtime && !detectingTools) void refreshOperations();
+    wasDetecting.current = detectingTools;
+    if (!detectingTools || connection !== 'connected') return;
+    const timer = window.setTimeout(() => void refreshRuntime(), 1000);
+    return () => window.clearTimeout(timer);
+  }, [connection, detectingTools, refreshOperations, refreshRuntime, runtime]);
+
   const operations = catalog ?? [];
   const [assets, setAssets] = useState<Asset[]>([]);
   const [inventoryAssets, setInventoryAssets] = useState<Asset[]>([]);
@@ -318,7 +328,8 @@ export function App() {
   const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
   const compressedMesh = hasSelectedMesh && (selectedAsset.metadata.compressed === true || selectedAsset.metadata.operation === 'mesh.compress');
   const animatedMesh = hasSelectedMesh && selectedAsset.metadata.has_animations === true;
-  const editableMesh = hasSelectedMesh && !compressedMesh && !animatedMesh;
+  const deformableMesh = hasSelectedMesh && (selectedAsset.metadata.has_skins === true || selectedAsset.metadata.has_morph_targets === true);
+  const editableMesh = hasSelectedMesh && !selectedAsset.trashed && !compressedMesh && !animatedMesh && !deformableMesh;
   const isFbx = selectedAsset?.mime_type === 'application/vnd.autodesk.fbx';
   const quadriflowBackend = runtime?.quadriflow_backend;
   const [installingBackend, setInstallingBackend] = useState(false);
@@ -488,7 +499,10 @@ export function App() {
     setComparisonLoadingSide(null);
     setReportJob(null);
     try {
-      const response = await api.job(jobId);
+      // Terminal records in the feed are final. The asset read below
+      // still checks the current library state, including Trash.
+      const saved = recentJobs.find(record => record.id === jobId);
+      const response = saved && !isActiveJob(saved) ? saved : await api.job(jobId);
       if (!historySelectionGuard.current.isCurrent(requestId)) return;
       if (shouldDeferTrackedJobCompletion(jobRef.current, response)) {
         invalidateFeed();
@@ -715,114 +729,10 @@ export function App() {
     return () => controller.abort();
   }, [api, job, markJobResult, receiveJobAsset, selectAssetId]);
 
-  useEffect(() => {
-    if (!job || !['queued', 'running', 'validating', 'cancelling'].includes(job.state)) return;
-    let stopped = false;
-    let timer = 0;
-    let consecutiveFailures = 0;
-    const poll = async () => {
-      try {
-        const latest = await api.job(job.id);
-        if (stopped || jobRef.current?.id !== job.id || !isActiveJob(jobRef.current)) return;
-        if (jobRef.current.state === 'cancelling' && isActiveJob(latest) && latest.state !== 'cancelling') {
-          timer = window.setTimeout(poll, 700);
-          return;
-        }
-        consecutiveFailures = 0;
-        if (latest.state === 'running' && jobRef.current.state === 'queued') {
-          notify('info', `${studioOperationLabel(latest.operation)} started.`);
-        }
-        setJob(latest);
-        if (!isActiveJob(latest) && latest.operation.startsWith('runtime.')) {
-          void refreshRuntime();
-          void refreshOperations();
-        }
-        if (latest.state === 'succeeded') {
-          if (latest.operation.startsWith('runtime.')) {
-            setReportJob(null);
-            notify('success', latest.operation === 'runtime.models.install'
-              ? (latest.parameters?.backend_id?.startsWith('geosam2-')
-                ? 'GeoSAM2 backend and weights installed for the command-line prototype.'
-                : 'Model installed and ready for offline generation.')
-              : latest.operation === 'runtime.environment.setup'
-              ? 'Shared environment is ready. Sign in to Hugging Face in Connections to install models.'
-              : latest.operation === 'runtime.pixal3d.setup'
-              ? 'The isolated Python environment is ready. Connect Hugging Face in Settings before downloading model files.'
-              : latest.operation === 'runtime.pixal3d.install_models'
-                ? 'Pinned model files are ready. MeshHarbor completed the one-time NAF conversion in an isolated tool environment.'
-                : latest.operation === 'runtime.pixal3d.cuda_setup'
-                  ? 'The isolated CUDA environment and GPU preflight are ready. Connect Hugging Face in Settings before downloading model files.'
-                  : latest.operation === 'runtime.pixal3d.cuda_install_multiview'
-                    ? 'Pixal3D multiview weights are ready.'
-                  : latest.operation === 'runtime.pixal3d.cuda_install_models'
-                    ? 'Pinned CUDA model files are ready. Generation can now run offline on this NVIDIA host.'
-                    : 'The NAF checkpoint is converted and the Pixal3D runtime is ready.');
-            return;
-          }
-          const resultReport = latest.result?.report ?? {};
-          if (latest.operation === 'mesh.cleanup') {
-            const removed = Math.max(
-              0,
-              Number(resultReport.triangles_before ?? 0) - Number(resultReport.triangles_after ?? 0),
-            );
-            const simplified = Number(resultReport.simplified_triangles_removed ?? 0);
-            notify('success', removed > 0
-              ? `Cleanup complete. Removed ${removed.toLocaleString()} triangles (${simplified.toLocaleString()} by simplification).`
-              : 'Cleanup complete. No removable triangles were found.');
-          } else if (latest.operation === 'mesh.voxel_remesh') {
-            notify('success', 'Voxel Remesh complete. The new version contains geometry only.');
-          } else if (latest.operation === 'render.optimize') {
-            const before = Number(resultReport.vertex_cache_misses_before ?? 0);
-            const after = Number(resultReport.vertex_cache_misses_after ?? 0);
-            notify('success', `Render optimization complete. Estimated vertex-cache misses: ${before.toLocaleString()} → ${after.toLocaleString()}.`);
-          } else if (latest.operation === 'mesh.compress') {
-            const saved = Number(resultReport.bytes_saved ?? 0);
-            notify('success', `Compression complete. Saved ${formatSize(saved)}. The exported GLB requires KHR_meshopt_compression support.`);
-          } else if (latest.operation === 'mesh.retopology') {
-            const projection = resultReport.appearance_projection;
-            const coverage = projection && typeof projection === 'object'
-              ? Number((projection as Record<string, unknown>).projection_coverage)
-              : Number.NaN;
-            const projectionNotice = Number.isFinite(coverage)
-              ? ` Supported base-color and metallic-roughness maps passed ${(coverage * 100).toFixed(1)}% projection coverage in the preview.`
-              : ' No appearance maps were projected.';
-            notify('success', `Experimental retopology complete.${projectionNotice}`);
-          } else if (latest.operation === 'uv.unwrap') {
-            const width = Number(resultReport.atlas_width ?? 0);
-            const height = Number(resultReport.atlas_height ?? 0);
-            const size = width && height ? ` at ${width}×${height}px` : '';
-            notify('success', `Atlas UV unwrap and same-mesh texture rebake complete${size}.`);
-          } else {
-            notify('success', 'Mesh simplification complete. Your original file is unchanged.');
-          }
-          return;
-        }
-        if (latest.state === 'failed') {
-          notify('error', `${studioOperationLabel(latest.operation)} failed.`, latest.error?.message);
-          return;
-        }
-        if (latest.state === 'cancelled') {
-          notify('success', cancelJobNotice(latest));
-          return;
-        }
-        timer = window.setTimeout(poll, 700);
-      } catch (cause) {
-        if (!stopped) {
-          consecutiveFailures += 1;
-          const delay = jobPollRetryDelay(consecutiveFailures);
-          if (consecutiveFailures === 1) {
-            notify('warning', 'Job status unavailable. Retrying…', cause instanceof Error ? cause.message : undefined);
-          }
-          timer = window.setTimeout(poll, delay);
-        }
-      }
-    };
-    timer = window.setTimeout(poll, 300);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, [api, job?.id, job?.state, refreshOperations, refreshRuntime, setJob]);
+  useTrackedJob({
+    api, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations,
+    operationLabel: studioOperationLabel,
+  });
 
   const previewAsset = selectedAsset;
   // Keep the viewing frame while the active job temporarily hides comparison controls.
@@ -1327,8 +1237,10 @@ export function App() {
   }
 
   function inspectorBody() {
-    const needsRuntime = openInspector === 'generation' || isMeshToMesh || isRetopology;
+    const usesModelTools = openInspector === 'generation' || isMeshToMesh;
+    const needsRuntime = usesModelTools || isRetopology;
     return <>
+      {usesModelTools && detectingTools && <p role="status" className="p-4 text-xs">Checking local Python and uv tools…</p>}
       {connection === 'connected' && needsRuntime && !runtime && <div className="grid gap-2 p-4 text-xs" role="status">
         {runtimeStatus.failed ? <>
           Runtime status unavailable. Existing GLBs can still be opened and exported.
@@ -1351,6 +1263,9 @@ export function App() {
             }}>Choose a 3D model</Button>}
           {animatedMesh && <p className="text-muted-foreground" role="status">
             This GLB is animated. Import a static GLB to edit this model.
+          </p>}
+          {deformableMesh && <p className="text-muted-foreground" role="status">
+            This GLB has skins or morph targets. Import a static GLB to edit this model.
           </p>}
           {compressedMesh && <p className="text-muted-foreground" role="status">
             This GLB is compressed. Select an earlier uncompressed version in Version history or import an uncompressed GLB to edit it.
@@ -1802,6 +1717,9 @@ export function App() {
                   setInspector('generation');
                 }}><ImageSquareIcon data-icon="inline-start" aria-hidden="true" /> Use as reference</Button>}
                 </div>
+                {selectedAsset.trashed && <p role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
+                  This model is in Trash. You can preview or export it. Restore it in Inventory → Manage library to edit it.
+                </p>}
                 <div id="preview-asset" role={selectedComparisonPair ? 'tabpanel' : undefined}
                   aria-labelledby={selectedComparisonPair ? `preview-tab-${activeView}` : undefined}
                   tabIndex={selectedComparisonPair ? 0 : undefined}
@@ -1869,7 +1787,7 @@ export function App() {
               )}
                 {selectedAsset.kind === 'mesh' && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t bg-card px-3 py-2" role="group" aria-label="File actions">
                   {selectedAsset.model && <div className="mr-auto">
-                    <ModelVersionHistory key={selectedAsset.model.id} api={api} model={selectedAsset.model} viewingId={selectedAsset.id}
+                    <ModelVersionHistory key={selectedAsset.model.id} api={api} model={selectedAsset.model} viewingId={selectedAsset.id} readOnly={Boolean(selectedAsset.trashed)}
                       disabled={connection !== 'connected' || busy || comparisonLoadingSide !== null}
                       operationLabel={studioOperationLabel} onView={showModelVersion} />
                   </div>}

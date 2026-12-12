@@ -406,3 +406,68 @@ test('operation and job outages recover independently without resetting the sele
   await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle('panels.glb')).toBeVisible();
   expect(staleReads).toBe(0);
 });
+
+test('a result reopened from Trash allows preview and export but no edits until restored', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await openPanels(page, 'panels.glb');
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  const run = page.getByRole('button', { name: 'Run Cleanup' });
+  const manage = page.getByRole('button', { name: 'Manage library' });
+  const dialog = page.getByRole('dialog', { name: 'Manage library' });
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await run.click();
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+  await manage.click();
+  await dialog.getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(dialog.getByText('Trash (1)')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('button', { name: 'View result' }).click();
+  await expect(selected.getByText(/This model is in Trash/)).toBeVisible();
+  await expect(run).toBeDisabled();
+  await expect(selected.getByRole('button', { name: 'Export selected GLB' })).toBeEnabled();
+  await selected.getByRole('button', { name: 'Version history' }).click();
+  await expect(page.getByRole('button', { name: 'Preview version 1' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Restore version 1' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Inventory', exact: true }).click();
+  await manage.click();
+  await dialog.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect(dialog.getByText('Trash (0)')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(selected.getByText(/This model is in Trash/)).toHaveCount(0);
+  await expect(run).toBeEnabled();
+});
+
+test('Jobs list completes a tracked edit when the detail endpoint stays unavailable', async ({ page, studioOrigin }) => {
+  let attempts = 0;
+  let resultReads = 0;
+  await page.route('**/api/v1/jobs/job_*', route => {
+    attempts++;
+    return route.fulfill({ status: 503, json: { error: 'Detail unavailable.' } });
+  });
+  await page.route('**/api/v1/jobs?*', route => attempts ? route.continue() : route.fulfill({ json: [] }));
+  await page.goto(studioOrigin);
+  await openPanels(page, 'panels.glb');
+  await page.route('**/api/v1/assets/asset_*', route => {
+    resultReads++;
+    return route.continue();
+  });
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await page.getByRole('button', { name: 'Run Cleanup' }).click();
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+  expect(attempts).toBeGreaterThan(0);
+  await expect(page.getByRole('button', { name: 'Run Cleanup' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Manage library' })).toBeEnabled();
+  await page.waitForResponse('**/api/v1/jobs?limit=20&include_active=true');
+  expect(resultReads).toBe(1);
+
+  await page.getByRole('tab', { name: 'Original', exact: true }).click();
+  await expect(selected.getByTitle('panels.glb')).toBeVisible();
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('button', { name: 'View result' }).click();
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+});
