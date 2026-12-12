@@ -9,27 +9,32 @@ const COMPRESSION: [&str; 2] = ["KHR_meshopt_compression", "EXT_meshopt_compress
 pub fn prepare_blender_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     validate_asset_size(bytes.len())?;
     let mut glb = GlbFile::parse(&bytes)?;
-    for collection in ["buffers", "images"] {
-        for entry in array(&glb.document, collection) {
-            if entry
-                .get("uri")
-                .is_some_and(|uri| !uri.as_str().is_some_and(|uri| uri.starts_with("data:")))
-            {
-                return Err(CoreError::OperationUnavailable(
-                    "Blender transfers require embedded buffers and textures; external GLB references are not supported.".into(),
-                ));
-            }
-        }
+    if glb.has_external_resources() {
+        return Err(CoreError::OperationUnavailable(
+            "Blender transfers require embedded buffers and textures; external GLB references are not supported.".into(),
+        ));
     }
-    let compressed = array(&glb.document, "bufferViews").iter().any(|view| {
-        COMPRESSION
-            .iter()
-            .any(|name| view["extensions"].get(*name).is_some())
-    });
-    if !compressed {
+    if !has_meshopt(&glb) {
         return Ok(bytes);
     }
     drop(bytes);
+    decode_meshopt(&mut glb)?;
+    let output = glb.write()?;
+    if output.len() > MAX_ASSET_BYTES {
+        return Err(expansion_limit());
+    }
+    Ok(output)
+}
+
+pub(super) fn has_meshopt(glb: &GlbFile) -> bool {
+    array(&glb.document, "bufferViews").iter().any(|view| {
+        COMPRESSION
+            .iter()
+            .any(|name| view["extensions"].get(*name).is_some())
+    })
+}
+
+pub(super) fn decode_meshopt(glb: &mut GlbFile) -> Result<(), CoreError> {
     let buffers = array(&glb.document, "buffers");
     let binary = glb
         .binary
@@ -103,11 +108,7 @@ pub fn prepare_blender_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
         }
     }
     glb.binary = Some(decoded);
-    let output = glb.write()?;
-    if output.len() > MAX_ASSET_BYTES {
-        return Err(expansion_limit());
-    }
-    Ok(output)
+    Ok(())
 }
 
 /// Export text glTF with embedded buffers so it can be opened as a single file.

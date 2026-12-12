@@ -1,8 +1,10 @@
 use meshopt::{SimplifyOptions, SimplifyVertex, VertexDataAdapter};
 
 mod blender;
+mod generated;
 mod indices;
 pub use blender::{export_embedded_gltf, prepare_blender_glb};
+pub(crate) use generated::validate_generated_glb;
 use indices::{append_index_accessor, read_primitive_indices};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -492,6 +494,14 @@ struct GlbFile {
 }
 
 impl GlbFile {
+    fn has_external_resources(&self) -> bool {
+        array(&self.document, "buffers")
+            .iter()
+            .chain(array(&self.document, "images"))
+            .filter_map(|resource| resource.get("uri"))
+            .any(|uri| !uri.as_str().is_some_and(|s| s.starts_with("data:")))
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self, CoreError> {
         if bytes.len() < 20 || bytes.get(..4) != Some(GLB_MAGIC.as_slice()) {
             return Err(CoreError::InvalidInput(
@@ -690,7 +700,10 @@ pub(crate) fn inspect_generated_fbx(bytes: &[u8]) -> Result<AssetDescriptor, Cor
 }
 
 fn inspect_glb(bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
-    let glb = GlbFile::parse(bytes)?;
+    describe_glb(&GlbFile::parse(bytes)?)
+}
+
+fn describe_glb(glb: &GlbFile) -> Result<AssetDescriptor, CoreError> {
     let accessors = array(&glb.document, "accessors");
     let meshes = array(&glb.document, "meshes");
     let mut primitive_count = 0u64;
@@ -716,7 +729,9 @@ fn inspect_glb(bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
                             .and_then(Value::as_u64)
                     })
                     .unwrap_or(0);
-                triangles += count / 3;
+                triangles = triangles
+                    .checked_add(count / 3)
+                    .ok_or_else(|| CoreError::InvalidInput("Triangle count overflowed.".into()))?;
             }
         }
     }
@@ -3267,6 +3282,51 @@ mod tests {
                 indices
             );
         }
+    }
+
+    #[test]
+    fn generation_requires_self_contained_meshes_even_when_import_can_inspect_them() {
+        let original = tetrahedron_glb();
+        validate_generated_glb(&original).unwrap();
+        let mutations: &[fn(&mut GlbFile)] = &[
+            |glb| glb.document["buffers"][0]["uri"] = json!("model.bin"),
+            |glb| glb.document["images"] = json!([{"uri": "albedo.png"}]),
+            |glb| glb.binary = None,
+            |glb| glb.document["bufferViews"][0]["byteOffset"] = json!(u64::MAX),
+            |glb| glb.document["accessors"][0]["count"] = json!(5),
+            |glb| glb.binary.as_mut().unwrap()[48] = 4,
+            |glb| glb.binary.as_mut().unwrap()[..4].copy_from_slice(&f32::NAN.to_le_bytes()),
+            |glb| glb.document["textures"] = json!([{"source": 0}]),
+            |glb| glb.document["materials"] = json!([{"normalTexture":{"index":0}}]),
+        ];
+        for change in mutations {
+            let mut glb = GlbFile::parse(&original).unwrap();
+            change(&mut glb);
+            let bytes = glb.write().unwrap();
+            inspect_glb(&bytes).unwrap();
+            assert!(validate_generated_glb(&bytes).is_err(), "{}", glb.document);
+        }
+    }
+
+    #[test]
+    fn generation_accepts_inline_nonindexed_and_meshopt_geometry() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut glb = GlbFile::parse(&tetrahedron_glb()).unwrap();
+        glb.document["meshes"][0]["primitives"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("indices");
+        glb.document["accessors"][0]["count"] = json!(3);
+        glb.document["buffers"][0]["uri"] = json!(format!(
+            "data:application/octet-stream;base64,{}",
+            STANDARD.encode(glb.binary.take().unwrap())
+        ));
+        validate_generated_glb(&glb.write().unwrap()).unwrap();
+        let (compressed, _) = compress_mesh_glb(&grid_glb(32)).unwrap();
+        assert_eq!(
+            validate_generated_glb(&compressed).unwrap().metadata["compressed"],
+            true
+        );
     }
 
     #[test]

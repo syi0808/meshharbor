@@ -293,8 +293,7 @@ impl Store {
 
     pub(crate) fn import_generated_asset(
         &self,
-        name: &str,
-        bytes: &[u8],
+        (name, bytes, descriptor): (&str, &[u8], AssetDescriptor),
         source_asset_id: Option<&str>,
         views: Option<&crate::PosedGenerationInput>,
         mut metadata: Value,
@@ -307,7 +306,7 @@ impl Store {
             (
                 SavedName::Exact(sanitize_filename(name)?),
                 bytes,
-                inspect_asset(name, bytes)?,
+                descriptor,
             ),
             source_asset_id,
             "derived",
@@ -1911,8 +1910,11 @@ mod tests {
         let imported = store.import_asset("imported.glb", &bytes).unwrap();
         let generated = store
             .import_generated_asset(
-                "generated.glb",
-                &bytes,
+                (
+                    "generated.glb",
+                    &bytes,
+                    inspect_asset("generated.glb", &bytes).unwrap(),
+                ),
                 None,
                 None,
                 json!({"input_mode": "text"}),

@@ -469,6 +469,28 @@ fn cli_import_generate_and_export_uses_mock_runtime_without_models() {
     let result: Value = serde_json::from_slice(&generated.stdout).unwrap();
     assert_eq!(result["backend_id"], "pixal3d-mlx");
     assert_eq!(fs::read(output_glb).unwrap(), runtime.generated_glb);
+
+    // A second worker result still advertises two triangles but relies on
+    // a sibling file that will not survive the job's staging directory.
+    fs::write(
+        runtime.source_root.join("fixture.glb"),
+        triangle_glb_with_buffer_uri(Some("model.bin")),
+    )
+    .unwrap();
+    let rejected = run_cli(
+        &runtime,
+        &data_dir,
+        &["local", "generate", asset_id, "--backend-id", "pixal3d-mlx"],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("external resources"));
+    let saved = run_cli(&runtime, &data_dir, &["local", "assets"]);
+    let assets: Vec<Value> = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(
+        assets.len(),
+        2,
+        "only the image and first result should exist"
+    );
 }
 
 #[test]
@@ -1367,6 +1389,10 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn minimal_triangle_glb() -> Vec<u8> {
+    triangle_glb_with_buffer_uri(None)
+}
+
+fn triangle_glb_with_buffer_uri(uri: Option<&str>) -> Vec<u8> {
     let mut binary = Vec::new();
     for position in [
         [0.0f32, 0.0, 0.0],
@@ -1382,7 +1408,7 @@ fn minimal_triangle_glb() -> Vec<u8> {
     for index in [0u16, 2, 1, 1, 2, 3] {
         binary.extend_from_slice(&index.to_le_bytes());
     }
-    let document = json!({
+    let mut document = json!({
         "asset":{"version":"2.0"},
         "buffers":[{"byteLength":binary.len()}],
         "bufferViews":[
@@ -1395,6 +1421,9 @@ fn minimal_triangle_glb() -> Vec<u8> {
         ],
         "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]
     });
+    if let Some(uri) = uri {
+        document["buffers"][0]["uri"] = json!(uri);
+    }
     let mut json_bytes = serde_json::to_vec(&document).unwrap();
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');

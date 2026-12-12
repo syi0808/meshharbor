@@ -842,8 +842,7 @@ pub(crate) fn generate_model(
         metadata["target_vertices"] = json!(target);
     }
     let asset = core.store().import_generated_asset(
-        &output_name,
-        &output,
+        (&output_name, &output, descriptor),
         input.asset_id(),
         options.view_input.as_ref(),
         metadata,
@@ -955,20 +954,8 @@ fn read_generated_glb(
             "Generated GLB exceeds 512 MiB.".into(),
         ));
     }
-    let descriptor = validate_generated_glb(&output)?;
+    let descriptor = crate::glb::validate_generated_glb(&output)?;
     Ok((output, descriptor))
-}
-
-pub(crate) fn validate_generated_glb(output: &[u8]) -> CoreResult<crate::AssetDescriptor> {
-    let descriptor = inspect_asset("result.glb", output)?;
-    if descriptor.kind != AssetKind::Mesh
-        || descriptor.metadata["triangles"].as_u64().unwrap_or(0) == 0
-    {
-        return Err(CoreError::InvalidInput(
-            "Generation output did not validate as a triangle GLB mesh.".into(),
-        ));
-    }
-    Ok(descriptor)
 }
 
 struct WorkDir(PathBuf);
