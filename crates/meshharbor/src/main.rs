@@ -1271,16 +1271,15 @@ async fn api_health() -> Json<Value> {
 async fn api_runtime(
     State(state): State<AppState>,
     Extension(statuses): Extension<HuggingFaceStatuses>,
-) -> impl IntoResponse {
-    let mut runtime = state.core.runtime_doctor();
-    statuses.decorate(&mut runtime);
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(cloud_generation::RuntimeReport::new(
-            runtime,
-            state.core.store().root(),
-        )),
-    )
+) -> Result<impl IntoResponse, ApiError> {
+    let runtime = task::spawn_blocking(move || {
+        let mut runtime = state.core.runtime_doctor();
+        statuses.decorate(&mut runtime);
+        cloud_generation::RuntimeReport::new(runtime, state.core.store().root())
+    })
+    .await
+    .map_err(|_| CoreError::OperationUnavailable("Runtime discovery worker failed.".into()))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(runtime)))
 }
 
 async fn api_runtime_jobs(
@@ -1531,18 +1530,23 @@ async fn api_start_catalog_install(
 }
 async fn api_operations(
     State(state): State<AppState>,
-) -> Json<Vec<meshharbor_core::OperationDescriptor>> {
-    let mut operations = state.core.list_operations();
-    if let Some(generation) = operations
-        .iter_mut()
-        .find(|operation| operation.id == MODEL_GENERATION_OPERATION)
-    {
-        generation.implemented |=
-            cloud_generation::Provider::any_connected(state.core.store().root());
-        generation.summary =
-            "Generate a GLB with a ready local model or a connected cloud provider.".into();
-    }
-    Json(operations)
+) -> Result<Json<Vec<meshharbor_core::OperationDescriptor>>, ApiError> {
+    let operations = task::spawn_blocking(move || {
+        let mut operations = state.core.list_operations();
+        if let Some(generation) = operations
+            .iter_mut()
+            .find(|operation| operation.id == MODEL_GENERATION_OPERATION)
+        {
+            generation.implemented |=
+                cloud_generation::Provider::any_connected(state.core.store().root());
+            generation.summary =
+                "Generate a GLB with a ready local model or a connected cloud provider.".into();
+        }
+        operations
+    })
+    .await
+    .map_err(|_| CoreError::OperationUnavailable("Operation discovery worker failed.".into()))?;
+    Ok(Json(operations))
 }
 async fn api_simplify(
     State(state): State<AppState>,
@@ -1899,23 +1903,7 @@ async fn start_mesh_operation_job(
     operation: &str,
     parameters: Value,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    if operation == meshharbor_core::LATO2_OPERATION {
-        core.check_lato2_mesh_backend(&parameters)?;
-    }
-    let descriptor = core
-        .list_operations()
-        .into_iter()
-        .find(|item| item.id == operation)
-        .ok_or_else(|| {
-            CoreError::OperationUnavailable(format!(
-                "Mesh operation '{operation}' is not implemented by this build."
-            ))
-        })?;
-    if !descriptor.implemented {
-        return Err(CoreError::OperationUnavailable(format!(
-            "Mesh operation '{operation}' is not implemented by this build."
-        )));
-    }
+    core.check_mesh_operation(operation, &parameters)?;
     let source = core
         .store()
         .get_asset(asset_id)?

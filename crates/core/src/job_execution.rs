@@ -111,11 +111,16 @@ impl<'a> JobExecution<'a> {
     }
 
     pub(crate) fn capture(self, command: &mut Command, failure_prefix: &str) -> CoreResult<String> {
-        let output = if self.is_tracked() {
+        let output = if self.is_tracked() || self.1.is_some() {
             let (status, stdout) = self.run_captured(command)?;
             if !status.success() {
                 return Err(CoreError::OperationUnavailable(format!(
-                    "{failure_prefix} ({status}). See the job's command logs."
+                    "{failure_prefix} ({status}).{}",
+                    if self.is_tracked() {
+                        " See the job's command logs."
+                    } else {
+                        ""
+                    }
                 )));
             }
             stdout
@@ -141,7 +146,7 @@ impl<'a> JobExecution<'a> {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let trace = self.trace_command(command)?.expect("tracked command");
+        let trace = self.trace_command(command)?;
         let result = (|| {
             let mut child = command
                 .stdin(Stdio::null())
@@ -151,15 +156,19 @@ impl<'a> JobExecution<'a> {
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
             thread::scope(|scope| {
-                let stdout = scope.spawn(|| trace.drain(stdout, false, |_| {}));
-                let stderr = scope.spawn(|| trace.drain(stderr, true, |_| {}));
+                let stdout =
+                    scope.spawn(|| CommandTrace::drain_optional(trace, stdout, false, |_| {}));
+                let stderr =
+                    scope.spawn(|| CommandTrace::drain_optional(trace, stderr, true, |_| {}));
                 let status = self.wait_for_child(&mut child);
                 let output = stdout.join().expect("stdout reader");
                 stderr.join().expect("stderr reader")?;
                 Ok((status?, output?))
             })
         })();
-        trace.finish(&result.as_ref().map(|(status, _)| *status));
+        if let Some(trace) = trace {
+            trace.finish(&result.as_ref().map(|(status, _)| *status));
+        }
         result
     }
 
@@ -213,6 +222,15 @@ pub(crate) fn stop_child(child: &mut Child) -> CoreResult<()> {
 impl CommandTrace<'_> {
     pub(crate) fn drain(
         self,
+        reader: impl Read,
+        stderr: bool,
+        observe: impl FnMut(&[u8]),
+    ) -> io::Result<Vec<u8>> {
+        Self::drain_optional(Some(self), reader, stderr, observe)
+    }
+
+    fn drain_optional(
+        trace: Option<Self>,
         mut reader: impl Read,
         stderr: bool,
         mut observe: impl FnMut(&[u8]),
@@ -235,12 +253,16 @@ impl CommandTrace<'_> {
                 tail.drain(..tail.len() - LOG_TAIL_BYTES);
                 truncated = true;
             }
-            if last_saved.is_none_or(|last| last.elapsed() >= Duration::from_millis(250)) {
-                self.save(stderr, &tail, truncated, false);
+            if let Some(trace) = trace
+                && last_saved.is_none_or(|last| last.elapsed() >= Duration::from_millis(250))
+            {
+                trace.save(stderr, &tail, truncated, false);
                 last_saved = Some(Instant::now());
             }
         }
-        self.save(stderr, &tail, truncated, true);
+        if let Some(trace) = trace {
+            trace.save(stderr, &tail, truncated, true);
+        }
         Ok(tail)
     }
 
@@ -341,6 +363,23 @@ fn redact(text: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_untracked_probe_time_and_captures_successful_output() {
+        let probe = JobExecution::default().with_timeout(Duration::from_millis(500));
+        assert_eq!(
+            probe
+                .capture(Command::new("sh").args(["-c", "echo GPU"]), "probe")
+                .unwrap(),
+            "GPU"
+        );
+        let start = Instant::now();
+        let error = probe
+            .capture(Command::new("sh").args(["-c", "sleep 15"]), "probe")
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn stopping_a_tracked_runtime_command_reaps_its_process_group_and_closes_the_log() {

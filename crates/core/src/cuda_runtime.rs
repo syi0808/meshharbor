@@ -409,6 +409,10 @@ impl Pixal3dCudaRuntimeManager {
     }
 
     pub fn readiness(&self) -> RuntimeReadiness {
+        self.readiness_with_host().1
+    }
+
+    pub(crate) fn readiness_with_host(&self) -> (bool, RuntimeReadiness) {
         let mut missing = Vec::new();
         let supported = is_supported_target(env::consts::OS, env::consts::ARCH);
         if !supported {
@@ -416,7 +420,9 @@ impl Pixal3dCudaRuntimeManager {
                 "Pixal3D CUDA is supported only on Linux x86_64 with an NVIDIA CUDA device.".into(),
             );
         }
-        if let Err(error) = self.detect_gpu() {
+        let device = self.detect_gpu();
+        let host_supported = supported && device.is_ok();
+        if let Err(error) = device {
             missing.push(error.to_string());
         }
         let environment_ready = cuda_environment_is_ready(
@@ -465,9 +471,9 @@ impl Pixal3dCudaRuntimeManager {
             }
         }
 
-        RuntimeReadiness {
+        (host_supported, RuntimeReadiness {
             backend_id: "pixal3d-cuda".into(),
-            ready: supported && environment_ready && model_files_ready && self.detect_gpu().is_ok(),
+            ready: host_supported && environment_ready && model_files_ready,
             validation_level:
                 "required_paths_nvidia_smi_and_last_cuda_smoke_test_current_driver_not_rechecked"
                     .into(),
@@ -481,7 +487,7 @@ impl Pixal3dCudaRuntimeManager {
             conversion_enabled: false,
             downloads_enabled: supported && environment_ready && !models_downloaded,
             gated_model_access_required: true,
-        }
+        })
     }
 
     pub fn host_supported(&self) -> bool {
@@ -671,10 +677,12 @@ impl Pixal3dCudaRuntimeManager {
                 "CUDA is available only on Linux x86_64 in this managed profile.".into(),
             ));
         }
-        let stdout = execution.capture(
-            Command::new("nvidia-smi").args(["--query-gpu=name", "--format=csv,noheader"]),
-            "nvidia-smi could not query an NVIDIA GPU",
-        )?;
+        let stdout = execution
+            .with_timeout(std::time::Duration::from_secs(5))
+            .capture(
+                Command::new("nvidia-smi").args(["--query-gpu=name", "--format=csv,noheader"]),
+                "nvidia-smi could not query an NVIDIA GPU",
+            )?;
         let name = stdout
             .lines()
             .find(|line| !line.trim().is_empty())

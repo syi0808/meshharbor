@@ -719,48 +719,48 @@ impl OperationCore {
         Pixal3dCudaRuntimeManager::new(self.store.root()).login_huggingface()
     }
 
+    fn quadriflow_ready(&self) -> bool {
+        self.linked_quadriflow_worker.is_some()
+            || crate::quadriflow::quadriflow_sidecar_available_at(self.store.data_root())
+    }
+
+    /// A CPU mesh submission must not wait for generation runtime discovery.
+    pub fn check_mesh_operation(&self, operation: &str, parameters: &Value) -> CoreResult<()> {
+        match operation {
+            "mesh.cleanup" | "mesh.voxel_remesh" | "uv.unwrap" | "render.optimize"
+            | "mesh.compress" => Ok(()),
+            "mesh.retopology" if self.quadriflow_ready() => Ok(()),
+            LATO2_OPERATION => self.check_lato2_mesh_backend(parameters),
+            _ => Err(CoreError::OperationUnavailable(format!(
+                "Mesh operation '{operation}' is not implemented by this build."
+            ))),
+        }
+    }
+
     pub fn list_operations(&self) -> Vec<OperationDescriptor> {
-        let generation_profiles: Vec<_> = [
-            (
-                "pixal3d-mlx",
-                Pixal3dMlxRuntime::discover(self.store.root())
-                    .readiness()
-                    .ready,
-            ),
-            (
-                "pixal3d-cuda",
-                Pixal3dCudaRuntimeManager::new(self.store.root())
-                    .readiness()
-                    .ready,
-            ),
-        ]
-        .into_iter()
-        .chain(external_generation::PROFILES.iter().map(|profile| {
-            (
-                profile.id,
-                if lato2::is_backend(profile.id) {
-                    Lato2Runtime::image_ready(self.store.root(), profile.id)
-                } else {
-                    profile.is_ready(self.store.root())
-                },
-            )
-        }))
-        .filter_map(|(id, ready)| {
-            ready
-                .then(|| crate::generation_catalog::generation_profile(id))
-                .flatten()
-        })
-        .collect();
-        let quadriflow_ready = self.linked_quadriflow_worker.is_some()
-            || crate::quadriflow::quadriflow_sidecar_available_at(self.store.data_root());
+        let root = self.store.root();
+        let generation_ready = Pixal3dMlxRuntime::discover(root).readiness().ready
+            || Pixal3dCudaRuntimeManager::new(root).readiness().ready
+            || external_generation::PROFILES.iter().any(|profile| {
+                crate::generation_catalog::generation_profile(profile.id).is_some()
+                    && if lato2::is_backend(profile.id) {
+                        Lato2Runtime::image_ready(root, profile.id)
+                    } else {
+                        profile.is_ready(root)
+                    }
+            });
+        self.operation_descriptors(generation_ready)
+    }
+
+    fn operation_descriptors(&self, generation_ready: bool) -> Vec<OperationDescriptor> {
         vec![
             OperationDescriptor { id: "asset.import".into(), title: "Import asset".into(), category: "asset".into(), summary: "Import PNG, JPEG, or GLB files while retaining an immutable content-addressed source artifact.".into(), implemented: true },
             OperationDescriptor { id: "asset.inspect".into(), title: "Inspect asset".into(), category: "asset".into(), summary: "Inspect supported GLB metadata and triangle counts.".into(), implemented: true },
-            OperationDescriptor { id: MODEL_GENERATION_OPERATION.into(), title: "Generate 3D model".into(), category: "generation".into(), summary: "Generate a local GLB with a ready backend that supports the requested input. Inference does not install packages or download weights.".into(), implemented: !generation_profiles.is_empty() },
+            OperationDescriptor { id: MODEL_GENERATION_OPERATION.into(), title: "Generate 3D model".into(), category: "generation".into(), summary: "Generate a local GLB with a ready backend that supports the requested input. Inference does not install packages or download weights.".into(), implemented: generation_ready },
             OperationDescriptor { id: "mesh.simplify".into(), title: "Simplify mesh".into(), category: "mesh".into(), summary: "Reduce indexed static GLB triangles to a hard upper limit with meshoptimizer while retaining original vertex streams, materials, and textures. No result is saved if the limit cannot be met.".into(), implemented: true },
             OperationDescriptor { id: "mesh.cleanup".into(), title: "Mesh cleanup".into(), category: "mesh".into(), summary: "Remove repeated-index, exactly zero-area, and same-winding duplicate faces, then simplify eligible primitives within a conservative error tolerance without a triangle target.".into(), implemented: true },
             OperationDescriptor { id: "mesh.voxel_remesh".into(), title: "Voxel Remesh".into(), category: "mesh".into(), summary: "Rebuild one static indexed triangle GLB with meshoptimizer and validate the closed result before saving a geometry-only version. Does not copy UVs, materials, or textures.".into(), implemented: true },
-            OperationDescriptor { id: "mesh.retopology".into(), title: "Quad retopology".into(), category: "mesh".into(), summary: "Experimental QuadriFlow quad remeshing in an isolated worker. Accepts one closed static triangle GLB; textured inputs also require TEXCOORD_0, optional NORMAL, and the narrow supported embedded base-color/metallic-roughness PNG maps. Those maps are projected only into a triangulated GLB preview with distance, normal, coverage, and ambiguity gates; the editable quad OBJ remains geometry-only. Other attributes/maps, self-intersection freedom, and a measured surface-error tolerance are not supported or certified.".into(), implemented: quadriflow_ready },
+            OperationDescriptor { id: "mesh.retopology".into(), title: "Quad retopology".into(), category: "mesh".into(), summary: "Experimental QuadriFlow quad remeshing in an isolated worker. Accepts one closed static triangle GLB; textured inputs also require TEXCOORD_0, optional NORMAL, and the narrow supported embedded base-color/metallic-roughness PNG maps. Those maps are projected only into a triangulated GLB preview with distance, normal, coverage, and ambiguity gates; the editable quad OBJ remains geometry-only. Other attributes/maps, self-intersection freedom, and a measured surface-error tolerance are not supported or certified.".into(), implemented: self.quadriflow_ready() },
             OperationDescriptor { id: LATO2_OPERATION.into(), title: "LATO.2 retopology + texture rebake (experimental)".into(), category: "mesh".into(), summary: "Use the requested face count to guide LATO.2 retopology, then rebake embedded PNG PBR maps with xatlas and CPU normal rays. Never falls back to standard simplification.".into(), implemented: Lato2Runtime::mesh_ready(self.store.root()) },
             OperationDescriptor { id: "uv.unwrap".into(), title: "Atlas UV unwrap".into(), category: "uv".into(), summary: "Use xatlas to unwrap one supported static textured mesh and rebake its embedded base-color and metallic/roughness PNG maps from its existing UVs. Zero-area faces are omitted from the result. This is not high-to-low projection.".into(), implemented: true },
             OperationDescriptor { id: "texture.bake".into(), title: "Texture bake".into(), category: "texture".into(), summary: "Generic high-to-low and arbitrary texture baking is not implemented; uv.unwrap only rebakes supported same-mesh embedded base-color and metallic/roughness PNG maps.".into(), implemented: false },
@@ -771,15 +771,9 @@ impl OperationCore {
 
     pub fn runtime_doctor(&self) -> RuntimeDoctor {
         let environment = ModelEnvironment::status(self.store.root());
-        let supported = self
-            .list_operations()
-            .into_iter()
-            .filter(|item| item.implemented)
-            .map(|item| item.id)
-            .collect();
         let cuda_manager = Pixal3dCudaRuntimeManager::new(self.store.root());
-        let cuda_supported = cuda_manager.host_supported();
-        let cuda = Some(cuda_manager.readiness());
+        let (cuda_supported, cuda) = cuda_manager.readiness_with_host();
+        let cuda = Some(cuda);
         let mlx_runtime = Pixal3dMlxRuntime::discover(self.store.root());
         let mlx = Some(mlx_runtime.readiness());
         let shared_cache = crate::huggingface_download::shared_hub_cache();
@@ -876,6 +870,19 @@ impl OperationCore {
         for backend in &mut model_backends {
             backend["requires_huggingface_login"] = json!(true);
         }
+        let generation_ready = model_backends.iter().any(|backend| {
+            backend["ready"] == true
+                && backend["id"]
+                    .as_str()
+                    .and_then(crate::generation_catalog::generation_profile)
+                    .is_some()
+        });
+        let supported = self
+            .operation_descriptors(generation_ready)
+            .into_iter()
+            .filter(|item| item.implemented)
+            .map(|item| item.id)
+            .collect();
         let pixal3d: Value =
             serde_json::from_str(include_str!("../../../registry/models/pixal3d.json"))
                 .expect("bundled Pixal3D registry must be valid JSON");
