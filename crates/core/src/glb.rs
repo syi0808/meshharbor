@@ -3068,12 +3068,17 @@ fn append_index_accessor(
     let byte_offset = binary.len();
     let minimum = indices.iter().min().copied().unwrap_or(0);
     let maximum = indices.iter().max().copied().unwrap_or(0);
-    let (component_type, element_size) = if maximum <= u8::MAX as u32 {
+    // glTF reserves the largest value of each index type for primitive restart.
+    let (component_type, element_size) = if maximum < u8::MAX as u32 {
         (5121u32, 1usize)
-    } else if maximum <= u16::MAX as u32 {
+    } else if maximum < u16::MAX as u32 {
         (5123u32, 2usize)
-    } else {
+    } else if maximum < u32::MAX {
         (5125u32, 4usize)
+    } else {
+        return Err(CoreError::InvalidInput(
+            "Index exceeds the glTF vertex range.".into(),
+        ));
     };
     for index in indices {
         match element_size {
@@ -3422,6 +3427,29 @@ mod tests {
         assert!(inspect_asset("too-large.png", &minimal_png(16_000_001, 1)).is_err());
         assert!(inspect_asset("too-large.jpg", &minimal_jpeg(u16::MAX, u16::MAX)).is_err());
     }
+    #[test]
+    fn serialized_indices_never_use_primitive_restart_values() {
+        for (last, expected) in [
+            (254, 5121),
+            (255, 5123),
+            (256, 5123),
+            (65534, 5123),
+            (65535, 5125),
+            (65536, 5125),
+        ] {
+            let mut document = json!({"bufferViews":[],"accessors":[]});
+            let mut binary = Vec::new();
+            let indices = [0, last, 1];
+            let id = append_index_accessor(&mut document, &mut binary, &indices).unwrap();
+            assert_eq!(document["accessors"][id]["componentType"], expected);
+            let primitive = json!({"indices":id});
+            assert_eq!(
+                read_primitive_indices(&document, &binary, &primitive).unwrap(),
+                indices
+            );
+        }
+    }
+
     #[test]
     fn parses_glb_and_counts_triangle_indices() {
         let bytes = grid_glb(2);

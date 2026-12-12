@@ -502,7 +502,8 @@ pub fn bake_glb(
     }
     glb.document["meshes"][0]["primitives"][0]["attributes"] = Value::Object(replaced_attributes);
 
-    let index_component_type = if native.xref.len() <= u16::MAX as usize + 1 {
+    // Index 65535 is reserved for primitive restart in a glTF u16 stream.
+    let index_component_type = if native.xref.len() <= u16::MAX as usize {
         5123
     } else {
         5125
