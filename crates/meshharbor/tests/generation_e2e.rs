@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -496,26 +496,8 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     let data_dir = runtime._tree.0.join("store");
     let auth_token = "mock-e2e-token";
     let authorization = format!("Bearer {auth_token}");
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port();
-    drop(reserved);
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-
-    let mut command = meshharbor();
-    let listen = format!("127.0.0.1:{port}");
-    command
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .args(["serve", "--listen"])
-        .arg(&listen)
-        .env("MESHHARBOR_API_TOKEN", auth_token)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    runtime.configure(&mut command);
-    let mut server = ChildGuard(command.spawn().expect("launch REST server"));
-
-    let response = wait_for_health(&address, &mut server.0);
-    assert_eq!(response.0, 200, "REST API failed to become ready");
+    let start_server = || start_rest(&data_dir, auth_token, |command| runtime.configure(command));
+    let (mut server, address) = start_server();
     let engine_cli = |args: &[&str]| {
         let output = meshharbor()
             .args(["engine", "--server", &address.to_string()])
@@ -945,8 +927,7 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     }
     assert_eq!(fs::read_dir(store.staging_root()).unwrap().count(), 0);
 
-    server = ChildGuard(command.spawn().unwrap());
-    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let (mut server, address) = start_server();
     let (status, body) = http_request(
         address,
         "POST",
@@ -968,8 +949,7 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     }
     server.terminate();
     fs::remove_file(hold_generation).unwrap();
-    server = ChildGuard(command.spawn().unwrap());
-    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let (mut server, _) = start_server();
     let recovered = store.get_job(crashed_id).unwrap().unwrap();
     assert_eq!(recovered.state, meshharbor_core::JobState::Failed);
     assert_eq!(recovered.error.unwrap()["code"], "interrupted");
@@ -990,21 +970,9 @@ fn mcp_import_generation_and_export_run_on_the_selected_server() {
     let export_dir = runtime._tree.0.join("exports");
     fs::create_dir_all(&export_dir).unwrap();
 
-    let address = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let mut server_command = meshharbor();
-    server_command
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .args(["serve", "--listen", &address.to_string()])
-        .env("MESHHARBOR_API_TOKEN", "mcp-e2e-token")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    runtime.configure(&mut server_command);
-    let mut server = ChildGuard(server_command.spawn().unwrap());
-    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let (mut server, address) = start_rest(&data_dir, "mcp-e2e-token", |command| {
+        runtime.configure(command)
+    });
 
     let mut command = meshharbor();
     command
@@ -1122,20 +1090,9 @@ fn startup_checks_saved_huggingface_status_without_a_client_write() {
     )
     .unwrap();
     fs::write(&runtime.python, "#!/bin/sh\ncase \"$4\" in\n account) printf 'connected\\n';;\n model) printf 'verified\\n';;\n *) exit 99;;\nesac\n").unwrap();
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
-    let mut command = meshharbor();
-    command
-        .arg("--data-dir")
-        .arg(data_dir)
-        .args(["serve", "--listen", &address.to_string()])
-        .env("MESHHARBOR_API_TOKEN", "fixture-auth")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    runtime.configure(&mut command);
-    let mut server = ChildGuard(command.spawn().unwrap());
-    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let (_server, address) = start_rest(&data_dir, "fixture-auth", |command| {
+        runtime.configure(command)
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let (status, body) = http_request(
@@ -1173,22 +1130,9 @@ fn stalled_tool_does_not_block_library_and_discovery_times_out() {
     let uv = tree.0.join("uv");
     fs::write(&uv, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
-    drop(reserved);
-    let mut server = ChildGuard(
-        meshharbor()
-            .arg("--data-dir")
-            .arg(tree.0.join("store"))
-            .args(["serve", "--listen", &address.to_string()])
-            .env("MESHHARBOR_API_TOKEN", "fixture-auth")
-            .env("MESHHARBOR_UV", uv)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let (_server, address) = start_rest(&tree.0.join("store"), "fixture-auth", |command| {
+        command.env("MESHHARBOR_UV", uv);
+    });
     let get = |route| {
         let (status, body) = http_request(
             address,
@@ -1338,18 +1282,44 @@ impl Drop for ChildGuard {
     }
 }
 
-fn wait_for_health(address: &SocketAddr, child: &mut Child) -> (u16, Vec<u8>) {
+// Let the OS bind the final listener. Reserving then releasing a port races
+// other test processes, including on restart after a simulated crash.
+fn start_rest(
+    data_dir: &Path,
+    token: &str,
+    configure: impl FnOnce(&mut Command),
+) -> (ChildGuard, SocketAddr) {
+    let log = data_dir.with_extension("stderr");
+    let mut command = meshharbor();
+    command
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("MESHHARBOR_API_TOKEN", token)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap());
+    configure(&mut command);
+    let mut server = ChildGuard(command.spawn().expect("launch REST server"));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(status) = child.try_wait().expect("check REST server status") {
-            panic!("REST server exited before becoming ready: {status}");
+        let stderr = fs::read_to_string(&log).unwrap();
+        if let Some(status) = server.0.try_wait().expect("check REST server status") {
+            panic!("REST server exited before becoming ready: {status}: {stderr}");
         }
-        if let Ok(response) = http_request(*address, "GET", "/api/v1/health", &[], &[]) {
-            return response;
+        if let Some((bound, _)) = stderr.lines().find_map(|line| {
+            line.strip_prefix("MeshHarbor REST API listening at http://")?
+                .split_once(';')
+        }) {
+            let address: SocketAddr = bound.parse().unwrap();
+            assert!(address.ip().is_loopback());
+            if let Ok((status, _)) = http_request(address, "GET", "/api/v1/health", &[], &[]) {
+                assert_eq!(status, 200, "REST API failed to become ready");
+                return (server, address);
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "REST server did not start before timeout"
+            "REST server did not start before timeout: {stderr}"
         );
         thread::sleep(Duration::from_millis(25));
     }
