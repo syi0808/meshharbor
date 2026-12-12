@@ -1,3 +1,4 @@
+import hashlib
 import runpy
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ except ImportError:
     np = None
 
 SOURCE = Path(__file__).resolve().parents[1] / "crates/core/src/pixal3d_mlx_structure.py"
-Structure = runpy.run_path(str(SOURCE))["_MeshHarborStructure"]
+OVERLAY = runpy.run_path(str(SOURCE))
+Structure = OVERLAY["_MeshHarborStructure"]
+Latent = OVERLAY["_MeshHarborLatent"]
 
 
 @unittest.skipUnless(np is not None, "requires NumPy")
@@ -72,6 +75,102 @@ class Pixal3dMlxStructureTests(unittest.TestCase):
         self.cache().save(np.zeros_like(self.mask))
         self.cache().save(self.mask[:2])
         self.assertFalse(self.next.exists())
+
+    def latent(self, parent, stage="lr", strength=7.5, feature=2, coords=None, **settings):
+        args = dict(lr_steps=12, hr_steps=12, texture_steps=12, slat_precision="float32", resolution=512)
+        return Latent(SimpleNamespace(**(args | settings)), stage, self.flow, parent,
+                      {"guidance_strength": strength},
+                      np.argwhere(self.mask) if coords is None else coords,
+                      {"global": np.ones(1), "proj": np.array([feature])})
+
+    def seed_chain(self):
+        parent = self.cache()
+        self.assertIsNotNone(parent.read())
+        data = np.arange(96, dtype=np.float32).reshape(3, 32)
+        data[0, 0] = -0.0
+        for stage in ("lr", "hr", "texture"):
+            child = self.latent(parent, stage)
+            child.save(data)
+            (self.root / (stage + ".next")).rename(self.root / (stage + ".previous"))
+            parent = child
+        return data
+
+    def test_shape_and_texture_are_bit_exact_and_downstream_settings_preserve_prefix(self):
+        data = self.seed_chain()
+        parent = self.cache()
+        parent.read()
+        for stage in ("lr", "hr", "texture"):
+            sample = self.latent(parent, stage, target_faces=1234, texture_size=1024)
+            restored = sample.read()
+            self.assertEqual(restored.shape, data.shape)
+            self.assertEqual(restored.dtype, data.dtype)
+            self.assertEqual(restored.tobytes(), data.tobytes())
+            self.assertFalse((self.root / (stage + ".next")).exists())
+            self.assertIsNone(self.latent(parent, stage, **{stage + "_steps": 8}).read())
+            if stage != "texture":
+                self.assertIsNotNone(self.latent(parent, stage, texture_steps=8).read())
+            parent = sample
+
+    def test_dependency_or_parent_change_misses_even_with_the_same_token_count(self):
+        data = self.seed_chain()
+        parent = self.cache()
+        parent.read()
+        for settings in [dict(strength=3), dict(feature=5), dict(coords=np.argwhere(self.mask)[::-1]),
+                         dict(resolution=1024), dict(slat_precision="mixed")]:
+            with self.subTest(**settings):
+                self.assertIsNone(self.latent(parent, **settings).read())
+        # Recomputing even identical bytes cannot revive a suffix on this job.
+        lr = self.latent(parent)
+        lr.save(data)
+        self.assertIsNone(self.latent(lr, "hr").read())
+        # Replacing the HR payload and its own checksum changes the texture key.
+        lr = self.latent(parent)
+        lr.read()
+        hr = self.latent(lr, "hr")
+        hr.save(data + 1)
+        (self.root / "hr.next").replace(self.root / "hr.previous")
+        hr = self.latent(lr, "hr")
+        self.assertIsNotNone(hr.read())
+        self.assertIsNone(self.latent(hr, "texture").read())
+        self.flow.write_bytes(b"changed")
+        self.assertIsNone(self.latent(parent).read())
+        self.flow.unlink()
+        self.assertIsNone(self.latent(parent).read())
+
+    def test_latent_limits_apply_on_read_and_write(self):
+        data = self.seed_chain()
+        limit = 4128 + 32 + data.nbytes
+        for budget in [0, 4127, limit - 1, limit]:
+            with self.subTest(budget=budget):
+                parent = self.cache(feature_cache_mb=budget / 1024 ** 2)
+                parent.read()
+                lr = self.latent(parent)
+                self.assertEqual(lr.read() is not None, budget == limit)
+                if budget < limit:
+                    lr.save(data)
+                    self.assertFalse((self.root / "lr.next").exists())
+                self.assertIsNone(self.latent(lr, "hr").read())
+        parent = self.cache()
+        parent.read()
+        oversized = self.latent(parent, coords=np.zeros((32 ** 3 + 1, 3), dtype=np.int32))
+        self.assertIsNone(oversized.key)
+
+    def test_malformed_and_nonfinite_latents_cannot_be_reused(self):
+        data = self.seed_chain()
+        parent = self.cache()
+        parent.read()
+        path = self.root / "lr.previous"
+        valid = path.read_bytes()
+        data[0, 0] = np.nan
+        invalid = data.tobytes()
+        key = self.latent(parent).key
+        for bad in [valid[:-1], valid + b"x", bytes(32) + valid[32:],
+                    hashlib.sha256(key + invalid).digest() + invalid]:
+            path.write_bytes(bad)
+            self.assertIsNone(self.latent(parent).read())
+        for bad in [data, np.ones((3, 32), dtype=np.float16), np.ones((2, 32), dtype=np.float32)]:
+            self.latent(parent).save(bad)
+            self.assertFalse((self.root / "lr.next").exists())
 
 
 if __name__ == "__main__":

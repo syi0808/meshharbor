@@ -46,7 +46,7 @@ pub struct RuntimeDoctor {
 pub struct OperationCore {
     store: Arc<Store>,
     linked_quadriflow_worker: Option<PathBuf>,
-    pub(crate) mlx_structure: Arc<crate::generation::StructureCache>,
+    pub(crate) mlx_samples: Arc<crate::generation::MlxSampleCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ impl OperationCore {
         Self {
             store,
             linked_quadriflow_worker: None,
-            mlx_structure: Arc::default(),
+            mlx_samples: Arc::default(),
         }
     }
 
