@@ -219,7 +219,7 @@ test('library labels and Trash survive a refresh without renaming the stored fil
   const manage = inventory.getByRole('button', { name: 'Manage library' });
   await manage.click();
   const dialog = page.getByRole('dialog', { name: 'Manage library' });
-  await dialog.getByLabel('Model name').fill('새 이름');
+  await dialog.getByLabel('Model name').fill('새 이름 École');
   await dialog.getByRole('button', { name: 'Rename' }).click();
   await expect(dialog.getByRole('button', { name: 'Rename' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Move to Trash' }).click();
@@ -230,8 +230,30 @@ test('library labels and Trash survive a refresh without renaming the stored fil
   await dialog.getByRole('button', { name: 'Restore' }).click();
   await expect(dialog.getByText('Trash (0)')).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(inventory.getByRole('button', { name: /^새 이름/ })).toBeVisible();
-  await inventory.getByRole('button', { name: 'Filters', exact: true }).click();
+  const renamed = inventory.getByRole('button', { name: /^새 이름 École/ });
+  await expect(renamed).toBeVisible();
+  const search = inventory.getByRole('searchbox', { name: 'Search assets by filename' });
+  await search.fill('ecole');
+  await search.press('Enter');
+  await expect(renamed).toHaveCount(0);
+  await search.fill('école');
+  await search.press('Enter');
+  await expect(renamed).toBeVisible();
+  await inventory.getByRole('button', { name: 'Filters · Active', exact: true }).click();
+  await inventory.getByRole('button', { name: 'Clear filters' }).click();
   await inventory.getByRole('checkbox', { name: 'Show all mesh versions' }).check();
   await expect(inventory.getByRole('button', { name: /^original.glb/ })).toBeVisible();
+});
+
+test('Trash identifies the retained model that still needs a reference image', async ({ page, studioOrigin }) => {
+  await page.route('**/api/v1/library', route => route.fulfill({ json: {
+    stored_bytes: 1024, trash_bytes: 256, trash_count: 1, next_cursor: null,
+    trash: [{ id: 'side', name: 'side.png', kind: 'image', versions: 1, required_by: 'Desk' }],
+  } }));
+  await page.goto(studioOrigin);
+  await page.getByRole('button', { name: 'Manage library' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Manage library' });
+  await expect(dialog).toContainText('side.png');
+  await expect(dialog).toContainText('Required by Desk');
+  await expect(dialog.getByRole('button', { name: 'Restore' })).toBeEnabled();
 });

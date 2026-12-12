@@ -89,7 +89,9 @@ export function LibraryManager({ api, selected, disabled, onChange }: {
       {status && <section className="grid min-w-0 gap-2">
         <h3 className="font-medium">Trash ({status.trash_count})</h3>
         {status.trash.map(item => <div key={item.id} className="flex min-w-0 items-center justify-between gap-2">
-          <span className="wrap-anywhere">{item.name} <span className="text-muted-foreground">{item.kind === 'mesh' ? `· ${item.versions} version(s)` : '· Image'}</span></span>
+          <span className="wrap-anywhere">{item.name} <span className="text-muted-foreground">{item.kind === 'mesh' ? `· ${item.versions} version(s)` : '· Image'}</span>
+            {item.required_by && <span className="block text-muted-foreground">Required by {item.required_by}. Restore this image before emptying Trash.</span>}
+          </span>
           <Button size="sm" variant="outline" disabled={pending} onClick={() => void change(item.id, { action: 'restore' })}>Restore</Button>
         </div>)}
         {status.next_cursor && <Button size="sm" variant="outline" disabled={pending} onClick={() => void more()}>Show more</Button>}

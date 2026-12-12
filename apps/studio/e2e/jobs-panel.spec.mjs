@@ -1,5 +1,6 @@
 import { expect } from '@playwright/test';
 import { test } from './studio-fixture.mjs';
+import { texturedGlb } from './textured-glb.mjs';
 
 test('running and failed jobs put their status and actions below full-width details', async ({ page, studioOrigin }) => {
   const timestamp = String(Date.now());
@@ -212,3 +213,66 @@ test('job details expand saved commands and update logs without closing the step
   await step('Synchronizing dependencies').click();
   await expect(dialog.getByText(command.stderr)).toBeVisible();
 });
+
+for (const state of ['succeeded', 'failed', 'cancelled']) {
+  test('a selected generation outside the latest 20 jobs stops polling when ' + state, async ({ page, studioOrigin }) => {
+    const now = Date.now();
+    const pending = {
+      id: 'job_selected', operation: 'model.generate', state: 'running', stage: 'shape_hr', progress: 20,
+      input_asset_name: 'selected.png', created_at: String(now - 10000), updated_at: String(now - 9000),
+    };
+    const finished = {
+      ...pending, state, progress: 100, updated_at: String(now - 8000),
+      result: state === 'succeeded' ? { asset_id: 'selected_result' } : null,
+    };
+    const newer = Array.from({ length: 20 }, (_, i) => ({
+      id: 'newer_' + i, operation: 'mesh.compress', state: 'succeeded', progress: 100,
+      created_at: String(now - 5000 - i), updated_at: String(now - i),
+    }));
+    const glb = texturedGlb();
+    const asset = {
+      id: 'selected_result', name: 'selected-generated.glb', kind: 'mesh',
+      mime_type: 'model/gltf-binary', byte_size: glb.length, sha256: '0'.repeat(64), metadata: {},
+      artifacts: [{ id: 'selected_glb', kind: 'derived', byte_size: glb.length, mime_type: 'model/gltf-binary' }],
+    };
+    let jobs = [pending];
+    let requests = 0;
+    let older = 0;
+    await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill({ json: jobs }));
+    await page.route('**/api/v1/jobs/job_selected', route => {
+      requests++;
+      return route.fulfill({ json: finished });
+    });
+    await page.route('**/api/v1/jobs?limit=20&before=newer_19', route => {
+      older++;
+      return route.fulfill({ json: [finished] });
+    });
+    await page.route('**/api/v1/assets/selected_result', route => route.fulfill({ json: asset }));
+    await page.route('**/api/v1/artifacts/selected_glb', route => route.fulfill({ contentType: asset.mime_type, body: glb }));
+    await page.goto(studioOrigin);
+    await page.getByRole('button', { name: 'Select pending model selected.png' }).click();
+    const preview = page.getByRole('region', { name: 'Pending model preview' });
+    await expect(preview.getByText('Refining geometry')).toBeVisible();
+    jobs = newer;
+    const finalView = state === 'succeeded'
+      ? page.getByRole('region', { name: 'Selected asset' }).getByTitle(asset.name)
+      : preview.getByText(state === 'failed' ? 'Stopped with an error' : 'Stopped', { exact: true });
+    await expect(finalView).toBeVisible();
+    await page.waitForResponse('**/api/v1/jobs?limit=20&include_active=true');
+    const pinned = page.getByRole('region', { name: 'Selected job' });
+    if (state === 'succeeded') {
+      await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+    } else {
+      await preview.getByRole('button', { name: 'View in Jobs' }).click();
+      await expect(pinned).toContainText('selected.png');
+    }
+    const history = page.getByRole('region', { name: 'History' });
+    await expect(history.getByRole('listitem')).toHaveCount(20);
+    await history.getByRole('button', { name: 'Load older jobs' }).click();
+    await expect(history.getByRole('listitem')).toHaveCount(21);
+    await expect(finalView).toBeVisible();
+    await expect(pinned).toHaveCount(0);
+    expect(older).toBe(1);
+    expect(requests).toBe(1);
+  });
+}

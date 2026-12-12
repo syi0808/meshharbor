@@ -250,7 +250,7 @@ export function savedJobAssetId(job: Job): string | undefined {
 
 export function canRecoverCloudJob(job: Job): boolean {
   return job.operation === 'model.generate' && Boolean(job.parameters?.provider && job.parameters.cloud_task_id)
-    && (job.state === 'cancelled' || job.state === 'failed' || (job.state === 'succeeded' && Boolean(job.result?.export_warning)));
+    && !isActiveJob(job);
 }
 
 export function isJobRetryable(job: Job): boolean {

@@ -103,6 +103,9 @@ test('Studio renders the compressed result and reopens the exported GLB', async 
     await expect(resultTab).toHaveAttribute('aria-selected', 'true', { timeout: 20_000 });
     await expect(selected.getByTitle(resultName, { exact: true })).toBeVisible();
     const resultPreview = await previewMaterial(page);
+    await page.getByRole('button', { name: 'Compression', exact: true }).click();
+    await expect(page.getByText(/This GLB is compressed/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Run Compression' })).toBeDisabled();
     await originalTab.click();
     await expect(selected.getByTitle(sourceName, { exact: true })).toBeVisible();
     compareMaterialFrames(await previewMaterial(page), resultPreview);

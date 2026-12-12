@@ -63,12 +63,13 @@ export function PendingGenerationCards({ jobs, sources, selectedId, onSelect }: 
   </section>;
 }
 
-export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection, loaded, resultBlocked, retryBlocked,
+export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGeneration, connection, loaded, resultBlocked, retryBlocked,
   operationLabel, onReconnect, onRefresh, onLoadOlder, onViewResult, onStop, onDetails, onRetry }: {
   api: MeshHarborApi;
   jobs: Job[];
   localActivities: StudioActivity[];
   focusedJobId: string | null;
+  selectedGeneration: Job | null;
   connection: 'disconnected' | 'connecting' | 'connected';
   loaded: boolean;
   resultBlocked: boolean;
@@ -99,7 +100,10 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
   const queuedIds = new Set(queued.map(job => job.id));
   const active = jobs.filter(job => isActiveJob(job) && !queuedIds.has(job.id));
   const history = useMemo(() => mergeJobRecords(jobs.filter(job => !isActiveJob(job)), historyCache), [jobs, historyCache]);
-  const focused = jobs.some(job => job.id === focusedJobId) || history.some(job => job.id === focusedJobId);
+  const inFeed = jobs.some(job => job.id === focusedJobId) || history.some(job => job.id === focusedJobId);
+  // View in Jobs can target a completion beyond the current history cursor.
+  const pinned = !inFeed && selectedGeneration?.id === focusedJobId ? selectedGeneration : null;
+  const focused = inFeed || Boolean(pinned);
   const activeCount = active.length + localActivities.length;
   const now = useJobClock(activeCount > 0 || queued.length > 0);
   useEffect(() => {
@@ -206,6 +210,10 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
           {connection === 'disconnected' ? 'Reconnect' : 'Refresh'}
         </Button>
       </div>
+      {pinned && <Card size="sm" role="region" aria-labelledby="jobs-selected">
+        <CardHeader><CardTitle id="jobs-selected" role="heading" aria-level={2}>Selected job</CardTitle></CardHeader>
+        <CardContent><ItemGroup>{renderJob(pinned)}</ItemGroup></CardContent>
+      </Card>}
       <Card size="sm" role="region" aria-labelledby="jobs-active">
         <CardHeader>
           <CardTitle id="jobs-active" className="flex items-center gap-2" role="heading" aria-level={2}>

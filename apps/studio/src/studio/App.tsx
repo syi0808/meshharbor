@@ -57,7 +57,7 @@ import { PreviewSurface } from './PreviewSurface';
 import { LibraryManager } from './LibraryManager';
 import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
-import { JOB_PAGE_SIZE, generationJobName, jobStage, mergeJobRecords } from './job-activity';
+import { JOB_PAGE_SIZE, generationJobName, jobStage } from './job-activity';
 import { MeshStudy } from './MeshStudy';
 import { GenerationParameterFields, generationParameters, selectableGenerationProfiles, visibleGenerationParameters } from './GenerationSettings';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
@@ -69,6 +69,7 @@ import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
+import { useJobFeed } from './useJobFeed';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
 import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
@@ -189,18 +190,10 @@ export function App() {
   const [assetNextCursor, setAssetNextCursor] = useState<string | null>(null);
   const [assetPageLoading, setAssetPageLoading] = useState(false);
   const assetPageRequestGuard = useRef(new LatestRequestGuard());
-  const [jobSnapshot, setJobSnapshot] = useState<Job[]>([]);
   const [detailsTarget, setDetailsTarget] = useState<Job | null>(null);
   const detailsTrigger = useRef<HTMLButtonElement | null>(null);
-  const observedJobStates = useRef(new Map<string, Job['state']>());
-  const localGenerations = useRef(new Set<string>());
-  const [jobFeedLoaded, setJobFeedLoaded] = useState(false);
-  const jobFeedInFlight = useRef<Promise<boolean> | null>(null);
-  const observedJobResults = useRef(new Set<string>());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
-  const [pendingSelection, setPendingSelection] = useState<Job | null>(null);
-  const pendingSelectionRef = useRef<Job | null>(null);
   const [comparisonPair, setComparisonPair] = useState<AssetComparisonPair | null>(null);
   const comparisonPairRef = useRef(comparisonPair);
   const [comparisonLoadingSide, setComparisonLoadingSide] = useState<AssetComparisonSide | null>(null);
@@ -225,9 +218,7 @@ export function App() {
   const [preferredInputMode, setPreferredInputMode] = useState<GenerationInputMode>('image');
   const [preferredViewMode, setPreferredViewMode] = useState<GenerationViewMode>('single');
   const [posedDrafts, setPosedDrafts] = useState<Partial<Record<PosedViewMode, ViewDraft[]>>>({});
-  const [generationResult, setGenerationResult] = useState<Job | null>(null);
   const historySelectionGuard = useRef(new LatestRequestGuard());
-  const recentJobsRequestGuard = useRef(new LatestRequestGuard());
   const [job, setJobState] = useState<Job | null>(null);
   const [stopTarget, setStopTarget] = useState<Job | null>(null);
   const [stoppingJob, setStoppingJob] = useState(false);
@@ -235,12 +226,6 @@ export function App() {
   const [retryTarget, setRetryTarget] = useState<Job | null>(null);
   const retryTrigger = useRef<HTMLButtonElement | null>(null);
   const jobRef = useRef<Job | null>(null);
-  const setJob = useCallback((next: Job | null) => {
-    if (jobRef.current?.id !== next?.id) historySelectionGuard.current.invalidate();
-    jobRef.current = next;
-    if (next) setJobSnapshot(current => mergeJobRecords([next], current));
-    setJobState(next);
-  }, []);
   const [reportJob, setReportJob] = useState<Job | null>(null);
   const [resolvedPreviewSource, setResolvedPreviewSource] = useState<Asset | null>(null);
   const [busy, setBusy] = useState(false);
@@ -258,6 +243,37 @@ export function App() {
   const inventoryInputRef = useRef<HTMLInputElement>(null);
   const importBatchInFlight = useRef(false);
   const api = useMemo(() => new MeshHarborApi(), []);
+  const publishInventoryAsset = useCallback((asset: Asset) => {
+    const filters = assetFiltersRef.current;
+    const current = filters.allVersions || !asset.model || asset.model.current_asset_id === asset.id;
+    if (!current || !matchesAssetBrowserFilters(asset, filters)) return;
+    const key = inventoryAssetKey(asset, filters);
+    setInventoryAssets(items => {
+      if (items.some(item => inventoryAssetKey(item, filters) === key)) {
+        return items.map(item => inventoryAssetKey(item, filters) === key ? asset : item);
+      }
+      return key === asset.id ? [asset, ...items] : items;
+    });
+  }, []);
+
+  const receiveJobAsset = useCallback((asset: Asset) => {
+    publishInventoryAsset(asset);
+    setAssets(current => mergeCachedAssets([asset], current));
+  }, [publishInventoryAsset]);
+  const {
+    recentJobs, historyJobs, jobFeedLoaded, selectedPendingJob, pendingSelectionRef, generationResult,
+    localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
+    invalidateFeed, seedJobFeed, refreshRecentJobs,
+  } = useJobFeed({
+    api, connected: connection === 'connected', job, jobRef, assetFiltersRef,
+    onAsset: receiveJobAsset, operationLabel: studioOperationLabel,
+  });
+  const setJob = useCallback((next: Job | null) => {
+    if (jobRef.current?.id !== next?.id) historySelectionGuard.current.invalidate();
+    jobRef.current = next;
+    if (next) rememberJob(next);
+    setJobState(next);
+  }, [rememberJob]);
   const selectedAsset = assets.find((asset) => asset.id === selectedId) ?? null;
   const reportCard: JobReportCardModel | null = useMemo(() => {
     if (!jobReportMatchesAsset(reportJob, selectedId)) return null;
@@ -294,20 +310,22 @@ export function App() {
   const cloudExport = selectedAsset?.artifacts.find(artifact => artifact.kind === 'cloud_export');
   const cloudExportFormat = selectedAsset?.metadata.output_format;
   const cloudExportLabel = cloudExportFormat === 'gltf' ? 'glTF' : String(cloudExportFormat ?? '').toUpperCase();
+  const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
+  const compressedMesh = hasSelectedMesh && (selectedAsset.metadata.compressed === true || selectedAsset.metadata.operation === 'mesh.compress');
+  const editableMesh = hasSelectedMesh && !compressedMesh;
   const isFbx = selectedAsset?.mime_type === 'application/vnd.autodesk.fbx';
   const quadriflowBackend = runtime?.quadriflow_backend;
   const [installingBackend, setInstallingBackend] = useState(false);
   const isRunning = isActiveJob(job);
-  const recentJobs = useMemo(() => mergeJobRecords(jobSnapshot, job ? [job] : []), [job, jobSnapshot]);
   const pendingGenerationJobs = recentJobs.filter(saved => isGenerationOperation(saved.operation) && isActiveJob(saved));
-  const selectedPendingJob = pendingSelection ? recentJobs.find(saved => saved.id === pendingSelection.id) ?? pendingSelection : null;
+
   const retopologyAssetId = inspector === 'mesh.retopology' && !settingsSection
-    && connection === 'connected' && !isRunning && !pendingGenerationJobs.some(saved => !saved.parameters?.provider && localGenerations.current.has(saved.id))
-    && validQuadTarget && selectedAsset?.mime_type === 'model/gltf-binary' ? selectedAsset.id : null;
+    && connection === 'connected' && !isRunning && !localGenerationActive
+    && validQuadTarget && editableMesh ? selectedAsset.id : null;
   const { checking: checkingRetopology, report: retopologyCheck } = useRetopologyPreflight(api, retopologyAssetId, requestedQuads);
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
   if (generationSource) referenceNames.set(generationSource.id, generationSource.name);
-  const visiblePendingGenerationJobs = pendingGenerationJobs.filter(saved => saved.id === pendingSelection?.id
+  const visiblePendingGenerationJobs = pendingGenerationJobs.filter(saved => saved.id === selectedPendingJob?.id
     || (assetFilters.origin !== 'original' && generationJobName(saved, referenceNames).toLowerCase().includes(assetFilters.query.toLowerCase())));
   const currentDetails = detailsTarget ? recentJobs.find(saved => saved.id === detailsTarget.id) ?? detailsTarget : null;
   const localActivities: StudioActivity[] = [
@@ -379,45 +397,6 @@ export function App() {
     sidebar.showPanel('jobs');
   }
 
-  const publishInventoryAsset = useCallback((asset: Asset) => {
-    const filters = assetFiltersRef.current;
-    const current = filters.allVersions || !asset.model || asset.model.current_asset_id === asset.id;
-    if (!current || !matchesAssetBrowserFilters(asset, filters)) return;
-    const key = inventoryAssetKey(asset, filters);
-    setInventoryAssets(items => {
-      if (items.some(item => inventoryAssetKey(item, filters) === key)) {
-        return items.map(item => inventoryAssetKey(item, filters) === key ? asset : item);
-      }
-      return key === asset.id ? [asset, ...items] : items;
-    });
-  }, []);
-
-  useEffect(() => {
-    const observed = new Map<string, Job['state']>();
-    let newestGenerationResult: Job | undefined;
-    for (const saved of recentJobs) {
-      const prior = observedJobStates.current.get(saved.id);
-      observed.set(saved.id, saved.state);
-      if (!prior || prior === saved.state || saved.id === jobRef.current?.id) continue;
-      const operation = saved.parameters?.recovery_of ? 'Cloud download' : isGenerationOperation(saved.operation) ? generationLabel(saved.parameters?.input_mode) : studioOperationLabel(saved.operation);
-      const input = saved.input_asset_name ?? undefined;
-      if (saved.state === 'running' && prior === 'queued') notify('info', `${operation} started.`, input);
-      if (saved.state === 'succeeded') {
-        if (saved.result?.export_warning) notify('warning', 'Model saved without the extra format.', saved.result.export_warning);
-        else notify('success', `${operation} complete.`, input);
-        if (localGenerations.current.delete(saved.id) && saved.result?.asset_id) newestGenerationResult ??= saved;
-      } else if (saved.state === 'failed') {
-        localGenerations.current.delete(saved.id);
-        notify('error', `${operation} failed.`, saved.error?.message ?? input);
-      } else if (saved.state === 'cancelled') {
-        localGenerations.current.delete(saved.id);
-        notify('info', cancelJobNotice(saved), input);
-      }
-    }
-    if (newestGenerationResult) setGenerationResult(newestGenerationResult);
-    observedJobStates.current = observed;
-  }, [recentJobs]);
-
   async function requestAssetPage(
     filters: AssetBrowserFilters,
     append: boolean,
@@ -486,86 +465,9 @@ export function App() {
 
   function invalidateHistoryRequests() {
     historySelectionGuard.current.invalidate();
-    recentJobsRequestGuard.current.invalidate();
+    invalidateFeed();
     setComparisonLoadingSide(null);
   }
-
-  const refreshRecentJobs = useCallback((): Promise<boolean> => {
-    if (jobFeedInFlight.current) return jobFeedInFlight.current;
-    const requestId = recentJobsRequestGuard.current.begin();
-    const request = api.jobs(JOB_PAGE_SIZE, { includeActive: true }).then(async jobs => {
-      const known = new Set(jobs.map(saved => saved.id));
-      const tracked = new Set(localGenerations.current);
-      if (pendingSelectionRef.current) tracked.add(pendingSelectionRef.current.id);
-      const missing = [...tracked].filter(id => !known.has(id));
-      if (missing.length > 0) {
-        const fetched = await Promise.all(missing.map(id => api.job(id).catch(() => null)));
-        jobs = [...jobs, ...fetched.filter((saved): saved is Job => saved !== null)];
-      }
-      if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
-      setJobSnapshot(current => {
-        const retained = new Set(jobs.map(saved => saved.id));
-        const merged = mergeJobRecords(jobs, current.filter(saved => retained.has(saved.id) || tracked.has(saved.id)
-          || localGenerations.current.has(saved.id) || saved.id === jobRef.current?.id));
-        return [...merged.filter(isActiveJob), ...merged.filter(saved => !isActiveJob(saved)).slice(0, JOB_PAGE_SIZE)];
-      });
-      setJobFeedLoaded(true);
-      for (const saved of jobs) {
-        const assetId = savedJobAssetId(saved);
-        if (!assetId || observedJobResults.current.has(saved.id)) continue;
-        if (saved.id === jobRef.current?.id) {
-          observedJobResults.current.add(saved.id);
-          continue;
-        }
-        if (saved.id === pendingSelectionRef.current?.id || assetFiltersRef.current.kind !== 'mesh') continue;
-        observedJobResults.current.add(saved.id);
-        void api.derivedAsset(assetId).then(asset => {
-          if (asset.id !== assetId) return;
-          publishInventoryAsset(asset);
-          setAssets(current => mergeCachedAssets([asset], current));
-        }).catch(() => { observedJobResults.current.delete(saved.id); });
-      }
-      return true;
-    }).catch(cause => {
-      if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
-      const message = cause instanceof Error ? `Could not refresh recent job records. ${cause.message}` : 'Could not refresh recent job records.';
-      throw new Error(message);
-    }).finally(() => {
-      if (jobFeedInFlight.current === request) jobFeedInFlight.current = null;
-    });
-    jobFeedInFlight.current = request;
-    return request;
-  }, [api, publishInventoryAsset]);
-
-  useEffect(() => {
-    if (connection !== 'connected') return;
-    let timer: number;
-    let stopped = false;
-    let unavailable = false;
-    const poll = async () => {
-      window.clearTimeout(timer);
-      if (document.visibilityState === 'visible') {
-        try {
-          if (await refreshRecentJobs()) unavailable = false;
-        } catch (cause) {
-          if (!stopped && !unavailable) notify('error', cause instanceof Error ? cause.message : 'Could not refresh job history.');
-          unavailable = true;
-        }
-      }
-      if (!stopped) {
-        window.clearTimeout(timer);
-        timer = window.setTimeout(poll, 2000);
-      }
-    };
-    const onVisibilityChange = () => { if (document.visibilityState === 'visible') void poll(); };
-    timer = window.setTimeout(poll, 2000);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [connection, refreshRecentJobs]);
 
   async function refreshJobHistory() {
     try {
@@ -583,8 +485,8 @@ export function App() {
       const response = await api.job(jobId);
       if (!historySelectionGuard.current.isCurrent(requestId)) return;
       if (shouldDeferTrackedJobCompletion(jobRef.current, response)) {
-        recentJobsRequestGuard.current.invalidate();
-        setJobSnapshot(current => mergeJobRecords([response], current));
+        invalidateFeed();
+        rememberJob(response);
         notify('info', 'The live status monitor will apply this result.');
         return;
       }
@@ -616,8 +518,8 @@ export function App() {
         }
       }
 
-      recentJobsRequestGuard.current.invalidate();
-      setJobSnapshot(current => mergeJobRecords([latest], current));
+      invalidateFeed();
+      rememberJob(latest);
 
       if (active) {
         setComparisonPair(null);
@@ -677,8 +579,7 @@ export function App() {
 
   const connect = useCallback(async (announce = false) => {
     historySelectionGuard.current.invalidate();
-    recentJobsRequestGuard.current.invalidate();
-    jobFeedInFlight.current = null;
+    invalidateFeed();
     assetPageRequestGuard.current.invalidate();
     setAssetPageLoading(true);
     setComparisonLoadingSide(null);
@@ -706,10 +607,7 @@ export function App() {
         return mergeCachedAssets(assetPage.items, current.filter((asset) => preservedIds.has(asset.id) && !pageIds.has(asset.id)));
       });
       setAssetNextCursor(assetPage.next_cursor);
-      observedJobResults.current = new Set(jobList.flatMap(saved =>
-        savedJobAssetId(saved) ? [saved.id] : []));
-      setJobSnapshot(jobList);
-      setJobFeedLoaded(true);
+      seedJobFeed(jobList);
       setSelectedId((current) => {
         const next = pendingSelectionRef.current ? null : current && (assetPage.items.some((item) => item.id === current)
           || current === selectedIdRef.current)
@@ -727,7 +625,7 @@ export function App() {
       const message = cause instanceof Error ? cause.message : 'Could not connect to MeshHarbor.';
       notify('error', 'Could not connect to the local engine.', message);
     }
-  }, [api]);
+  }, [api, invalidateFeed, pendingSelectionRef, seedJobFeed]);
 
   useEffect(() => { void connect(); }, [connect]);
 
@@ -750,16 +648,14 @@ export function App() {
   const selectAssetId = useCallback((assetId: string | null) => {
     assetSelectionInteractionRevision.current += 1;
     selectedIdRef.current = assetId;
-    pendingSelectionRef.current = null;
-    setPendingSelection(null);
+    selectPending(null);
     setSelectedId(assetId);
-  }, []);
+  }, [selectPending]);
 
   function selectPendingModel(pending: Job, reveal = false) {
     invalidateHistoryRequests();
     selectAssetId(null);
-    pendingSelectionRef.current = pending;
-    setPendingSelection(pending);
+    selectPending(pending);
     setComparisonPair(null);
     setReportJob(null);
     if (reveal) {
@@ -778,9 +674,8 @@ export function App() {
     void api.derivedAsset(pendingPreviewAssetId).then(asset => {
       if (asset.id !== pendingPreviewAssetId) throw new Error('The generation result did not match the selected job.');
       if (stopped || pendingSelectionRef.current?.id !== pendingPreviewJobId) return;
-      observedJobResults.current.add(pendingPreviewJobId);
-      publishInventoryAsset(asset);
-      setAssets(current => mergeCachedAssets([asset], current));
+      markJobResult(pendingPreviewJobId);
+      receiveJobAsset(asset);
       selectAssetId(asset.id);
     }).catch(cause => {
       if (!stopped && pendingSelectionRef.current?.id === pendingPreviewJobId) {
@@ -788,7 +683,7 @@ export function App() {
       }
     });
     return () => { stopped = true; };
-  }, [api, connection, pendingPreviewAssetId, pendingPreviewJobId, publishInventoryAsset, selectAssetId]);
+  }, [api, connection, pendingPreviewAssetId, pendingPreviewJobId, pendingSelectionRef, markJobResult, receiveJobAsset, selectAssetId]);
 
   useEffect(() => {
     if (!job || !['queued', 'running', 'validating', 'cancelling'].includes(job.state)) return;
@@ -856,7 +751,7 @@ export function App() {
             const advance = shouldAutoSelectComparisonResult(pair, selectedIdRef.current);
             setComparisonPair(pair);
             setReportJob(latest);
-            observedJobResults.current.add(latest.id);
+            markJobResult(latest.id);
             publishInventoryAsset(completedAsset);
             setAssets(current => mergeCachedAssets([completedAsset], current));
             if (advance) {
@@ -1181,7 +1076,7 @@ export function App() {
   }
 
   async function runMeshOperation(operation: MeshOperationId, parameters: Record<string, number | boolean | string> = {}) {
-    if (!selectedAsset || selectedAsset.mime_type !== 'model/gltf-binary' || (operation === 'mesh.retopology' && !retopologyCheck)) return;
+    if (!editableMesh || (operation === 'mesh.retopology' && !retopologyCheck)) return;
     invalidateHistoryRequests();
     setBusy(true);
     setReportJob(null);
@@ -1206,13 +1101,10 @@ export function App() {
         ...generationPayload,
         ...(posedInput ? { view_input: posedInput } : {}),
       });
-      if (isActiveJob(nextJob)) localGenerations.current.add(nextJob.id);
-      if (!observedJobStates.current.has(nextJob.id)) observedJobStates.current.set(nextJob.id, nextJob.state);
-      setJobSnapshot(current => mergeJobRecords([nextJob], current));
+      trackGeneration(nextJob);
       selectPendingModel(nextJob, true);
       const label = generationLabel(generationInput.kind);
       if (nextJob.state === 'succeeded') {
-        setGenerationResult(nextJob);
         notify('success', `${label} complete.`);
       } else if (nextJob.state === 'failed') {
         notify('error', `${label} failed.`, nextJob.error?.message);
@@ -1343,9 +1235,7 @@ export function App() {
       const next = recover ? await api.recoverCloudJob(retryTarget.id)
         : await api.retryJob(retryTarget.id, retryTarget.operation.startsWith('runtime.'));
       if (isGenerationOperation(next.operation)) {
-        localGenerations.current.add(next.id);
-        observedJobStates.current.set(next.id, next.state);
-        setJobSnapshot(current => mergeJobRecords([next], current));
+        trackGeneration(next);
       } else {
         setJob(next);
       }
@@ -1371,11 +1261,7 @@ export function App() {
       if (jobRef.current?.id === updated.id && isActiveJob(jobRef.current)) {
         if (updated.state === 'cancelled' || updated.state === 'cancelling') setJob(updated);
       }
-      if (isGenerationOperation(updated.operation) && updated.state === 'cancelled') {
-        localGenerations.current.delete(updated.id);
-      }
-      if (updated.state === 'cancelled') observedJobStates.current.set(updated.id, updated.state);
-      setJobSnapshot(current => mergeJobRecords([updated], current));
+      recordStop(updated);
       const alreadyStarted = queuedOnly && updated.state !== 'queued' && updated.state !== 'cancelled';
       notify(updated.state === 'cancelled' ? 'success' : !alreadyStarted && updated.state === 'cancelling' ? 'info' : 'warning',
         alreadyStarted ? 'The job already started and was not removed.' : cancelJobNotice(updated), stopTarget.input_asset_name ?? undefined);
@@ -1391,7 +1277,7 @@ export function App() {
   const triangleInputMax = triangleCount ? Math.min(10_000_000, triangleCount - 1) : 10_000_000;
   const triangleSliderMax = Math.max(2, triangleCount ? triangleInputMax : 20_000);
   const validTriangleLimit = Number.isInteger(targetTriangles) && targetTriangles >= 1 && targetTriangles <= triangleInputMax;
-  const canSimplify = selectedAsset?.mime_type === 'model/gltf-binary' && validTriangleLimit && validMaxError
+  const canSimplify = editableMesh && validTriangleLimit && validMaxError
     && operations.some(operation => operation.id === 'mesh.simplify' && operation.implemented);
   const canGenerate = selectedGenerationProfile?.ready === true
     && (cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
@@ -1400,7 +1286,6 @@ export function App() {
     : Boolean(selectedAsset?.source_asset_id || selectedAsset?.model?.generated);
   const activeView: AssetComparisonSide = isComparingResult ? 'result' : 'source';
   const openInspector = inspector;
-  const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
   const comparisonResult = previewComparison
     ? assets.find(asset => asset.id === previewComparison.resultAssetId)
     : null;
@@ -1424,7 +1309,7 @@ export function App() {
       return { ...field, draft, value, valid };
     }) : [];
   const meshToolAvailable = operations.some(operation => operation.id === meshTool?.id && operation.implemented);
-  const canPrepareRetopology = hasSelectedMesh && !busy && !checkingRetopology && connection === 'connected' && !isRunning;
+  const canPrepareRetopology = editableMesh && !busy && !checkingRetopology && connection === 'connected' && !isRunning;
   const processingTool = isRunning && job.operation === meshTool?.id;
   const inspectorTitle = meshTool?.title ?? (openInspector === 'generation' ? 'Generate model' : 'Optimize mesh');
   const exportIsPrimary = shouldHighlightExport(activeView, isRunning, connection === 'connected');
@@ -1466,6 +1351,9 @@ export function App() {
               if (assetFilters.kind !== 'mesh') applyAssetBrowserFilters(EMPTY_ASSET_BROWSER_FILTERS);
               sidebar.showPanel('inventory');
             }}>Choose a 3D model</Button>}
+          {compressedMesh && <p className="text-muted-foreground" role="status">
+            This GLB is compressed. Select an earlier uncompressed version in Version history or import an uncompressed GLB to edit it.
+          </p>}
         </div>
       )}
       {openInspector === 'optimize' && <div className="grid gap-4 p-4 text-xs/relaxed">
@@ -1475,9 +1363,9 @@ export function App() {
             <HelpTip label="About the triangle limit">Set a limit below the source triangle count. If the result cannot meet that limit, no result is saved.</HelpTip>
           </div>
           <Input id="triangle-target" type="number" min="1" max={Math.max(1, triangleInputMax)} step="1" value={targetTriangles}
-            aria-invalid={hasSelectedMesh && !validTriangleLimit} aria-describedby={hasSelectedMesh && !validTriangleLimit ? 'triangle-limit-description' : undefined}
-            onChange={(event) => setTargetTriangles(Number(event.target.value))} disabled={!hasSelectedMesh || triangleInputMax < 1 || isRunning || busy} />
-          {hasSelectedMesh && !validTriangleLimit && <FieldDescription id="triangle-limit-description">
+            aria-invalid={editableMesh && !validTriangleLimit} aria-describedby={editableMesh && !validTriangleLimit ? 'triangle-limit-description' : undefined}
+            onChange={(event) => setTargetTriangles(Number(event.target.value))} disabled={!editableMesh || triangleInputMax < 1 || isRunning || busy} />
+          {editableMesh && !validTriangleLimit && <FieldDescription id="triangle-limit-description">
             {triangleInputMax < 1 ? 'This mesh already has one triangle.'
               : triangleInputMax === 1 ? 'Enter 1 as the triangle limit.'
               : `Enter a whole number from 1 to ${triangleInputMax.toLocaleString()}.`}
@@ -1487,7 +1375,7 @@ export function App() {
           <span>Smaller</span>
           <Slider className="min-w-0 flex-1" aria-label="Triangle limit" min={1} max={triangleSliderMax} step={1}
             value={[Math.max(1, Math.min(targetTriangles, triangleSliderMax))]} onValueChange={([value]) => setTargetTriangles(value)}
-            disabled={!hasSelectedMesh || triangleInputMax <= 1 || isRunning || busy} />
+            disabled={!editableMesh || triangleInputMax <= 1 || isRunning || busy} />
           <span>More detail</span>
         </div>
         <Accordion type="single" collapsible>
@@ -1502,9 +1390,9 @@ export function App() {
                 </div>
                 <Slider aria-label="Quick geometric error adjustment" min={0.001} max={0.08} step={0.001}
                   value={[validMaxError ? Math.max(0.001, Math.min(0.08, maxError)) : 0.02]}
-                  onValueChange={([value]) => setMaxErrorDraft(String(value))} disabled={!hasSelectedMesh || isRunning || busy} />
+                  onValueChange={([value]) => setMaxErrorDraft(String(value))} disabled={!editableMesh || isRunning || busy} />
                 <Input aria-label="Maximum geometric error" aria-invalid={!validMaxError} type="number" min="0" max="1" step="any"
-                  value={maxErrorDraft} onChange={event => setMaxErrorDraft(event.currentTarget.value)} disabled={!hasSelectedMesh || isRunning || busy} />
+                  value={maxErrorDraft} onChange={event => setMaxErrorDraft(event.currentTarget.value)} disabled={!editableMesh || isRunning || busy} />
                 {!validMaxError && <FieldDescription>Enter an error tolerance from 0 to 1.</FieldDescription>}
               </div>
             </AccordionContent>
@@ -1606,13 +1494,13 @@ export function App() {
           <p className="text-muted-foreground">{quadriflowBackend.message}</p>
         )}
         {isMeshToMesh ? <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={processingTool}
-          disabled={!hasSelectedMesh || busy || connection !== 'connected' || isRunning}
+          disabled={!editableMesh || busy || connection !== 'connected' || isRunning}
           onRun={parameters => void runMeshOperation('mesh.retopology_lato2', parameters)}
           onSetup={() => openSettings('models')} /> : <div className="grid gap-2">
           {meshParameters.map(field => <Field key={field.name}>
             <FieldLabel htmlFor={`mesh-parameter-${field.name}`}>{field.label}</FieldLabel>
             <Input id={`mesh-parameter-${field.name}`} type="number" min={field.min} max={field.max} step={field.step}
-              value={field.draft} aria-invalid={!field.valid} disabled={!hasSelectedMesh || busy || isRunning}
+              value={field.draft} aria-invalid={!field.valid} disabled={!editableMesh || busy || isRunning}
               onChange={event => {
                 const draft = event.currentTarget.value;
                 setMeshParameterDrafts(current => ({ ...current, [field.name]: draft }));
@@ -1623,7 +1511,7 @@ export function App() {
             <FieldLabel htmlFor="voxel-resolution">Voxel resolution</FieldLabel>
             <Input id="voxel-resolution" type="number" min={MIN_VOXEL_RESOLUTION} max={MAX_VOXEL_RESOLUTION} step="1"
               value={voxelResolution} aria-invalid={!validVoxelResolution} aria-describedby="voxel-resolution-hint"
-              onChange={event => setVoxelResolution(event.currentTarget.value)} disabled={busy || isRunning} />
+              onChange={event => setVoxelResolution(event.currentTarget.value)} disabled={compressedMesh || busy || isRunning} />
             <FieldDescription id="voxel-resolution-hint">
               {MIN_VOXEL_RESOLUTION}–{MAX_VOXEL_RESOLUTION}. Higher values can preserve more detail but may leave gaps unresolved.
             </FieldDescription>
@@ -1631,7 +1519,7 @@ export function App() {
           {isRetopology && <>
             <Field orientation="horizontal">
               <Checkbox id="use-quad-target" checked={quadTargetEnabled}
-                onCheckedChange={checked => setQuadTargetEnabled(checked === true)} disabled={busy || isRunning} />
+                onCheckedChange={checked => setQuadTargetEnabled(checked === true)} disabled={compressedMesh || busy || isRunning} />
               <FieldLabel htmlFor="use-quad-target">Set target quads</FieldLabel>
               <HelpTip label="About the quad target">Leave off to let QuadriFlow choose the mesh density. A custom target is approximate.</HelpTip>
             </Field>
@@ -1642,7 +1530,7 @@ export function App() {
               </div>
               <Input id="quad-target" type="number" min="4" max="50000" step="1"
                 value={targetQuads} aria-invalid={!validQuadTarget} aria-describedby="quad-range"
-                onChange={event => setTargetQuads(event.currentTarget.value)} disabled={busy || isRunning} />
+                onChange={event => setTargetQuads(event.currentTarget.value)} disabled={compressedMesh || busy || isRunning} />
             </Field>}
             {(checkingRetopology || retopologyCheck) && <div className="flex items-center gap-1 text-muted-foreground">
               <span role="status" className="flex items-center gap-1">
@@ -1673,7 +1561,7 @@ export function App() {
           {!processingTool && (
             <Button
               className="w-full"
-              disabled={!hasSelectedMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning
+              disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning
                 || (isRetopology && !retopologyCheck) || (isVoxelRemesh && !validVoxelResolution)
                 || meshParameters.some(field => !field.valid)}
               onClick={() => void runMeshOperation(meshTool.id, isVoxelRemesh ? { resolution: requestedVoxelResolution }
@@ -1790,7 +1678,7 @@ export function App() {
           <input ref={inventoryInputRef} className="sr-only" aria-label="Choose image files" tabIndex={-1} type="file" multiple accept=".png,.jpg,.jpeg,image/png,image/jpeg" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
             <WorkbenchLayout state={settingsSection && sidebar.narrow ? { ...sidebar, open: false } : sidebar} inspector={toolInspector} tools={toolRail}
               content={sidebar.panel === 'jobs' ?
-                <JobsPanel api={api} jobs={recentJobs} localActivities={localActivities} focusedJobId={focusedJobId}
+                <JobsPanel api={api} jobs={historyJobs} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
                   connection={connection} loaded={jobFeedLoaded} resultBlocked={isRunning} retryBlocked={busy || isRunning}
                   operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect(true)}
                   onStop={requestStop} onDetails={showJobDetails}
@@ -1839,7 +1727,7 @@ export function App() {
                 </div>
                 <div className="grid min-w-0 gap-3 px-3 py-3">
                 {assetFilters.kind === 'mesh' && <PendingGenerationCards jobs={visiblePendingGenerationJobs} sources={referenceNames}
-                  selectedId={pendingSelection?.id ?? null} onSelect={pending => selectPendingModel(pending)} />}
+                  selectedId={selectedPendingJob?.id ?? null} onSelect={pending => selectPendingModel(pending)} />}
                 {matchingAssets.length > 0 && <p className="text-xs text-muted-foreground" aria-live="polite">
                   {assetPageLoading ? 'Loading assets…' : `${matchingAssets.length} loaded ${hasActiveAssetFilters ? 'result' : 'asset'}${matchingAssets.length === 1 ? '' : 's'}`}
                 </p>}
