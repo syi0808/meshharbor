@@ -42,10 +42,20 @@ def weights(module, permutation=None):
     return cached
 
 
-def _project(module, value):
+def _projection_parts(module, value):
+    # Keep the FP16 matrix product separate from its bias. The flow stacks
+    # can add the bias in the same pass as the FP32 residual update.
     kernel, bias = weights(module)
-    result = value @ kernel.T
+    return value @ kernel.T, bias
+
+
+def _with_bias(projection):
+    result, bias = projection
     return result if bias is None else result + bias
+
+
+def _project(module, value):
+    return _with_bias(_projection_parts(module, value))
 
 
 def linear(module, value):
@@ -117,14 +127,14 @@ def _bias_gelu(hidden, bias, table):
     return mx.take(table, values.view(mx.uint16))
 
 
-def _gelu_projection(layers, value):
+def _mlp_parts(layers, value):
     kernel, bias = weights(layers[0])
     activated = _bias_gelu(value @ kernel.T, bias, _gelu_table(layers[1].approximate))
-    return _project(layers[2], activated)
+    return _projection_parts(layers[2], activated)
 
 
 def _gelu_mlp(layers, value):
-    return tensor(_gelu_projection(layers, value), torch.float32)
+    return tensor(_with_bias(_mlp_parts(layers, value)), torch.float32)
 
 
 class FlowMLP(nn.Sequential):
@@ -345,8 +355,8 @@ class VertexAttention(nn.Module):
             return output
         return None
 
-    def project(self, source, features, context=None, null=False):
-        """Run the projections and attention without leaving Metal."""
+    def projection_parts(self, source, features, context=None, null=False):
+        """Return the output matrix product and its pending FP16 bias."""
         layer = self.layer
         n = len(features)
         heads = layer.num_heads
@@ -367,17 +377,19 @@ class VertexAttention(nn.Module):
             qkv = _attention_layout(q) + kv
         attended = mx.fast.scaled_dot_product_attention(*qkv, scale=width ** -0.5)
         output = attended[0].transpose(1, 0, 2).reshape(n, layer.channels)
-        projected = _project(layer.to_out, output)
+        projection = _projection_parts(layer.to_out, output)
         if context is None and self._share_guidance:
-            self._pending_guidance = features, source.coords.clone(), layer.rope.freqs.clone(), projected
+            self._pending_guidance = features, source.coords.clone(), layer.rope.freqs.clone(), projection
         # With all-zero context, projected keys and values are identical.
         # Keep one row only after checking a full-size Metal evaluation.
         if null:
+            projected = _with_bias(projection)
             bits = projected.view(mx.uint16)
             if mx.array_equal(bits, mx.broadcast_to(bits[:1], bits.shape)).item():
                 self._null_row = tensor(projected[0], torch.float32)
                 self._null_shape = (source.feats.shape, context.shape)
-        return projected
+            return projected, None
+        return projection
 
     def forward(self, source, context=None):
         x = source.feats
@@ -390,7 +402,8 @@ class VertexAttention(nn.Module):
         null = context is not None and context.shape[1] and not torch.count_nonzero(context)
         if null and self._null_shape == (x.shape, context.shape):
             return source.replace(self._null_row.expand_as(x).clone())
-        return source.replace(tensor(self.project(source, array(x), context, null), x.dtype))
+        projection = self.projection_parts(source, array(x), context, null)
+        return source.replace(tensor(_with_bias(projection), x.dtype))
 
 
 @lru_cache(maxsize=1)
@@ -476,9 +489,12 @@ def _flow_norm(x, scale=None, shift=None):
 
 
 @mx.compile
-def _gated_residual(x, projected, gate):
-    # Both factors came from FP16 projections; their product is exact in FP32.
-    return x + projected.astype(mx.float32) * gate
+def _flow_residual(x, projection, gate=None, offset=None):
+    # Round the bias sum to FP16 *before* the FP32 multiply. The optional
+    # cached null attention row must be added after the self residual.
+    update = _with_bias(projection).astype(mx.float32)
+    result = x + (update if gate is None else update * gate)
+    return result if offset is None else result + offset
 
 
 def _vertex_cross_input(block, x):
@@ -490,12 +506,13 @@ def _verify_vertex_transforms(block, features, mod):
     # rows without running attention twice or disturbing either CFG cache.
     shift, scale, gate = block.adaLN_modulation(mod).chunk(6, dim=1)[:3]
     expected = (block.norm1(features) * (1 + scale) + shift).half()
-    residual = features + expected.float() * gate
+    # Use the real modulation rows as a test bias and cached offset.
+    residual = features + (expected + shift.half()).float() * gate + scale
     affine = block.norm2(residual).half()
     try:
         x = array(features, mx.float32)
         h = _flow_norm(x, array(1 + scale, mx.float32), array(shift, mx.float32))
-        y = _gated_residual(x, h, array(gate, mx.float32))
+        y = _flow_residual(x, (h, array(shift[0])), array(gate[0], mx.float32), array(scale[0], mx.float32))
         z = _vertex_cross_input(block, y)
         return all(mx.array_equal(actual.view(bits), array(ref, actual.dtype).view(bits)).item()
                    for actual, ref, bits in ((h, expected, mx.uint16), (y, residual, mx.uint32),
@@ -508,17 +525,18 @@ def _vertex_block(block, source, x, activated, context, null):
     mod = _project(block.adaLN_modulation[1], activated).astype(mx.float32).reshape(6, 768)
     shift, scale, gate, shift2, scale2, gate2 = (mod[i] for i in range(6))
     h = _flow_norm(x, 1 + scale, shift)
-    x = _gated_residual(x, block.self_attn.project(source, h), gate)
+    attention = block.self_attn.projection_parts(source, h)
 
     cross = block.cross_attn
     if null and cross._null_shape == (source.feats.shape, context.shape):
-        x = x + array(cross._null_row, mx.float32)
+        x = _flow_residual(x, attention, gate, array(cross._null_row, mx.float32))
     else:
+        x = _flow_residual(x, attention, gate)
         h = _vertex_cross_input(block, x)
-        x = x + cross.project(source, h, context, null).astype(mx.float32)
+        x = _flow_residual(x, cross.projection_parts(source, h, context, null))
 
     h = _flow_norm(x, 1 + scale2, shift2)
-    return _gated_residual(x, _gelu_projection(block.mlp.mlp, h), gate2)
+    return _flow_residual(x, _mlp_parts(block.mlp.mlp, h), gate2)
 
 
 class VertexFlowStack(nn.Module):
@@ -628,15 +646,16 @@ def _topology_kv(layer, context):
     return array(layer.norm_k_ca(k)), array(v)
 
 
-def _topology_projection(projection, heads, mask=None):
+def _topology_parts(projection, heads, mask=None):
     attended = mx.fast.scaled_dot_product_attention(*heads, scale=0.125, mask=mask)
     output = attended.transpose(0, 2, 1, 3).reshape(1, -1, 768)
-    return _project(projection, output)
+    result, bias = _projection_parts(projection, output)
+    return result[0], bias
 
 
 def _topology_attention(projection, heads, valid):
     mask = array(valid.view(1, 1, 1, -1), mx.bool_)
-    return tensor(_topology_projection(projection, heads, mask), torch.float32)
+    return tensor(_with_bias(_topology_parts(projection, heads, mask))[None], torch.float32)
 
 
 def _topology_tokens(x, mask):
@@ -711,14 +730,14 @@ class TopologyBlock(nn.Module):
         h = _flow_norm(x, 1 + scale, shift)
         packed = _project(layer.qkv, h).reshape(-1, 3, 12, 64)
         heads = _metal_topology_heads(packed, (layer.norm_q, layer.norm_k), phases)
-        x = _gated_residual(x, _topology_projection(layer.proj_out, heads)[0], gate)
+        x = _flow_residual(x, _topology_parts(layer.proj_out, heads), gate)
 
         query = _project(layer.q_ca, _flow_norm(x)).reshape(-1, 1, 12, 64)
         q, = _metal_topology_heads(query, (layer.norm_q_ca,), None)
         kv = self._cache.keys_values(layer, context)
-        x = _gated_residual(x, _topology_projection(layer.proj_ca_out, (q, *kv))[0], cross_gate)
+        x = _flow_residual(x, _topology_parts(layer.proj_ca_out, (q, *kv)), cross_gate)
         h = _flow_norm(x, 1 + scale2, shift2)
-        return _gated_residual(x, _gelu_projection(layer.mlp, h), gate2)
+        return _flow_residual(x, _mlp_parts(layer.mlp, h), gate2)
 
 
 class TopologyFlowStack(nn.Module):
