@@ -276,3 +276,33 @@ for (const state of ['succeeded', 'failed', 'cancelled']) {
     expect(requests).toBe(1);
   });
 }
+
+test('a full page of new completions reopens the history cursor without losing cached jobs', async ({ page, studioOrigin }) => {
+  const now = Date.now();
+  const all = Array.from({ length: 45 }, (_, i) => ({
+    id: 'finished_' + i, operation: 'mesh.cleanup', state: 'succeeded', progress: 100,
+    created_at: String(now - 5000 - i), updated_at: String(now - i), input_asset_name: 'panel_' + i + '.glb',
+  }));
+  let records = all.slice(25);
+  const cursors = [];
+  await page.route('**/api/v1/jobs?*', route => {
+    const before = new URL(route.request().url()).searchParams.get('before');
+    if (before) cursors.push(before);
+    const start = before ? records.findIndex(job => job.id === before) + 1 : 0;
+    return route.fulfill({ json: records.slice(start, start + 20) });
+  });
+  await page.goto(studioOrigin + '/jobs');
+  const history = page.getByRole('region', { name: 'History' });
+  const older = history.getByRole('button', { name: 'Load older jobs' });
+  await expect(history.getByRole('listitem')).toHaveCount(20);
+  await older.click();
+  await expect(older).toHaveCount(0);
+  records = all;
+  await expect(history.getByRole('listitem')).toHaveCount(40);
+  await older.click();
+  await expect(history.getByRole('listitem')).toHaveCount(45);
+  await older.click();
+  await expect(older).toHaveCount(0);
+  expect(cursors).toEqual(['finished_44', 'finished_19', 'finished_39']);
+  await expect(history.getByText(/^panel_\d+\.glb$/)).toHaveText(all.map(job => job.input_asset_name));
+});

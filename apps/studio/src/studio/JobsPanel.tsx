@@ -63,10 +63,15 @@ export function PendingGenerationCards({ jobs, sources, selectedId, onSelect }: 
   </section>;
 }
 
-export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGeneration, connection, loaded, resultBlocked, retryBlocked,
+function olderCursor(page: Job[]) {
+  return page.length === JOB_PAGE_SIZE ? page[page.length - 1].id : null;
+}
+
+export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobId, selectedGeneration, connection, loaded, resultBlocked, retryBlocked,
   operationLabel, onReconnect, onRefresh, onLoadOlder, onViewResult, onStop, onDetails, onRetry }: {
   api: MeshHarborApi;
   jobs: Job[];
+  historyPage: Job[];
   localActivities: StudioActivity[];
   focusedJobId: string | null;
   selectedGeneration: Job | null;
@@ -84,7 +89,7 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGe
   onDetails: (job: Job, trigger: HTMLButtonElement) => void;
 }) {
   const [historyCache, setHistoryCache] = useState<Job[]>([]);
-  const [oldestReached, setOldestReached] = useState(false);
+  const [pagination, setPagination] = useState(() => ({ head: historyPage, before: olderCursor(historyPage) }));
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [queue, setQueue] = useState<string[]>([]);
@@ -107,8 +112,18 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGe
   const activeCount = active.length + localActivities.length;
   const now = useJobClock(activeCount > 0 || queued.length > 0);
   useEffect(() => {
-    setHistoryCache(current => mergeJobRecords(jobs.filter(job => !isActiveJob(job)), current));
-  }, [jobs]);
+    const completed = mergeJobRecords(historyPage, jobs.filter(job => !isActiveJob(job)));
+    setHistoryCache(current => mergeJobRecords(completed, current));
+  }, [historyPage, jobs]);
+  useEffect(() => {
+    // Only server pages prove continuity. A burst of completions can leave a
+    // gap before the cached rows, even when we had reached the end earlier.
+    setPagination(current => {
+      const previous = new Set(current.head.map(job => job.id));
+      const contiguous = historyPage.some(job => previous.has(job.id));
+      return { head: historyPage, before: contiguous ? current.before : olderCursor(historyPage) };
+    });
+  }, [historyPage]);
   useEffect(() => {
     if (focused) focusRow.current?.scrollIntoView({ block: 'nearest' });
   }, [focused, focusedJobId]);
@@ -153,13 +168,13 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGe
   }
 
   async function loadOlder() {
-    const before = history.at(-1)?.id;
+    const { before } = pagination;
     if (!before || loadingOlder) return;
     setLoadingOlder(true);
     try {
       const next = await onLoadOlder(before);
       setHistoryCache(current => mergeJobRecords(current, next));
-      setOldestReached(next.length < JOB_PAGE_SIZE);
+      setPagination(current => current.before === before ? { ...current, before: olderCursor(next) } : current);
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'Could not load older jobs.');
     } finally {
@@ -256,7 +271,7 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, selectedGe
           {history.length > 0 ? <ItemGroup>{history.map(job => renderJob(job))}</ItemGroup> : <Empty>
             <EmptyHeader><EmptyDescription>{loaded ? 'No finished jobs yet.' : 'Job history is not available yet.'}</EmptyDescription></EmptyHeader>
           </Empty>}
-          {!oldestReached && history.length >= JOB_PAGE_SIZE && <Button variant="outline" size="sm" className="justify-self-start"
+          {pagination.before && <Button variant="outline" size="sm" className="justify-self-start"
             disabled={loadingOlder || connection !== 'connected'} onClick={() => void loadOlder()}>{loadingOlder ? 'Loading…' : 'Load older jobs'}</Button>}
         </CardContent>
       </Card>
