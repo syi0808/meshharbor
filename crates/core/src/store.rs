@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::{AssetDescriptor, inspect_asset};
 
 mod library;
+mod schema;
 pub(crate) use library::trashed_model_error;
 pub use library::{LibraryAction, LibraryStatus};
 
@@ -259,111 +260,7 @@ impl Store {
         )?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS assets (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('image', 'mesh')),
-                mime_type TEXT NOT NULL,
-                sha256 TEXT NOT NULL,
-                byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
-                source_asset_id TEXT REFERENCES assets(id) ON DELETE RESTRICT,
-                metadata_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS assets_page_idx ON assets(created_at DESC,id ASC);
-            DROP INDEX IF EXISTS assets_created_at_idx;
-            CREATE TABLE IF NOT EXISTS artifacts (
-                id TEXT PRIMARY KEY,
-                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
-                kind TEXT NOT NULL,
-                sha256 TEXT NOT NULL,
-                byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
-                mime_type TEXT NOT NULL,
-                storage_path TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS artifacts_asset_idx ON artifacts(asset_id, created_at);
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                operation TEXT NOT NULL,
-                state TEXT NOT NULL,
-                input_asset_id TEXT REFERENCES assets(id) ON DELETE RESTRICT,
-                parameters_json TEXT NOT NULL,
-                progress INTEGER NOT NULL DEFAULT 0 CHECK(progress BETWEEN 0 AND 100),
-                result_json TEXT,
-                error_json TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                started_at TEXT,
-                stage TEXT
-            );
-            CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs(created_at DESC);
-            CREATE INDEX IF NOT EXISTS jobs_updated_at_idx ON jobs(updated_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS jobs_active_idx ON jobs(updated_at DESC, id DESC)
-                WHERE state NOT IN ('succeeded','failed','cancelled');
-            CREATE TABLE IF NOT EXISTS job_steps (
-                id INTEGER PRIMARY KEY,
-                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                state TEXT NOT NULL,
-                stage TEXT,
-                at TEXT NOT NULL,
-                message TEXT
-            );
-            CREATE INDEX IF NOT EXISTS job_steps_job_idx ON job_steps(job_id, id);
-            CREATE TABLE IF NOT EXISTS job_commands (
-                id INTEGER PRIMARY KEY,
-                step_id INTEGER NOT NULL REFERENCES job_steps(id) ON DELETE CASCADE,
-                argv_json TEXT NOT NULL,
-                cwd TEXT,
-                started_at TEXT NOT NULL,
-                ended_at TEXT,
-                outcome TEXT,
-                stdout TEXT NOT NULL DEFAULT '',
-                stderr TEXT NOT NULL DEFAULT '',
-                truncated INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS job_commands_step_idx ON job_commands(step_id, id);",
-        )?;
-        let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let columns = {
-            let mut statement = migration.prepare("PRAGMA table_info(jobs)")?;
-            statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        if !columns.iter().any(|column| column == "started_at") {
-            migration.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT", [])?;
-        }
-        if !columns.iter().any(|column| column == "stage") {
-            migration.execute("ALTER TABLE jobs ADD COLUMN stage TEXT", [])?;
-        }
-        if !columns.iter().any(|column| column == "service_owner") {
-            migration.execute("ALTER TABLE jobs ADD COLUMN service_owner TEXT", [])?;
-        }
-        migration.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS job_steps_on_insert AFTER INSERT ON jobs BEGIN
-                INSERT INTO job_steps(job_id,state,stage,at) VALUES (NEW.id,NEW.state,NEW.stage,NEW.updated_at);
-             END;
-             CREATE TRIGGER IF NOT EXISTS job_steps_on_update AFTER UPDATE ON jobs
-             WHEN OLD.state IS NOT NEW.state OR OLD.stage IS NOT NEW.stage BEGIN
-                INSERT INTO job_steps(job_id,state,stage,at) VALUES
-                    (NEW.id,NEW.state,CASE WHEN NEW.state='running' THEN NEW.stage END,NEW.updated_at);
-             END;",
-        )?;
-        migrate_model_versions(&migration)?;
-        migration.execute_batch(
-            "CREATE TABLE IF NOT EXISTS library_items (
-                root_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE RESTRICT,
-                label TEXT, trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))
-             );
-             CREATE INDEX IF NOT EXISTS assets_cloud_task_idx ON assets(
-                json_extract(metadata_json,'$.provider'), json_extract(metadata_json,'$.cloud_task_id')
-             ) WHERE id=model_id AND json_extract(metadata_json,'$.cloud_task_id') IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS pending_artifact_deletions (sha256 TEXT PRIMARY KEY);",
-        )?;
-        library::migrate_model_views(&migration)?;
-        migration.commit()?;
+        schema::migrate(&mut connection)?;
         Ok(Self {
             root,
             artifact_root,
@@ -1796,43 +1693,6 @@ fn cloud_asset_id(conn: &Connection, provider: &str, task: &str) -> CoreResult<O
         "SELECT id FROM assets WHERE id=model_id AND json_extract(metadata_json,'$.provider')=?1
         AND json_extract(metadata_json,'$.cloud_task_id')=?2 LIMIT 1",
         params![provider, task], |row| row.get(0)).optional()?)
-}
-
-fn migrate_model_versions(transaction: &Transaction<'_>) -> CoreResult<()> {
-    let has_model_id: bool = transaction.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('assets') WHERE name='model_id')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_model_id {
-        return Ok(());
-    }
-    transaction.execute_batch(
-        "ALTER TABLE assets ADD COLUMN model_id TEXT REFERENCES assets(id) ON DELETE RESTRICT;
-         ALTER TABLE assets ADD COLUMN model_version INTEGER CHECK(model_version > 0);
-         CREATE INDEX assets_source_idx ON assets(source_asset_id);
-         CREATE TABLE model_heads (
-            model_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE RESTRICT,
-            current_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT
-         );
-         WITH RECURSIVE lineage(asset_id, root_id) AS (
-            SELECT mesh.id,mesh.id FROM assets AS mesh
-            LEFT JOIN assets AS parent ON parent.id=mesh.source_asset_id
-            WHERE mesh.kind='mesh' AND (parent.kind IS NULL OR parent.kind<>'mesh')
-            UNION ALL
-            SELECT child.id,lineage.root_id FROM lineage
-            JOIN assets AS child ON child.source_asset_id=lineage.asset_id AND child.kind='mesh'
-         ), numbered AS (
-            SELECT lineage.asset_id,lineage.root_id,row_number() OVER (PARTITION BY lineage.root_id ORDER BY mesh.rowid) AS number
-            FROM lineage JOIN assets AS mesh ON mesh.id=lineage.asset_id
-         )
-         UPDATE assets SET model_id=numbered.root_id,model_version=numbered.number FROM numbered WHERE assets.id=numbered.asset_id;
-         CREATE UNIQUE INDEX assets_model_idx ON assets(model_id,model_version);
-         INSERT INTO model_heads(model_id,current_asset_id)
-         SELECT root.id,(SELECT id FROM assets WHERE model_id=root.id ORDER BY model_version DESC LIMIT 1)
-         FROM assets AS root WHERE root.model_id=root.id;",
-    )?;
-    Ok(())
 }
 
 fn job_state_from_transaction(transaction: &Transaction<'_>, id: &str) -> CoreResult<JobState> {
