@@ -6,27 +6,68 @@ from PIL import Image
 import torch
 
 
+def _grid_crossings(start, end, size):
+    """Flatten variable-length spans into (span id, grid line) for start < line <= end."""
+    first = np.floor(start).astype(np.int32).clip(0, size - 1)
+    last = np.floor(end).astype(np.int32).clip(0, size - 1)
+    lengths = last - first
+    spans = np.repeat(np.arange(len(lengths)), lengths)
+    # Number each span backwards from its inclusive last grid line.
+    lines = np.arange(1, len(spans) + 1) + (last - lengths.cumsum())[spans]
+    return spans, lines
+
+
+def _mark_grid_edges(triangles, occupied):
+    """Intersect the surface with grid edges parallel to the local Z axis."""
+    size = len(occupied)
+    order = np.argsort(triangles[:, :, 1], axis=1, kind="stable")
+    sorted_points = triangles[np.arange(len(order))[:, None], order]
+    rows, y = _grid_crossings(sorted_points[:, 0, 1], sorted_points[:, 2, 1], size)
+    low, middle, high = sorted_points[rows].transpose(1, 0, 2)
+    # Both sides of a scanline start at the same tip of the triangle.
+    lower = (y <= middle[:, 1])[:, None]
+    tip = np.where(lower, low, high)
+
+    def intersect(side):
+        weight = ((y - tip[:, 1]) / (side[:, 1] - tip[:, 1]))[:, None]
+        return (1 - weight) * tip[:, ::2] + weight * side[:, ::2]
+
+    a = intersect(middle)
+    b = intersect(np.where(lower, high, low))
+    ordered = (a[:, 0] <= b[:, 0])[:, None]
+    left, right = np.where(ordered, a, b), np.where(ordered, b, a)
+    hits, x = _grid_crossings(left[:, 0], right[:, 0], size)
+    weight = (x - left[hits, 0]) / (right[hits, 0] - left[hits, 0])
+    z = np.floor((1 - weight) * left[hits, 1] + weight * right[hits, 1]).astype(np.int32)
+    valid = (z >= 0) & (z < size)
+    x, y, z = x[valid], y[hits[valid]], z[valid]
+    for dx in (0, 1):
+        for dy in (0, 1):
+            occupied[x - dx, y - dy, z] = True
+
+
 def mesh_voxels(vertices, faces, grid_size, aabb):
     if not isinstance(grid_size, int) or not 1 <= grid_size <= 128:
         raise ValueError("Unexpected LATO.2 voxel grid size")
-    positions = (np.asarray(vertices, dtype=np.float64) - np.asarray(aabb[0])) * grid_size
-    occupied = np.zeros((grid_size, grid_size, grid_size), dtype=bool)
-    eye = np.eye(3)
-    candidates_total = 0
-    for triangle in positions[np.asarray(faces)]:
-        low = np.floor(triangle.min(axis=0) - 1e-6).astype(int).clip(0, grid_size - 1)
-        high = np.floor(triangle.max(axis=0) + 1e-6).astype(int).clip(0, grid_size - 1)
-        candidates_total += np.prod(high - low + 1)
-        if candidates_total > 15_000_000:
-            raise ValueError("Mesh conditioning exceeds the CPU voxel traversal budget")
-        cells = np.mgrid[low[0]:high[0] + 1, low[1]:high[1] + 1, low[2]:high[2] + 1].reshape(3, -1).T
-        edges = np.roll(triangle, -1, axis=0) - triangle
-        axes = np.concatenate((eye, np.cross(edges[0], edges[1])[None], np.cross(edges[:, None], eye[None]).reshape(-1, 3)))
-        interval = triangle @ axes.T
-        midpoints = (cells + 0.5) @ axes.T
-        radius = abs(axes).sum(axis=1) * 0.5 + 1e-6
-        keep = np.all((midpoints + radius >= interval.min(axis=0)) & (midpoints - radius <= interval.max(axis=0)), axis=1)
-        occupied[tuple(cells[keep].T)] = True
+    # Match the pinned converter's FP32 translation before double-precision
+    # interpolation. LATO.2 needs only the occupied cells, not dual vertices.
+    lower, upper = np.asarray(aabb, dtype=np.float32)
+    cell_size = (upper - lower) / grid_size
+    positions = (np.asarray(vertices, dtype=np.float32) - lower).astype(np.float64) / cell_size
+    faces = np.asarray(faces)
+    occupied = np.zeros((grid_size,) * 3, dtype=bool)
+    # Bound both total traversal and the size of each expanded scanline batch.
+    cells = np.floor(positions).astype(np.int32).clip(0, grid_size - 1)
+    work = np.prod(np.ptp(cells[faces], axis=1) + 1, axis=1).cumsum()
+    if len(work) and work[-1] > 15_000_000:
+        raise ValueError("Mesh conditioning exceeds the CPU voxel traversal budget")
+    start = 0
+    while start < len(work):
+        end = np.searchsorted(work, work[start] + 65536, side="right")
+        triangles = positions[faces[start:end]]
+        for axes in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            _mark_grid_edges(triangles[:, :, axes], occupied.transpose(axes))
+        start = end
     return torch.from_numpy(np.argwhere(occupied).astype(np.int32)), None, None
 
 

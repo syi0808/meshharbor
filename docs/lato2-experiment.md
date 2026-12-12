@@ -19,6 +19,10 @@ Both Image to 3D and Mesh to Mesh run the vertex and topology flows. For the pin
 
 Single-mesh vertex attention also avoids repacking Q/K/V between rotary embedding and normalization. Those two operations still run in PyTorch, while attention and the output projection run together on MLX. Multi-batch inputs retain the packed attention implementation. No flow step counts, vertex targets, or checkpoint formats change.
 
+For Mesh to Mesh, the MLX worker builds the 64³ conditioning grid by intersecting the quantized surface with grid edges along all three axes. Each intersection activates the four cells sharing that edge. Previously any overlapping triangle activated a cell, including small triangles wholly inside a cell. This changes the sparse input to both flows, so even a fixed seed can produce different predictions. The CPU implementation batches scanlines and only computes the occupied coordinates used by LATO.2. It does not solve for dual vertices.
+
+The coordinate checks use the [pinned o-voxel intersection routine](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/o-voxel/src/convert/flexible_dual_grid.cpp) as a reference. On the upstream Crocodile and Spaceman meshes at 64³, the sorted coordinates matched the reference (8,358 and 9,625 active cells respectively). This is not a guarantee of parity for all floating-point grid ties or for the rest of the CUDA pipeline.
+
 To run the Metal operator checks without loading model weights, use the LATO.2 MLX interpreter from the repository root: `python -B -m unittest discover -s crates/core/src/lato2_mlx -p 'test_*.py'`.
 
 ## Mesh To Mesh
