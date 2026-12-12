@@ -1932,11 +1932,11 @@ async fn start_simplify_job(
     target_triangles: u64,
     max_error: f32,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    core.check_simplify_asset(asset_id, target_triangles, max_error)?;
-    let (job, reserved) = scheduler.submit(
+    let source = core.check_simplify_asset(asset_id, target_triangles, max_error)?;
+    let (job, reserved) = scheduler.submit_mesh(
         core.store(),
         "mesh.simplify",
-        Some(asset_id),
+        &source,
         &json!({"target_triangles":target_triangles,"max_error":max_error}),
     )?;
     let job_id = job.id.clone();
@@ -1971,8 +1971,8 @@ async fn start_mesh_operation_job(
     parameters: Value,
 ) -> Result<meshharbor_core::Job, CoreError> {
     core.check_mesh_operation(operation, &parameters)?;
-    core.mesh_processing_source(asset_id, operation)?;
-    let (job, reserved) = scheduler.submit(core.store(), operation, Some(asset_id), &parameters)?;
+    let source = core.mesh_processing_source(asset_id, operation)?;
+    let (job, reserved) = scheduler.submit_mesh(core.store(), operation, &source, &parameters)?;
     let job_id = job.id.clone();
     let worker_operation = operation.to_string();
     let worker_asset_id = asset_id.to_owned();

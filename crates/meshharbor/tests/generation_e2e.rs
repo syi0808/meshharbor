@@ -769,6 +769,46 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         false
     });
     assert!(at_worker_stage);
+
+    // The inference worker cannot finish until we release its marker. An
+    // independent small edit must commit its version and result meanwhile.
+    let (status, body) = http_request(
+        address,
+        "POST",
+        &format!("/api/v1/assets/{generated_asset_id}/cleanup"),
+        &[
+            ("Authorization", authorization.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let edit: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(edit["state"], "running");
+    let store = meshharbor_core::Store::open(&data_dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let version = loop {
+        let saved = store
+            .get_job(edit["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        if saved.state == meshharbor_core::JobState::Succeeded {
+            let result = saved.result.unwrap();
+            assert!(result["report"].is_object());
+            break store
+                .get_asset(result["asset_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Edit failed to complete: {saved:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(version.model_version, Some(2));
+    assert_eq!(read_job()["state"], "running");
     let (status, body) = http_request(
         address,
         "POST",
@@ -799,17 +839,8 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         hold_generation.is_file(),
         "the test did not release the worker"
     );
-    let store = meshharbor_core::Store::open(&data_dir).unwrap();
-    assert_eq!(store.list_assets(10).unwrap().len(), 2);
+    assert_eq!(store.list_assets(10).unwrap().len(), 3);
     assert_eq!(fs::read_dir(store.staging_root()).unwrap().count(), 0);
-    let version = store
-        .import_derived_asset(
-            "new-version.glb",
-            &runtime.generated_glb,
-            generated_asset_id,
-            json!({"operation":"mesh.cleanup"}),
-        )
-        .unwrap();
     let model_page = engine_cli(&["models", "list", "--generated", "true"]);
     assert_eq!(model_page["items"][0]["id"], version.id);
     let restored = mcp.tool("engine_models", json!({"request":{"action":"restore","model_id":generated_asset_id,"asset_id":generated_asset_id}}));
