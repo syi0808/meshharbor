@@ -198,6 +198,11 @@ impl OperationCore {
                 crate::glb::COMPRESSED_GUIDANCE
             )));
         }
+        if source.metadata["has_animations"] == true {
+            return Err(CoreError::InvalidInput(format!(
+                "Cannot run {operation} on an animated GLB. Import a static GLB to edit this model."
+            )));
+        }
         Ok(source)
     }
 

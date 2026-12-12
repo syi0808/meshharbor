@@ -2060,12 +2060,21 @@ async fn unreachable_simplification_limit_fails_the_job_without_creating_an_asse
 }
 
 #[tokio::test]
-async fn mesh_routes_reject_images_and_compressed_versions_before_queueing() {
+async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
     let root = tempfile::tempdir().unwrap();
     let core = OperationCore::open(root.path()).unwrap();
     let image = core.import_asset("image.png", &minimal_png()).unwrap();
     let mesh = core
         .import_asset("square.glb", &minimal_triangle_glb())
+        .unwrap();
+    let animated = core
+        .store()
+        .import_derived_asset(
+            "animated.glb",
+            &minimal_triangle_glb(),
+            &mesh.id,
+            json!({"has_animations":true}),
+        )
         .unwrap();
     // Older compressed versions only carried the operation, not the new flag.
     let compressed = core
@@ -2092,6 +2101,12 @@ async fn mesh_routes_reject_images_and_compressed_versions_before_queueing() {
         ),
         (&image, "cleanup", json!({})),
         (&compressed, "cleanup", json!({})),
+        (&animated, "cleanup", json!({})),
+        (
+            &animated,
+            "simplify",
+            json!({"target_triangles":2,"max_error":1.0}),
+        ),
     ] {
         let response = app
             .clone()
@@ -2113,6 +2128,8 @@ async fn mesh_routes_reject_images_and_compressed_versions_before_queueing() {
         let message = error["error"].as_str().unwrap();
         if asset.id == compressed.id {
             assert!(message.contains("mesh.cleanup") && message.contains("Version history"));
+        } else if asset.id == animated.id {
+            assert!(message.contains("animated GLB") && message.contains("static GLB"));
         } else {
             assert!(message.contains("GLB mesh"));
         }

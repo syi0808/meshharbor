@@ -247,7 +247,7 @@ test('library labels and Trash survive a refresh without renaming the stored fil
 
 test('Trash identifies the retained model that still needs a reference image', async ({ page, studioOrigin }) => {
   await page.route('**/api/v1/library', route => route.fulfill({ json: {
-    stored_bytes: 1024, trash_bytes: 256, trash_count: 1, next_cursor: null,
+    stored_bytes: 1024, trash_bytes: 256, trash_count: 1, pending_deletions: 2, next_cursor: null,
     trash: [{ id: 'side', name: 'side.png', kind: 'image', versions: 1, required_by: 'Desk' }],
   } }));
   await page.goto(studioOrigin);
@@ -255,5 +255,25 @@ test('Trash identifies the retained model that still needs a reference image', a
   const dialog = page.getByRole('dialog', { name: 'Manage library' });
   await expect(dialog).toContainText('side.png');
   await expect(dialog).toContainText('Required by Desk');
+  await expect(dialog).toContainText('Pending file deletions: 2');
   await expect(dialog.getByRole('button', { name: 'Restore' })).toBeEnabled();
+});
+
+test('animated GLBs stay exportable but cannot start static mesh edits', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+  ]);
+  const buffer = disconnectedPartsGlb({ animated: true });
+  await chooser.setFiles({ name: 'moving.glb', mimeType: 'model/gltf-binary', buffer });
+  await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle('moving.glb')).toBeVisible();
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await expect(page.getByText(/This GLB is animated.*static GLB/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Run Cleanup' })).toBeDisabled();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export selected GLB' }).click(),
+  ]);
+  expect(await readFile(await download.path())).toEqual(buffer);
 });

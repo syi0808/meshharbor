@@ -312,7 +312,8 @@ export function App() {
   const cloudExportLabel = cloudExportFormat === 'gltf' ? 'glTF' : String(cloudExportFormat ?? '').toUpperCase();
   const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
   const compressedMesh = hasSelectedMesh && (selectedAsset.metadata.compressed === true || selectedAsset.metadata.operation === 'mesh.compress');
-  const editableMesh = hasSelectedMesh && !compressedMesh;
+  const animatedMesh = hasSelectedMesh && selectedAsset.metadata.has_animations === true;
+  const editableMesh = hasSelectedMesh && !compressedMesh && !animatedMesh;
   const isFbx = selectedAsset?.mime_type === 'application/vnd.autodesk.fbx';
   const quadriflowBackend = runtime?.quadriflow_backend;
   const [installingBackend, setInstallingBackend] = useState(false);
@@ -1351,6 +1352,9 @@ export function App() {
               if (assetFilters.kind !== 'mesh') applyAssetBrowserFilters(EMPTY_ASSET_BROWSER_FILTERS);
               sidebar.showPanel('inventory');
             }}>Choose a 3D model</Button>}
+          {animatedMesh && <p className="text-muted-foreground" role="status">
+            This GLB is animated. Import a static GLB to edit this model.
+          </p>}
           {compressedMesh && <p className="text-muted-foreground" role="status">
             This GLB is compressed. Select an earlier uncompressed version in Version history or import an uncompressed GLB to edit it.
           </p>}
@@ -1511,7 +1515,7 @@ export function App() {
             <FieldLabel htmlFor="voxel-resolution">Voxel resolution</FieldLabel>
             <Input id="voxel-resolution" type="number" min={MIN_VOXEL_RESOLUTION} max={MAX_VOXEL_RESOLUTION} step="1"
               value={voxelResolution} aria-invalid={!validVoxelResolution} aria-describedby="voxel-resolution-hint"
-              onChange={event => setVoxelResolution(event.currentTarget.value)} disabled={compressedMesh || busy || isRunning} />
+              onChange={event => setVoxelResolution(event.currentTarget.value)} disabled={!editableMesh || busy || isRunning} />
             <FieldDescription id="voxel-resolution-hint">
               {MIN_VOXEL_RESOLUTION}–{MAX_VOXEL_RESOLUTION}. Higher values can preserve more detail but may leave gaps unresolved.
             </FieldDescription>
@@ -1519,7 +1523,7 @@ export function App() {
           {isRetopology && <>
             <Field orientation="horizontal">
               <Checkbox id="use-quad-target" checked={quadTargetEnabled}
-                onCheckedChange={checked => setQuadTargetEnabled(checked === true)} disabled={compressedMesh || busy || isRunning} />
+                onCheckedChange={checked => setQuadTargetEnabled(checked === true)} disabled={!editableMesh || busy || isRunning} />
               <FieldLabel htmlFor="use-quad-target">Set target quads</FieldLabel>
               <HelpTip label="About the quad target">Leave off to let QuadriFlow choose the mesh density. A custom target is approximate.</HelpTip>
             </Field>
@@ -1530,7 +1534,7 @@ export function App() {
               </div>
               <Input id="quad-target" type="number" min="4" max="50000" step="1"
                 value={targetQuads} aria-invalid={!validQuadTarget} aria-describedby="quad-range"
-                onChange={event => setTargetQuads(event.currentTarget.value)} disabled={compressedMesh || busy || isRunning} />
+                onChange={event => setTargetQuads(event.currentTarget.value)} disabled={!editableMesh || busy || isRunning} />
             </Field>}
             {(checkingRetopology || retopologyCheck) && <div className="flex items-center gap-1 text-muted-foreground">
               <span role="status" className="flex items-center gap-1">
