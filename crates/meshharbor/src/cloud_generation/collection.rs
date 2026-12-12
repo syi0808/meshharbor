@@ -145,23 +145,32 @@ impl Collection<'_> {
                 while_active(store, self.job, client.meshy_export(&files, format, limit)).await?
             }
             Provider::Tripo => {
-                let (id,delay) = match attempt {
-                    Attempt::Recover => (self.conversion.clone().ok_or_else(||
-                        client.provider.error("No conversion ID was saved. Use Convert & export locally; no paid conversion was submitted."))?,None),
+                let (id, delay) = match attempt {
+                    Attempt::Recover => {
+                        let missing = "No conversion ID was saved. Use Convert & export locally; no paid conversion was submitted.";
+                        let id = self
+                            .conversion
+                            .clone()
+                            .ok_or_else(|| client.provider.error(missing))?;
+                        (id, None)
+                    }
                     Attempt::Submitted(_) => {
-                        store.update_running_job_stage(self.job,"submit_cloud_conversion")?;
+                        store.update_running_job_stage(self.job, "submit_cloud_conversion")?;
                         let mut args = Options::from([
-                            ("input".into(),json!(self.task)),
-                            ("format".into(),json!(format.extension().to_ascii_uppercase())),
+                            ("input".into(), json!(self.task)),
+                            (
+                                "format".into(),
+                                json!(format.extension().to_ascii_uppercase()),
+                            ),
                         ]);
                         if let Some(orientation) = self.options.get("export_orientation") {
-                            args.insert("export_orientation".into(),orientation.clone());
+                            args.insert("export_orientation".into(), orientation.clone());
                         }
-                        check_cancellation(store,self.job)?;
-                        let (id,delay) = client.submit_task("/models/convert",&args).await?;
+                        check_cancellation(store, self.job)?;
+                        let (id, delay) = client.submit_task("/models/convert", &args).await?;
                         self.conversion = Some(id.clone());
-                        store.record_cloud_conversion_task(self.job,&id)?;
-                        (id,delay)
+                        store.record_cloud_conversion_task(self.job, &id)?;
+                        (id, delay)
                     }
                 };
                 store.update_running_job_stage(self.job, "wait_for_cloud_conversion")?;

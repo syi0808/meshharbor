@@ -795,16 +795,14 @@ impl CloudClient {
                 .await
                 .map_err(|_| self.provider.error("Could not read the reference image."))??;
                 check_cancellation(store, job_id)?;
+                let name = meshharbor_core::output_filename(
+                    &asset.name,
+                    "generated",
+                    primary_format.extension(),
+                )?;
                 store.update_running_job_stage(job_id, "send_cloud_reference")?;
                 let data = self.image_input(bytes, extension, &asset.mime_type).await?;
-                (
-                    data,
-                    meshharbor_core::output_filename(
-                        &asset.name,
-                        "generated",
-                        primary_format.extension(),
-                    )?,
-                )
+                (data, name)
             }
         };
         check_cancellation(store, job_id)?;
@@ -1213,6 +1211,126 @@ mod tests {
                 server.abort();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_hosted_task_allows_cleanup_and_explicit_recovery_after_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let model = Model::for_backend("tripo-h35").unwrap();
+        model.provider.save_key(root.path(), KEY).unwrap();
+        let core = OperationCore::open(root.path()).unwrap();
+        let store = core.store();
+        let scheduler = Arc::new(JobScheduler::owned("test".into()));
+        let source = core
+            .import_asset("local.glb", &minimal_triangle_glb())
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = MockProvider {
+            model,
+            options: Options::from([("output_format".into(), json!("fbx"))]),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            image: false,
+            submissions: Arc::new(AtomicUsize::new(0)),
+            polls: Arc::new(AtomicUsize::new(0)),
+        };
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let pending = waiting.clone();
+        let conversions = Arc::new(AtomicUsize::new(0));
+        let attempts = conversions.clone();
+        let app = Router::new()
+            .route(
+                "/v3/tasks/provider-task-123",
+                axum::routing::get(move |State(mock): State<MockProvider>, request: Request| {
+                    let pending = pending.clone();
+                    async move {
+                        if mock.polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                            pending.notify_one();
+                            return std::future::pending().await;
+                        }
+                        mock_provider(State(mock), request).await
+                    }
+                }),
+            )
+            .route(
+                "/v3/models/convert",
+                axum::routing::post(move || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    async { StatusCode::BAD_REQUEST }
+                }),
+            )
+            .fallback(mock_provider)
+            .with_state(mock.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = || {
+            let mut client = CloudClient::new(model.provider, api_key(KEY).unwrap()).unwrap();
+            client.base = format!("{}/v3", mock.origin);
+            client.mock_origin = Some(mock.origin.clone());
+            client
+        };
+        let parameters = json!({"backend_id":model.backend,"provider":model.provider,"input_mode":"text","tuning":mock.options});
+        let (job, slot) = scheduler
+            .submit(store, MODEL_GENERATION_OPERATION, None, &parameters)
+            .unwrap();
+        let hosted = slot.unwrap();
+        let input = GenerationInput::Text {
+            prompt: PROMPT.into(),
+        };
+        let run = client().run(&core, &job.id, model, &input, &mock.options);
+        let local = async {
+            waiting.notified().await;
+            let local_job = crate::start_mesh_operation_job(
+                core.clone(),
+                scheduler.clone(),
+                &source.id,
+                "mesh.cleanup",
+                json!({}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(local_job.state, JobState::Running);
+            loop {
+                let local_job = store.get_job(&local_job.id).unwrap().unwrap();
+                if local_job.state.is_terminal() {
+                    assert_eq!(local_job.state, JobState::Succeeded);
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            store.cancel_job(&job.id).unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, local) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+        store.finish_job(&job.id, result).unwrap();
+        drop(hosted);
+        let saved = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Cancelled);
+        assert_eq!(saved.parameters["cloud_task_id"], TASK_ID);
+        assert!(store.cloud_asset("tripo", TASK_ID).unwrap().is_none());
+
+        // The generation was submitted, the conversion was not. Recovery
+        // retrieves the GLB but must not initiate that missing paid step.
+        let recovery = collection::Recovery::from_job(&saved).unwrap();
+        let retry = store
+            .create_running_job(MODEL_GENERATION_OPERATION, None, &saved.parameters)
+            .unwrap();
+        let result = recovery.run(&client(), &core, &retry).await.unwrap();
+        assert!(
+            result["export_warning"]
+                .as_str()
+                .unwrap()
+                .contains("No conversion ID")
+        );
+        assert_eq!(
+            result["asset_id"],
+            store.cloud_asset("tripo", TASK_ID).unwrap().unwrap().id
+        );
+        store.finish_job(&retry.id, Ok(result)).unwrap();
+        assert_eq!(mock.submissions.load(Ordering::Relaxed), 1);
+        assert_eq!(conversions.load(Ordering::Relaxed), 0);
+        server.abort();
     }
 
     #[tokio::test]
