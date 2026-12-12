@@ -1,16 +1,8 @@
 #![cfg(feature = "experimental-retopology-worker")]
 
-use std::{fs, path::PathBuf};
+use std::{fs, process::Command};
 
 use meshharbor_core::{RetopologyOptions, inspect_asset, retopology_glb};
-
-struct WorkerSidecar(PathBuf);
-
-impl Drop for WorkerSidecar {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
 
 fn tetrahedron_glb() -> Vec<u8> {
     let positions = [
@@ -74,18 +66,32 @@ fn glb_document(bytes: &[u8]) -> serde_json::Value {
 
 #[test]
 fn glb_adapter_runs_the_real_worker_and_emits_validated_mesh() {
-    let worker_source = PathBuf::from(env!("CARGO_BIN_EXE_meshharbor-retopo-worker"));
-    let test_executable = std::env::current_exe().expect("test executable path");
-    let worker_sidecar = test_executable.with_file_name(format!(
-        "meshharbor-retopo-worker{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    assert!(
-        !worker_sidecar.exists(),
-        "worker sidecar should not overwrite an existing file"
-    );
-    fs::copy(worker_source, &worker_sidecar).expect("copy worker beside test harness");
-    let _cleanup = WorkerSidecar(worker_sidecar);
+    // Discovery is relative to the executable. Give each test run its own
+    // installation, including when native and portable tests share target/.
+    const CHILD: &str = "MESHHARBOR_TEST_WORKER_INSTALL";
+    if std::env::var_os(CHILD).is_none() {
+        let executable = std::env::current_exe().unwrap();
+        let install = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+        let harness = install.path().join(executable.file_name().unwrap());
+        fs::copy(&executable, &harness).unwrap();
+        let worker = install.path().join(format!(
+            "meshharbor-retopo-worker{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        fs::copy(env!("CARGO_BIN_EXE_meshharbor-retopo-worker"), worker).unwrap();
+        let child = Command::new(harness)
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated adapter test");
+        assert!(
+            child.status.success(),
+            "isolated adapter test failed: {}\n{}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    }
 
     let (output, report) = retopology_glb(
         &tetrahedron_glb(),
