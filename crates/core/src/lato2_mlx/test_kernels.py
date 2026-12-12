@@ -502,6 +502,25 @@ class MlxKernels(unittest.TestCase):
                                             ref.view(torch.int16)))
 
     @torch.no_grad()
+    def test_vertex_heads_apply_bias_after_rounding_and_before_rotation(self):
+        attention, source = vertex_heads_fixture()
+        reference = kernels.VertexAttention(attention.layer).eval()
+        reference._heads_verified = False
+        bias = torch.randn(3, 12, 64).half()
+        packed = torch.randn(173, 3, 12, 64).half()
+        # Cover ties, signed zero and small values in the unrotated V head.
+        bias[2, 0, :4] = torch.tensor([2 ** -11, 2 ** -11, -0., 2 ** -24])
+        packed[:, 2, 0, :4] = torch.tensor([1., 1. + 2 ** -10, -0., 0.])
+        for _ in range(2):
+            raw = kernels.array(packed)
+            expected = reference._self_heads(source, raw + kernels.array(bias))
+            actual = attention._self_heads(source, raw, kernels.array(bias.flatten()))
+            self.assertTrue(attention._heads_verified)
+            for head, ref in zip(actual, expected, strict=True):
+                self.assertTrue(mx.array_equal(head.view(mx.uint16), ref.view(mx.uint16)).item())
+            packed[:, :2].normal_()
+
+    @torch.no_grad()
     def test_vertex_heads_disable_unavailable_or_inexact_kernel(self):
         for fail in (True, False):
             attention, source = vertex_heads_fixture()

@@ -178,7 +178,7 @@ def _vertex_heads_kernel():
     # four independent sums of squares, then a left-to-right reduction.
     return mx.fast.metal_kernel(
         name="meshharbor_lato2_vertex_heads",
-        input_names=["qkv", "phases", "qscale", "kscale"],
+        input_names=["qkv", "phases", "qscale", "kscale", "bias"],
         output_names=["query", "key", "value"],
         source=r"""
         {
@@ -187,7 +187,8 @@ def _vertex_heads_kernel():
             const uint token = row / 24;
             const uint head = row % 12;
             const uint part = (row / 12) % 2;
-            const uint src = ((token * 3 + part) * 12 + head) * 64;
+            const uint channel = (part * 12 + head) * 64;
+            const uint src = token * 2304 + channel;
             const uint dst = (head * qkv_shape[0] + token) * 64;
             const device half4* input = reinterpret_cast<const device half4*>(qkv + src);
             const device float4* phase = reinterpret_cast<const device float4*>(phases + token * 64);
@@ -195,7 +196,12 @@ def _vertex_heads_kernel():
             float4 sums = 0;
             #pragma unroll
             for (uint i = 0; i < 16; ++i) {
-                const float4 x = float4(input[i]);
+                // Keep the two original FP16 roundings: GEMM, then bias.
+                half4 projected = input[i];
+                if constexpr (HasBias) {
+                    projected += reinterpret_cast<const device half4*>(bias + channel)[i];
+                }
+                const float4 x = float4(projected);
                 const float4 p = phase[i];
                 const float4 rhs = x.yyww * p.yxwz;
                 rotated[i] = fma(x.xxzz, p, float4(-rhs.x, rhs.y, -rhs.z, rhs.w));
@@ -209,12 +215,16 @@ def _vertex_heads_kernel():
             for (uint i = 0; i < 16; ++i) {
                 out[i] = half4((rotated[i] / norm) * weight[i] * 8.0f);
             }
-            // The Q thread also transposes the unmodified V head for SDPA.
+            // The Q thread also packs V, which has no rotation or RMS norm.
             if (part == 0) {
                 const device half4* v = reinterpret_cast<const device half4*>(qkv + src + 2 * 12 * 64);
                 #pragma unroll
                 for (uint i = 0; i < 16; ++i) {
-                    reinterpret_cast<device half4*>(value + dst)[i] = v[i];
+                    half4 projected = v[i];
+                    if constexpr (HasBias) {
+                        projected += reinterpret_cast<const device half4*>(bias + channel + 1536)[i];
+                    }
+                    reinterpret_cast<device half4*>(value + dst)[i] = projected;
                 }
             }
         }
@@ -275,11 +285,12 @@ def _supports_vertex_heads(layer, source, packed):
                     for norm in (layer.q_rms_norm, layer.k_rms_norm)))
 
 
-def _metal_vertex_heads(layer, source, packed):
+def _metal_vertex_heads(layer, source, packed, bias):
     phases = _vertex_phases(source, layer.rope)
     scales = [array(norm.gamma, mx.float32) for norm in (layer.q_rms_norm, layer.k_rms_norm)]
     return _vertex_heads_kernel()(
-        inputs=[packed, phases, *scales],
+        inputs=[packed, phases, *scales, packed if bias is None else bias],
+        template=[("HasBias", bias is not None)],
         grid=(len(packed) * 24, 1, 1), threadgroup=(128, 1, 1),
         output_shapes=[(1, 12, len(packed), 64)] * 3, output_dtypes=[mx.float16] * 3,
     )
@@ -308,17 +319,19 @@ class VertexAttention(nn.Module):
         self._null_shape = None
         self._heads_verified = None
 
-    def _self_heads(self, source, packed):
+    def _self_heads(self, source, packed, bias=None):
         layer = self.layer
-        supported = self._heads_verified is not False and _supports_vertex_heads(layer, source, packed)
+        supported = (self._heads_verified is not False and _supports_vertex_heads(layer, source, packed)
+                     and (bias is None or (bias.shape == (2304,) and bias.dtype == mx.float16)))
         if supported and self._heads_verified:
-            return _metal_vertex_heads(layer, source, packed)
+            return _metal_vertex_heads(layer, source, packed, bias)
 
-        q, k = tensor(packed[:, :2], source.feats.dtype).unbind(1)
+        projected = packed if bias is None else packed + bias.reshape(packed.shape[1:])
+        q, k = tensor(projected[:, :2], source.feats.dtype).unbind(1)
         q, k = layer.rope(q, k, source.coords[:, 1:])
-        reference = _attention_layout(array(layer.q_rms_norm(q)), array(layer.k_rms_norm(k)), packed[:, 2])
+        reference = _attention_layout(array(layer.q_rms_norm(q)), array(layer.k_rms_norm(k)), projected[:, 2])
         if supported:
-            self._heads_verified = _verify_heads(reference, _metal_vertex_heads, layer, source, packed)
+            self._heads_verified = _verify_heads(reference, _metal_vertex_heads, layer, source, packed, bias)
         return reference
 
     def _take_guidance_output(self, source, features):
@@ -343,8 +356,9 @@ class VertexAttention(nn.Module):
                 cached = self._take_guidance_output(source, features)
                 if cached is not None:
                     return cached
-            packed = _project(layer.to_qkv, features).reshape(n, 3, heads, width)
-            qkv = self._self_heads(source, packed)
+            kernel, bias = weights(layer.to_qkv)
+            packed = (features @ kernel.T).reshape(n, 3, heads, width)
+            qkv = self._self_heads(source, packed, bias)
         else:
             q = _project(layer.to_q, features).reshape(n, heads, width)
             # The all-zero branch must not evict the positive context.
