@@ -768,34 +768,44 @@ fn parse_prediction(obj: &str) -> CoreResult<RemeshResponse> {
 }
 
 fn orient_closed_mesh(mesh: &mut RemeshResponse) -> CoreResult<()> {
-    let mut edges: HashMap<_, (usize, bool, bool)> = HashMap::new();
-    let mut neighbors = vec![Vec::new(); mesh.indices.len() / 3];
+    let face_count = mesh.indices.len() / 3;
+    let mut edges: HashMap<_, (usize, bool, u8)> = HashMap::with_capacity(mesh.indices.len() / 2);
+    // Each triangle has exactly three neighbors once the edge check passes.
+    let mut neighbors = vec![[(0, false); 3]; face_count];
     for (face, triangle) in mesh.indices.chunks_exact(3).enumerate() {
-        for (from, to) in [
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ] {
+        for side in 0..3 {
+            let (from, to) = (triangle[side], triangle[(side + 1) % 3]);
             if from == to {
                 return Err(bad_prediction("degenerate face"));
             }
             let order = from < to;
-            let (other, direction, paired) = edges
-                .entry((from.min(to), from.max(to)))
-                .or_insert((face, order, false));
-            if *other != face {
-                if *paired {
-                    return Err(bad_prediction("non-manifold edge"));
-                }
-                *paired = true;
-                neighbors[face].push((*other, order == *direction));
-                neighbors[*other].push((face, order == *direction));
+            let (first, direction, count) =
+                edges
+                    .entry((from.min(to), from.max(to)))
+                    .or_insert((face * 3 + side, order, 0));
+            *count = count.saturating_add(1);
+            if *count == 2 {
+                let invert = order == *direction;
+                neighbors[face][side] = (*first / 3, invert);
+                neighbors[*first / 3][*first % 3] = (face, invert);
             }
         }
     }
-    if edges.values().any(|(_, _, paired)| !paired) {
-        return Err(bad_prediction("open mesh"));
+    let mut boundary = 0;
+    let mut nonmanifold = 0;
+    for (_, _, count) in edges.values() {
+        match count {
+            1 => boundary += 1,
+            2 => (),
+            _ => nonmanifold += 1,
+        }
     }
+    if boundary != 0 || nonmanifold != 0 {
+        return Err(bad_prediction(format!(
+            "{face_count} triangles with {boundary} boundary edges and {nonmanifold} non-manifold edges"
+        )));
+    }
+    drop(edges);
     let mut flip = vec![None; neighbors.len()];
     for start in 0..neighbors.len() {
         if flip[start].is_some() {
@@ -865,10 +875,24 @@ mod tests {
         };
         validate_remesh_response(&mesh, &request).unwrap();
         let mut nonmanifold = parse_prediction(&format!("{TETRA}f 1 2 3\n")).unwrap();
-        assert!(orient_closed_mesh(&mut nonmanifold).is_err());
+        let error = orient_closed_mesh(&mut nonmanifold)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("0 boundary edges and 3 non-manifold edges"));
         let mut open = parse_prediction(TETRA).unwrap();
         open.indices.truncate(9);
-        assert!(orient_closed_mesh(&mut open).is_err());
+        let error = orient_closed_mesh(&mut open).unwrap_err().to_string();
+        assert!(error.contains("3 boundary edges and 0 non-manifold edges"));
+    }
+
+    #[test]
+    fn reports_distinct_topology_defects_without_changing_rejected_faces() {
+        // Edge (1, 2) has four incident faces but is only one bad edge.
+        let mut mesh = parse_prediction(&format!("{TETRA}v 0 0 -0.5\nf 1 2 5\nf 1 2 3\n")).unwrap();
+        let original = mesh.indices.clone();
+        let error = orient_closed_mesh(&mut mesh).unwrap_err().to_string();
+        assert!(error.contains("6 triangles with 2 boundary edges and 3 non-manifold edges"));
+        assert_eq!(mesh.indices, original);
     }
 
     #[test]
