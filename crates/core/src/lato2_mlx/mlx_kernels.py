@@ -394,11 +394,11 @@ class VertexAttention(nn.Module):
 
 
 @lru_cache(maxsize=1)
-def _vertex_norm_kernel():
+def _flow_norm_kernel():
     # Match Torch's Arm FP32 rowwise moments, not just the LayerNorm formula.
     # Changing the reduction order can move the next projection by one half ULP.
     return mx.fast.metal_kernel(
-        name="meshharbor_lato2_vertex_norm",
+        name="meshharbor_lato2_flow_norm",
         input_names=["features", "alpha", "beta"],
         output_names=["result"],
         source=r"""
@@ -455,16 +455,20 @@ def _vertex_norm_kernel():
             for (uint i = 0; i < 12; ++i) {
                 const uint ch = t + i * 64;
                 const float v = (features[start + ch] - stats.x) * stats.y;
-                result[start + ch] = half(v * alpha[ch] + beta[ch]);
+                result[start + ch] = half(Affine ? v * alpha[ch] + beta[ch] : v);
             }
         }
         """,
     )
 
 
-def _vertex_norm(x, scale, shift):
-    result, = _vertex_norm_kernel()(
-        inputs=[x, scale, shift],
+def _flow_norm(x, scale=None, shift=None):
+    # T-Flow's cross query has no affine transform. Reuse x for the two
+    # unused arguments instead of allocating identity weights and zeros.
+    affine = scale is not None
+    result, = _flow_norm_kernel()(
+        inputs=[x, scale, shift] if affine else [x, x, x],
+        template=[("Affine", affine)],
         grid=(len(x) * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[x.shape], output_dtypes=[mx.float16],
     )
@@ -478,7 +482,7 @@ def _gated_residual(x, projected, gate):
 
 
 def _vertex_cross_input(block, x):
-    return _vertex_norm(x, array(block.norm2.weight, mx.float32), array(block.norm2.bias, mx.float32))
+    return _flow_norm(x, array(block.norm2.weight, mx.float32), array(block.norm2.bias, mx.float32))
 
 
 def _verify_vertex_transforms(block, features, mod):
@@ -490,7 +494,7 @@ def _verify_vertex_transforms(block, features, mod):
     affine = block.norm2(residual).half()
     try:
         x = array(features, mx.float32)
-        h = _vertex_norm(x, array(1 + scale, mx.float32), array(shift, mx.float32))
+        h = _flow_norm(x, array(1 + scale, mx.float32), array(shift, mx.float32))
         y = _gated_residual(x, h, array(gate, mx.float32))
         z = _vertex_cross_input(block, y)
         return all(mx.array_equal(actual.view(bits), array(ref, actual.dtype).view(bits)).item()
@@ -503,7 +507,7 @@ def _verify_vertex_transforms(block, features, mod):
 def _vertex_block(block, source, x, activated, context, null):
     mod = _project(block.adaLN_modulation[1], activated).astype(mx.float32).reshape(6, 768)
     shift, scale, gate, shift2, scale2, gate2 = (mod[i] for i in range(6))
-    h = _vertex_norm(x, 1 + scale, shift)
+    h = _flow_norm(x, 1 + scale, shift)
     x = _gated_residual(x, block.self_attn.project(source, h), gate)
 
     cross = block.cross_attn
@@ -513,7 +517,7 @@ def _vertex_block(block, source, x, activated, context, null):
         h = _vertex_cross_input(block, x)
         x = x + cross.project(source, h, context, null).astype(mx.float32)
 
-    h = _vertex_norm(x, 1 + scale2, shift2)
+    h = _flow_norm(x, 1 + scale2, shift2)
     return _gated_residual(x, _gelu_projection(block.mlp.mlp, h), gate2)
 
 
@@ -608,7 +612,7 @@ def _metal_topology_heads(packed, norms, phases):
     qscale = array(norms[0].weight, mx.float32)
     if parts == 3:
         kscale = array(norms[1].weight, mx.float32)
-        rotation = array(torch.view_as_real(phases), mx.float32)
+        rotation = array(torch.view_as_real(phases), mx.float32) if torch.is_tensor(phases) else phases
     else:
         kscale = rotation = qscale
     heads, = _topology_heads_kernel()(
@@ -624,17 +628,28 @@ def _topology_kv(layer, context):
     return array(layer.norm_k_ca(k)), array(v)
 
 
-def _topology_attention(projection, heads, valid):
-    mask = array(valid.view(1, 1, 1, -1), mx.bool_)
+def _topology_projection(projection, heads, mask=None):
     attended = mx.fast.scaled_dot_product_attention(*heads, scale=0.125, mask=mask)
     output = attended.transpose(0, 2, 1, 3).reshape(1, -1, 768)
-    return tensor(_project(projection, output), torch.float32)
+    return _project(projection, output)
+
+
+def _topology_attention(projection, heads, valid):
+    mask = array(valid.view(1, 1, 1, -1), mx.bool_)
+    return tensor(_topology_projection(projection, heads, mask), torch.float32)
 
 
 def _topology_tokens(x, mask):
     return (x is not None and x.ndim == 3 and x.shape[0] == 1 and x.shape[1] > 0 and x.shape[2] == 768
             and x.dtype == torch.float32 and x.device.type == "cpu" and mask is not None
             and mask.dtype == torch.bool and mask.shape == x.shape[:2])
+
+
+def _unpadded_topology(x, c, padding, phases, context, valid):
+    return (_topology_tokens(x, padding) and _topology_tokens(context, valid)
+            and c.dtype == torch.float32 and c.shape == (1, 768) and c.device.type == "cpu"
+            and phases is not None and phases.dtype == torch.complex64 and phases.device.type == "cpu"
+            and phases.shape == (1, x.shape[1], 32) and not padding.any() and bool(valid.all()))
 
 
 class TopologyBlock(nn.Module):
@@ -667,10 +682,7 @@ class TopologyBlock(nn.Module):
     def forward(self, x, c, key_padding_mask, rope_phases, cond_emb=None, cond_mask=None):
         layer = self.layer
         if (self.training or torch.is_grad_enabled() or self._heads_verified is False
-                or not _topology_tokens(x, key_padding_mask) or not _topology_tokens(cond_emb, cond_mask)
-                or c.dtype != torch.float32 or c.shape != (1, 768)
-                or rope_phases is None or rope_phases.dtype != torch.complex64
-                or rope_phases.shape != (1, x.shape[1], 32) or key_padding_mask.any() or not cond_mask.all()):
+                or not _unpadded_topology(x, c, key_padding_mask, rope_phases, cond_emb, cond_mask)):
             return layer(x, c, key_padding_mask, rope_phases, cond_emb, cond_mask)
 
         # The upstream block zeros padded residuals. Only skip that final
@@ -691,16 +703,86 @@ class TopologyBlock(nn.Module):
         h = layer.norm2(x) * (1 + scale2) + shift2
         return x + gate2 * layer.mlp(h)
 
+    def metal(self, x, activated, phases, context):
+        """Single unpadded mesh, after checking both sets of attention heads."""
+        layer = self.layer
+        mod = _project(layer.adaLN_modulation[1], activated).astype(mx.float32).reshape(7, 768)
+        shift, scale, gate, cross_gate, shift2, scale2, gate2 = (mod[i] for i in range(7))
+        h = _flow_norm(x, 1 + scale, shift)
+        packed = _project(layer.qkv, h).reshape(-1, 3, 12, 64)
+        heads = _metal_topology_heads(packed, (layer.norm_q, layer.norm_k), phases)
+        x = _gated_residual(x, _topology_projection(layer.proj_out, heads)[0], gate)
+
+        query = _project(layer.q_ca, _flow_norm(x)).reshape(-1, 1, 12, 64)
+        q, = _metal_topology_heads(query, (layer.norm_q_ca,), None)
+        kv = self._cache.keys_values(layer, context)
+        x = _gated_residual(x, _topology_projection(layer.proj_ca_out, (q, *kv))[0], cross_gate)
+        h = _flow_norm(x, 1 + scale2, shift2)
+        return _gated_residual(x, _gelu_projection(layer.mlp, h), gate2)
+
+
+class TopologyFlowStack(nn.Module):
+    """Keep T-Flow residuals on Metal only for verified all-valid attention."""
+
+    def __init__(self, blocks):
+        super().__init__()
+        self.blocks = blocks
+        self._verified_shape = None
+        self._disabled = False
+
+    def _metal(self, x, c, rope_phases, context):
+        h = array(x[0], mx.float32)
+        activated = array(F.silu(c))
+        phases = array(torch.view_as_real(rope_phases), mx.float32)
+        for block in self.blocks:
+            h = block.metal(h, activated, phases, context)
+            # Limit the live graph without reading the residual back to Torch.
+            mx.eval(h)
+        return tensor(h[None], torch.float32)
+
+    def _matches_reference(self, reference, x, c, rope_phases, context):
+        if not all(block._heads_verified for block in self.blocks):
+            return False
+        try:
+            actual = self._metal(x, c, rope_phases, context)
+            return torch.equal(actual.view(torch.int32), reference.view(torch.int32))
+        except RuntimeError:
+            return False
+
+    def forward(self, x, c, key_padding_mask, rope_phases, cond_emb=None, cond_mask=None):
+        args = (c, key_padding_mask, rope_phases, cond_emb, cond_mask)
+        eligible = (not self._disabled and not self.training and not torch.is_grad_enabled()
+                    and _unpadded_topology(x, *args))
+        if eligible:
+            shape = (x.shape, cond_emb.shape)
+            if self._verified_shape == shape:
+                return self._metal(x, c, rope_phases, cond_emb)
+
+        # Run the original masked path first. This also verifies each layer's
+        # head transforms. Never omit masks based on a previous call's values.
+        reference = x
+        for block in self.blocks:
+            reference = block(reference, *args)
+        if eligible:
+            if self._matches_reference(reference, x, c, rope_phases, cond_emb):
+                self._verified_shape = shape
+            else:
+                self._disabled = True
+        return reference
+
+
+def _matches_modulation(mod, chunks):
+    return (isinstance(mod, nn.Sequential) and len(mod) == 2
+            and isinstance(mod[0], nn.SiLU) and not mod[0].inplace
+            and isinstance(mod[1], nn.Linear) and mod[1].weight.shape == (chunks * 768, 768))
+
 
 def _matches_vertex_block(block):
     if (type(block).__name__ != "ModulatedSparseTransformerCrossBlock"
             or block.share_mod or block.use_checkpoint):
         return False
-    mod = block.adaLN_modulation
     norms = (block.norm1, block.norm2, block.norm3)
-    return (isinstance(mod, nn.Sequential) and len(mod) == 2
-            and isinstance(mod[0], nn.SiLU) and not mod[0].inplace
-            and isinstance(mod[1], nn.Linear) and mod[1].weight.shape == (4608, 768)
+    return (_matches_modulation(block.adaLN_modulation, 6)
             and all(type(norm).__name__ == "LayerNorm32" and norm.normalized_shape == (768,)
                     and norm.eps == 1e-6 for norm in norms)
             and not block.norm1.elementwise_affine and not block.norm3.elementwise_affine
@@ -720,6 +802,18 @@ def _matches_topology_block(layer):
             and all(type(norm).__name__ == "RMSNorm" and norm.eps == 1e-5 and norm.weight is not None
                     and norm.weight.shape == (64,) and norm.weight.dtype == torch.float32
                     for norm in (layer.norm_q, layer.norm_k, layer.norm_q_ca, layer.norm_k_ca)))
+
+
+def _matches_topology_stack_block(block):
+    if not isinstance(block, TopologyBlock):
+        return False
+    layer = block.layer
+    return (_matches_modulation(layer.adaLN_modulation, 7)
+            and all(type(norm) is nn.LayerNorm and norm.normalized_shape == (768,)
+                    and norm.eps == 1e-6 and not norm.elementwise_affine
+                    for norm in (layer.norm1, layer.norm_ca, layer.norm2))
+            and isinstance(layer.mlp, FlowMLP)
+            and layer.mlp[0].in_features == layer.mlp[2].out_features == 768)
 
 
 def _matches_mlp(layers, approximate):
@@ -754,9 +848,11 @@ def prepare_model(model):
                 block.cross_attn = VertexAttention(cross, kv_cache=cache)
         elif _matches_topology_block(block) and type(model.rope).__name__ == "RotaryPositionPhasesEmbedder":
             model.blocks[index] = TopologyBlock(block, model.rope.apply_rotary_embedding, cache)
-    if (vertex and hasattr(mx.fast, "metal_kernel") and isinstance(model.blocks, nn.ModuleList)
-            and model.blocks and all(_matches_vertex_block(block) for block in model.blocks)):
-        model.blocks = nn.ModuleList([VertexFlowStack(model.blocks)])
+    if isinstance(model.blocks, nn.ModuleList) and model.blocks and hasattr(mx.fast, "metal_kernel"):
+        if vertex and all(_matches_vertex_block(block) for block in model.blocks):
+            model.blocks = nn.ModuleList([VertexFlowStack(model.blocks)])
+        elif not vertex and all(_matches_topology_stack_block(block) for block in model.blocks):
+            model.blocks = nn.ModuleList([TopologyFlowStack(model.blocks)])
 
 
 def conv3d(module, value):

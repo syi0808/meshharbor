@@ -177,12 +177,17 @@ class TopologySiTBlockFlashVarlen(nn.Module):
         return x + f[:, None] * self.mlp(self.norm2(x) * (1 + e[:, None]) + d[:, None])
 
 
-def topology_fixture():
+def topology_fixture(*, stack=False):
     class TopologySiTFlow:
         rope = RotaryPositionPhasesEmbedder()
 
     flow = TopologySiTFlow()
     flow.blocks = [TopologySiTBlockFlashVarlen()]
+    if stack:
+        flow.blocks = nn.ModuleList([*flow.blocks, TopologySiTBlockFlashVarlen()])
+        for layer in flow.blocks:
+            layer.norm1.eps = layer.norm_ca.eps = layer.norm2.eps = 1e-6
+            layer.adaLN_modulation = nn.Sequential(nn.SiLU(), layer.adaLN_modulation)
     kernels.prepare_model(flow)
     angles = torch.randn(1, 173, 32)
     args = [torch.randn(1, 173, 768), torch.randn(1, 768), torch.zeros(1, 173, dtype=torch.bool),
@@ -449,6 +454,80 @@ class MlxKernels(unittest.TestCase):
 
     @torch.no_grad()
     @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_stack_matches_masked_blocks_and_rechecks_lengths(self):
+        stack, args = topology_fixture(stack=True)
+        self.assertIsInstance(stack, kernels.TopologyFlowStack)
+        reference = deepcopy(stack.blocks)
+        for step in range(5):
+            args[0].normal_()
+            args[1].normal_()
+            args[3] = args[3].roll(1, dims=1)
+            if step == 2:
+                args[4][0, 0].neg_()
+            if step == 3:
+                args[4], args[5] = args[4][:, :-1], args[5][:, :-1]
+            if step == 4:
+                for index in (0, 2, 3):
+                    args[index] = args[index][:, :-1]
+            expected = args[0]
+            for block in reference:
+                expected = block(expected, *args[1:])
+            with (patch.object(mx.fast, "scaled_dot_product_attention",
+                               wraps=mx.fast.scaled_dot_product_attention) as sdpa,
+                  patch.object(kernels, "tensor", wraps=kernels.tensor) as readback):
+                actual = stack(*args)
+                masked = [call.kwargs["mask"] is not None for call in sdpa.call_args_list]
+                # Each new length pair runs the masked reference before the trial.
+                self.assertEqual(masked, ([True] * 4 if step in (0, 3, 4) else []) + [False] * 4)
+                if step == 1:
+                    readback.assert_called_once()
+            self.assertFalse(stack._disabled)
+            self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_stack_never_reuses_mask_eligibility(self):
+        stack, args = topology_fixture(stack=True)
+        stack(*args)
+        self.assertIsNotNone(stack._verified_shape)
+        with (patch.object(stack, "_metal") as fused,
+              patch.object(stack.blocks[0].layer, "forward", return_value=args[0]) as original,
+              patch.object(stack.blocks[1].layer, "forward", return_value=args[0])):
+            for index in (2, 5):
+                args[index][0, -1].logical_not_()
+                stack(*args)
+                original.assert_called_once_with(*args)
+                original.reset_mock()
+                args[index][0, -1].logical_not_()
+            with torch.enable_grad():
+                stack(*args)
+            stack.train()(*args)
+            self.assertEqual(original.call_count, 2)
+            fused.assert_not_called()
+        block = stack.blocks[0]
+        block.layer.norm_ca.eps = 1e-5
+        self.assertFalse(kernels._matches_topology_stack_block(block))
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_stack_keeps_masked_path_after_failed_probe(self):
+        for failure in ("mismatch", "kernel", "heads"):
+            stack, args = topology_fixture(stack=True)
+            expected = args[0]
+            for block in stack.blocks:
+                expected = block.layer(expected, *args[1:])
+            with (patch.object(stack, "_metal", return_value=torch.zeros_like(expected)) as fused,
+                  patch.object(kernels, "_verify_heads", return_value=failure != "heads")):
+                if failure == "kernel":
+                    fused.side_effect = RuntimeError("kernel unavailable")
+                for _ in range(2):
+                    actual = stack(*args)
+                    self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+                    self.assertTrue(stack._disabled)
+                self.assertEqual(fused.call_count, 0 if failure == "heads" else 1)
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
     def test_vertex_attention_matches_packed_host_transfers(self):
         heads, width, tokens = 4, 64, 173
         dim = heads * width
@@ -539,17 +618,20 @@ class MlxKernels(unittest.TestCase):
                     self.assertTrue(mx.any(a != 0).item())
 
     @torch.no_grad()
-    def test_vertex_norm_matches_host_affine_and_modulation_bits(self):
+    def test_flow_norm_matches_host_affine_and_modulation_bits(self):
         weight, bias = torch.randn(768), torch.randn(768)
         for x in (torch.ones(1, 768), torch.randn(173, 768), torch.randn(257, 768) * 1e-5,
                   torch.randn(35, 768) + 100):
+            plain = kernels._flow_norm(kernels.array(x, mx.float32))
+            ref = kernels.array(F.layer_norm(x, (768,), eps=1e-6))
+            self.assertTrue(mx.array_equal(plain.view(mx.uint16), ref.view(mx.uint16)).item())
             for learned in (False, True):
                 if learned:
                     expected = F.layer_norm(x, (768,), weight, bias, eps=1e-6)
                 else:
                     expected = F.layer_norm(x, (768,), eps=1e-6) * weight + bias
                 inputs = [kernels.array(t, mx.float32) for t in (x, weight, bias)]
-                actual = kernels._vertex_norm(*inputs)
+                actual = kernels._flow_norm(*inputs)
                 self.assertEqual(actual.dtype, mx.float16)
                 self.assertTrue(mx.array_equal(actual.view(mx.uint16), kernels.array(expected).view(mx.uint16)).item())
 
@@ -588,7 +670,7 @@ class MlxKernels(unittest.TestCase):
             expected = source
             for block in stack.blocks:
                 expected = block(expected, mod, context)
-            with patch.object(kernels, "_vertex_norm") as norm, patch.object(kernels, "_vertex_block") as fused:
+            with patch.object(kernels, "_flow_norm") as norm, patch.object(kernels, "_vertex_block") as fused:
                 if fail:
                     norm.side_effect = RuntimeError("kernel unavailable")
                 else:
