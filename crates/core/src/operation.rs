@@ -1,3 +1,5 @@
+mod mesh;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -7,20 +9,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Asset, AssetKind, AtlasBakeError, AtlasBakeOptions, CoreError, CoreResult, GenerationInput,
-    GenerationInputMode, GenerationOptions, GenerationResult, HuggingFaceAccess,
-    HuggingFaceConnection, IMAGE_GENERATION_OPERATION, MODEL_GENERATION_OPERATION,
-    Pixal3dCudaRuntimeManager, Pixal3dMlxRuntime, Pixal3dProfile, Pixal3dRuntimeManager,
-    QuadriFlowBackendStatus, QuadriFlowInstallResult, RuntimeSetupReport, SimplificationReport,
-    Store, bake_glb, compress_mesh_glb, external_generation, geosam2_install,
-    glb::{MeshCleanupOptions, cleanup_glb_with_options},
-    inspect_asset, install_bundled_quadriflow_sidecar,
+    Asset, AssetKind, AtlasBakeError, CoreError, CoreResult, GenerationInput, GenerationInputMode,
+    GenerationOptions, GenerationResult, HuggingFaceAccess, HuggingFaceConnection,
+    IMAGE_GENERATION_OPERATION, MODEL_GENERATION_OPERATION, Pixal3dCudaRuntimeManager,
+    Pixal3dMlxRuntime, Pixal3dProfile, Pixal3dRuntimeManager, QuadriFlowBackendStatus,
+    QuadriFlowInstallResult, RuntimeSetupReport, SimplificationReport, Store, external_generation,
+    geosam2_install, inspect_asset, install_bundled_quadriflow_sidecar,
     job_execution::JobExecution,
-    lato2::{self, LATO2_OPERATION, Lato2Options, Lato2Runtime},
+    lato2::{self, LATO2_OPERATION, Lato2Runtime},
     model_environment::{ModelEnvironment, ModelEnvironmentStatus},
     model_storage::model_path,
-    optimize_render_glb, simplify_glb,
-    voxel_remesh::{VoxelRemeshOptions, validate_voxel_source_size, voxel_remesh_glb},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -121,268 +119,6 @@ impl OperationCore {
         Ok(
             json!({ "kind": descriptor.kind, "mime_type": descriptor.mime_type, "metadata": descriptor.metadata }),
         )
-    }
-
-    pub fn simplify_asset(
-        &self,
-        asset_id: &str,
-        target_triangles: u64,
-        max_error: f32,
-    ) -> CoreResult<SimplificationResult> {
-        self.simplify_asset_with_execution(
-            asset_id,
-            target_triangles,
-            max_error,
-            JobExecution::default(),
-        )
-    }
-
-    pub fn simplify_asset_for_job(
-        &self,
-        asset_id: &str,
-        target_triangles: u64,
-        max_error: f32,
-        job_id: &str,
-    ) -> CoreResult<SimplificationResult> {
-        self.simplify_asset_with_execution(
-            asset_id,
-            target_triangles,
-            max_error,
-            JobExecution::for_job(&self.store, job_id),
-        )
-    }
-
-    fn simplify_asset_with_execution(
-        &self,
-        asset_id: &str,
-        target_triangles: u64,
-        max_error: f32,
-        execution: JobExecution<'_>,
-    ) -> CoreResult<SimplificationResult> {
-        execution.stage("load_mesh")?;
-        let source = self.mesh_processing_source(asset_id, "mesh.simplify")?;
-        let source_artifact = mesh_source_artifact(&source)?;
-        let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
-        execution.stage("process_mesh")?;
-        let (output, report) = simplify_glb(&bytes, target_triangles, max_error)?;
-        let report_value = serde_json::to_value(&report)?;
-        execution.begin_commit()?;
-        let asset = self.store.save_mesh_version(
-            &source,
-            "simplified",
-            &output,
-            json!({
-                "operation": "mesh.simplify",
-                "simplification": report_value,
-            }),
-            &[],
-        )?;
-        Ok(SimplificationResult { asset, report })
-    }
-
-    /// Shared metadata gate for job submission and offline execution.
-    pub fn mesh_processing_source(&self, asset_id: &str, operation: &str) -> CoreResult<Asset> {
-        let source = self
-            .store
-            .get_asset(asset_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-        if source.mime_type != "model/gltf-binary" {
-            return Err(CoreError::InvalidInput(
-                "Mesh processing requires a GLB mesh asset.".into(),
-            ));
-        }
-        if source.trashed {
-            return Err(crate::store::trashed_model_error());
-        }
-        if source.metadata["compressed"] == true || source.metadata["operation"] == "mesh.compress"
-        {
-            return Err(CoreError::InvalidInput(format!(
-                "Cannot run {operation} on compressed GLB geometry. {}",
-                crate::glb::COMPRESSED_GUIDANCE
-            )));
-        }
-        if source.metadata["has_animations"] == true {
-            return Err(CoreError::InvalidInput(format!(
-                "Cannot run {operation} on an animated GLB. Import a static GLB to edit this model."
-            )));
-        }
-        Ok(source)
-    }
-
-    /// Check source eligibility using the same preparation as retopology.
-    /// Does not consult or execute a backend, create a job, or store an output.
-    pub fn preflight_retopology_asset(
-        &self,
-        asset_id: &str,
-        options: crate::QuadRetopologyOptions,
-    ) -> CoreResult<crate::QuadRetopologyPreflight> {
-        let source = self.mesh_processing_source(asset_id, "mesh.retopology")?;
-        let source_artifact = mesh_source_artifact(&source)?;
-        validate_retopology_source_size(source_artifact.byte_size)?;
-        let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
-        crate::quadriflow_preflight_glb(&bytes, options)
-    }
-
-    /// Run a local mesh operation and persist its output as a separate derived asset.
-    /// The immutable source artifact is never overwritten.
-    pub fn process_mesh_asset(
-        &self,
-        asset_id: &str,
-        operation: &str,
-        parameters: Value,
-    ) -> CoreResult<MeshOperationResult> {
-        self.process_mesh_asset_with_execution(
-            asset_id,
-            operation,
-            parameters,
-            JobExecution::default(),
-        )
-    }
-
-    pub fn process_mesh_asset_for_job(
-        &self,
-        asset_id: &str,
-        operation: &str,
-        parameters: Value,
-        job_id: &str,
-    ) -> CoreResult<MeshOperationResult> {
-        self.process_mesh_asset_with_execution(
-            asset_id,
-            operation,
-            parameters,
-            JobExecution::for_job(&self.store, job_id),
-        )
-    }
-
-    fn process_mesh_asset_with_execution(
-        &self,
-        asset_id: &str,
-        operation: &str,
-        parameters: Value,
-        execution: JobExecution<'_>,
-    ) -> CoreResult<MeshOperationResult> {
-        execution.stage("load_mesh")?;
-        let source = self.mesh_processing_source(asset_id, operation)?;
-        let source_artifact = mesh_source_artifact(&source)?;
-        if operation == "mesh.retopology" {
-            let backend = self.quadriflow_backend_status();
-            if !backend.available {
-                return Err(CoreError::OperationUnavailable(format!(
-                    "{} {}",
-                    backend.message, backend.next_step
-                )));
-            }
-            validate_retopology_source_size(source_artifact.byte_size)?;
-        } else if operation == "mesh.voxel_remesh" {
-            validate_voxel_source_size(source_artifact.byte_size)?;
-        } else if operation == LATO2_OPERATION {
-            lato2::validate_source_size(source_artifact.byte_size)?;
-        }
-        let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
-        execution.stage("process_mesh")?;
-        if operation == "mesh.retopology" {
-            let options: crate::QuadRetopologyOptions = serde_json::from_value(parameters)
-                .map_err(|error| {
-                    CoreError::InvalidInput(format!("Invalid mesh.retopology parameters: {error}"))
-                })?;
-            let (preview, quad_obj, report) = crate::quadriflow::quadriflow_retopology_glb_at(
-                &bytes,
-                options,
-                self.store.data_root(),
-                self.linked_quadriflow_worker.as_deref(),
-                execution,
-            )?;
-            let report_value = serde_json::to_value(&report)?;
-            execution.begin_commit()?;
-            let asset = self.store.save_mesh_version(
-                &source,
-                "quad-retopologized",
-                &preview,
-                json!({
-                    "operation": operation,
-                    "report": report_value.clone(),
-                    "quad_topology_artifact": true,
-                }),
-                &[("quad_topology", "model/obj", &quad_obj)],
-            )?;
-            return Ok(MeshOperationResult {
-                asset,
-                report: report_value,
-            });
-        }
-        let (suffix, output, report) = match operation {
-            LATO2_OPERATION => {
-                let options = Lato2Options::parse(parameters)?;
-                let (output, report) = Lato2Runtime::require_mesh(self.store.root(), &options)?
-                    .retopologize(&bytes, options, execution)?;
-                ("lato2-retopologized", output, serde_json::to_value(report)?)
-            }
-            "mesh.voxel_remesh" => {
-                let options: Option<VoxelRemeshOptions> = serde_json::from_value(parameters)
-                    .map_err(|error| {
-                        CoreError::InvalidInput(format!(
-                            "Invalid mesh.voxel_remesh parameters: {error}"
-                        ))
-                    })?;
-                let (output, report) =
-                    voxel_remesh_glb(&bytes, options.unwrap_or_default(), execution)?;
-                ("voxel-remeshed", output, serde_json::to_value(report)?)
-            }
-            "mesh.cleanup" => {
-                let options: Option<MeshCleanupOptions> = serde_json::from_value(parameters)
-                    .map_err(|error| {
-                        CoreError::InvalidInput(format!("Invalid mesh.cleanup parameters: {error}"))
-                    })?;
-                let (output, report) =
-                    cleanup_glb_with_options(&bytes, options.unwrap_or_default())?;
-                ("cleaned", output, serde_json::to_value(report)?)
-            }
-            "render.optimize" => {
-                let options: RenderOptimizationOptions = serde_json::from_value(parameters)
-                    .map_err(|error| {
-                        CoreError::InvalidInput(format!(
-                            "Invalid render.optimize parameters: {error}"
-                        ))
-                    })?;
-                let (output, report) = optimize_render_glb(&bytes, options.overdraw_threshold)?;
-                ("render-optimized", output, serde_json::to_value(report)?)
-            }
-            "mesh.compress" => {
-                reject_unused_parameters(&parameters, operation)?;
-                let (output, report) = compress_mesh_glb(&bytes)?;
-                ("compressed", output, serde_json::to_value(report)?)
-            }
-            "uv.unwrap" => {
-                let options: AtlasBakeOptions =
-                    serde_json::from_value(parameters).map_err(|error| {
-                        CoreError::InvalidInput(format!("Invalid uv.unwrap parameters: {error}"))
-                    })?;
-                let (output, report) = bake_glb(&bytes, options).map_err(map_atlas_bake_error)?;
-                ("atlas-unwrapped", output, serde_json::to_value(report)?)
-            }
-            other => {
-                return Err(CoreError::OperationUnavailable(format!(
-                    "Mesh operation '{other}' is not implemented by this build."
-                )));
-            }
-        };
-        execution.begin_commit()?;
-        let asset = self.store.save_mesh_version(
-            &source,
-            suffix,
-            &output,
-            json!({
-                "operation": operation,
-                "report": report.clone(),
-            }),
-            &[],
-        )?;
-        Ok(MeshOperationResult { asset, report })
-    }
-
-    pub fn check_lato2_mesh_backend(&self, parameters: &Value) -> CoreResult<()> {
-        let options = Lato2Options::parse(parameters.clone())?;
-        Lato2Runtime::require_mesh(self.store.root(), &options).map(|_| ())
     }
 
     pub fn check_image_generation(&self, options: &GenerationOptions) -> CoreResult<()> {
@@ -732,19 +468,6 @@ impl OperationCore {
             || crate::quadriflow::quadriflow_sidecar_available_at(self.store.data_root())
     }
 
-    /// A CPU mesh submission must not wait for generation runtime discovery.
-    pub fn check_mesh_operation(&self, operation: &str, parameters: &Value) -> CoreResult<()> {
-        match operation {
-            "mesh.cleanup" | "mesh.voxel_remesh" | "uv.unwrap" | "render.optimize"
-            | "mesh.compress" => Ok(()),
-            "mesh.retopology" if self.quadriflow_ready() => Ok(()),
-            LATO2_OPERATION => self.check_lato2_mesh_backend(parameters),
-            _ => Err(CoreError::OperationUnavailable(format!(
-                "Mesh operation '{operation}' is not implemented by this build."
-            ))),
-        }
-    }
-
     pub fn list_operations(&self) -> Vec<OperationDescriptor> {
         let root = self.store.root();
         let generation_ready = Pixal3dMlxRuntime::discover(root).readiness().ready
@@ -956,17 +679,6 @@ fn huggingface_sign_in_required() -> CoreError {
     CoreError::OperationUnavailable("Sign in to Hugging Face in Studio → Settings → Connections before installing model weights.".into())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RenderOptimizationOptions {
-    #[serde(default = "default_overdraw_threshold")]
-    overdraw_threshold: f32,
-}
-
-fn default_overdraw_threshold() -> f32 {
-    1.05
-}
-
 pub(crate) fn map_atlas_bake_error(error: AtlasBakeError) -> CoreError {
     match error {
         AtlasBakeError::InvalidInput(message) => CoreError::InvalidInput(message),
@@ -975,43 +687,6 @@ pub(crate) fn map_atlas_bake_error(error: AtlasBakeError) -> CoreError {
             CoreError::OperationUnavailable(format!("Atlas UV bake failed: {message}"))
         }
     }
-}
-
-fn reject_unused_parameters(parameters: &Value, operation: &str) -> CoreResult<()> {
-    if parameters
-        .as_object()
-        .is_some_and(|parameters| !parameters.is_empty())
-    {
-        return Err(CoreError::InvalidInput(format!(
-            "{operation} does not accept parameters."
-        )));
-    }
-    Ok(())
-}
-
-fn mesh_source_artifact(source: &Asset) -> CoreResult<&crate::Artifact> {
-    source
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.kind == "source")
-        .or_else(|| {
-            source
-                .artifacts
-                .iter()
-                .find(|artifact| artifact.kind != "cloud_export")
-        })
-        .ok_or_else(|| {
-            CoreError::NotFound(format!("Asset '{}' has no stored artifact.", source.id))
-        })
-}
-
-fn validate_retopology_source_size(byte_size: u64) -> CoreResult<()> {
-    if byte_size > crate::quadriflow::MAX_QUADRIFLOW_INPUT_GLB_BYTES as u64 {
-        return Err(CoreError::OperationUnavailable(
-            "Retopology accepts GLB files up to 64 MiB.".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

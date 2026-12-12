@@ -1856,12 +1856,7 @@ async fn start_simplify_job(
     target_triangles: u64,
     max_error: f32,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    core.mesh_processing_source(asset_id, "mesh.simplify")?;
-    if target_triangles == 0 || !max_error.is_finite() || !(0.0..=1.0).contains(&max_error) {
-        return Err(CoreError::InvalidInput(
-            "target_triangles must be positive and max_error must be between 0 and 1.".into(),
-        ));
-    }
+    core.check_simplify_asset(asset_id, target_triangles, max_error)?;
     let (job, reserved) = scheduler.submit(
         core.store(),
         "mesh.simplify",

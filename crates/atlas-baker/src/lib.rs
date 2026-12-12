@@ -1389,7 +1389,7 @@ fn factor_vec3(
     Ok(output)
 }
 
-fn validate_options(options: AtlasBakeOptions) -> Result<(), AtlasBakeError> {
+pub fn validate_options(options: AtlasBakeOptions) -> Result<(), AtlasBakeError> {
     if !(64..=4096).contains(&options.resolution) || options.padding > 64 {
         return Err(AtlasBakeError::InvalidInput(
             "resolution must be 64..4096 and padding must be 0..64".into(),

@@ -45,17 +45,22 @@ pub(crate) fn validate_voxel_source_size(bytes: u64) -> CoreResult<()> {
     Ok(())
 }
 
+pub(crate) fn validate_resolution(resolution: u32) -> CoreResult<()> {
+    if !(MIN_VOXEL_RESOLUTION..=MAX_VOXEL_RESOLUTION).contains(&resolution) {
+        return Err(CoreError::InvalidInput(format!(
+            "Voxel resolution must be between {MIN_VOXEL_RESOLUTION} and {MAX_VOXEL_RESOLUTION}."
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn voxel_remesh_glb(
     bytes: &[u8],
     options: VoxelRemeshOptions,
     execution: JobExecution<'_>,
 ) -> CoreResult<(Vec<u8>, VoxelRemeshReport)> {
     let resolution = options.resolution;
-    if !(MIN_VOXEL_RESOLUTION..=MAX_VOXEL_RESOLUTION).contains(&resolution) {
-        return Err(CoreError::InvalidInput(format!(
-            "Voxel resolution must be between {MIN_VOXEL_RESOLUTION} and {MAX_VOXEL_RESOLUTION}."
-        )));
-    }
+    validate_resolution(resolution)?;
     validate_voxel_source_size(bytes.len() as u64)?;
     let (positions, mut indices) = extract_voxel_remesh_geometry(bytes)?;
     let input_triangles = indices.len() / 3;
