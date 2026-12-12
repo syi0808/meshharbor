@@ -52,15 +52,21 @@ def linear(module, value):
     return tensor(_project(module, array(value)), value.dtype)
 
 
-@lru_cache(maxsize=1)
-def _gelu_table():
+@lru_cache(maxsize=2)
+def _gelu_table(approximate):
     # The hybrid worker rounds both linear outputs and inputs to FP16. All
     # 65,536 possible hidden values fit in a 128 KiB table. Use Torch's own
-    # FP32 tanh GELU and the same MLX import rounding, not another approximation.
+    # FP32 GELU and the same MLX import rounding for each activation mode.
     values = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.float16))
-    table = array(F.gelu(values.float(), approximate="tanh"))
+    table = array(F.gelu(values.float(), approximate=approximate))
     mx.eval(table)
     return table
+
+
+def _gelu_mlp(layers, value):
+    hidden = _project(layers[0], value)
+    activated = mx.take(_gelu_table(layers[1].approximate), hidden.view(mx.uint16))
+    return tensor(_project(layers[2], activated), torch.float32)
 
 
 class FlowMLP(nn.Sequential):
@@ -71,10 +77,27 @@ class FlowMLP(nn.Sequential):
         x = source if dense else source.feats
         if self.training or torch.is_grad_enabled() or x.dtype != torch.float32:
             return super().forward(source)
-        hidden = _project(self[0], array(x))
-        activated = mx.take(_gelu_table(), hidden.view(mx.uint16))
-        result = tensor(_project(self[2], activated), x.dtype)
+        result = _gelu_mlp(self, array(x))
         return result if dense else source.replace(result)
+
+
+class TopologyConnections(nn.Module):
+    """Score both endpoint orders without building two FP32 pair buffers on the CPU."""
+
+    def __init__(self, predictor):
+        super().__init__()
+        self.predictor = predictor
+
+    def forward(self, vert_feat_u, vert_feat_v):
+        if (self.training or torch.is_grad_enabled() or vert_feat_u.dtype != torch.float32
+                or vert_feat_v.dtype != torch.float32):
+            return self.predictor(vert_feat_u, vert_feat_v)
+        u, v = array(vert_feat_u), array(vert_feat_v)
+        layers = self.predictor.mlp
+        uv = _gelu_mlp(layers, mx.concatenate((u, v), axis=-1))
+        vu = _gelu_mlp(layers, mx.concatenate((v, u), axis=-1))
+        # Keep the original FP32 symmetrization before the decoder thresholds edges.
+        return ((uv + vu) / 2.0).squeeze(-1)
 
 
 class VertexAttention(nn.Module):
@@ -116,17 +139,27 @@ class VertexAttention(nn.Module):
         return source.replace(tensor(_project(layer.to_out, output), x.dtype))
 
 
-def prepare_flow(model):
-    """Install only on the reviewed flow layouts, after strict checkpoint loading."""
+def _matches_mlp(layers, approximate):
+    return (isinstance(layers, nn.Sequential) and len(layers) == 3
+            and isinstance(layers[0], nn.Linear) and isinstance(layers[2], nn.Linear)
+            and isinstance(layers[1], nn.GELU) and layers[1].approximate == approximate)
+
+
+def prepare_model(model):
+    """Install only on reviewed inference layouts, after strict checkpoint loading."""
+    if type(model).__name__ == "TopologyVAE":
+        predictor = model.connection_predictor
+        if (type(predictor).__name__ == "TopologyConnectionPredictor"
+                and _matches_mlp(predictor.mlp, "none") and predictor.mlp[2].out_features == 1):
+            model.connection_predictor = TopologyConnections(predictor)
+        return
     vertex = type(model).__name__ == "VertexSLatFlowModel"
     if not vertex and type(model).__name__ != "TopologySiTFlow":
         return
     for block in model.blocks:
         parent = block.mlp if vertex else block
         layers = parent.mlp
-        if (isinstance(layers, nn.Sequential) and len(layers) == 3
-                and isinstance(layers[0], nn.Linear) and isinstance(layers[2], nn.Linear)
-                and isinstance(layers[1], nn.GELU) and layers[1].approximate == "tanh"):
+        if _matches_mlp(layers, "tanh"):
             parent.mlp = FlowMLP(*layers)
         if vertex:
             own, cross = block.self_attn, block.cross_attn

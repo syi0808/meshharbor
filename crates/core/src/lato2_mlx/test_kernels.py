@@ -69,9 +69,45 @@ class MlxKernels(unittest.TestCase):
     def test_gelu_table_matches_every_finite_half_input(self):
         values = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.float16))
         finite = values[torch.isfinite(values)].float()
-        expected = kernels.array(F.gelu(finite, approximate="tanh"))
-        actual = mx.take(kernels._gelu_table(), kernels.array(finite).view(mx.uint16))
-        self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+        for mode in ("tanh", "none"):
+            expected = kernels.array(F.gelu(finite, approximate=mode))
+            actual = mx.take(kernels._gelu_table(mode), kernels.array(finite).view(mx.uint16))
+            self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_connections_preserve_both_orders_and_edge_threshold(self):
+        class TopologyVAE(nn.Module):
+            pass
+
+        class TopologyConnectionPredictor(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mlp = nn.Sequential(nn.Linear(128, 256), nn.GELU(), nn.Linear(256, 1))
+
+            def forward(self, u, v):
+                uv = self.mlp(torch.cat((u, v), dim=-1))
+                vu = self.mlp(torch.cat((v, u), dim=-1))
+                return ((uv + vu) / 2.0).squeeze(-1)
+
+        model = TopologyVAE()
+        original = model.connection_predictor = TopologyConnectionPredictor()
+        kernels.prepare_model(model)
+        optimized = model.eval().connection_predictor
+        self.assertIsInstance(optimized, kernels.TopologyConnections)
+        for count in (1, 137, 20000):
+            u, v = torch.randn(1, count, 2, 64).unbind(2)
+            expected = original(u, v)
+            actual = optimized(u, v)
+            self.assertEqual(actual.shape, (1, count))
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(optimized(v, u), expected))
+            self.assertTrue(torch.equal(actual > 0, expected > 0))
+        self.assertTrue(torch.equal(optimized(u.half(), v.half()), original(u.half(), v.half())))
+        other = model.connection_predictor = TopologyConnectionPredictor()
+        other.mlp[1] = nn.GELU(approximate="tanh")
+        kernels.prepare_model(model)
+        self.assertIs(model.connection_predictor, other)
 
     @torch.no_grad()
     def test_flow_selection_leaves_other_activations_and_packed_batches_alone(self):
@@ -84,7 +120,7 @@ class MlxKernels(unittest.TestCase):
             for mode in ("tanh", "none")
         ]
         other = flow.blocks[1].mlp
-        kernels.prepare_flow(flow)
+        kernels.prepare_model(flow)
         self.assertIsInstance(flow.blocks[0].mlp, kernels.FlowMLP)
         self.assertIs(flow.blocks[1].mlp, other)
         source = SparseInput(torch.randn(4, 8), torch.zeros(4, 4, dtype=torch.int32))
