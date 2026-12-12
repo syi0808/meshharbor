@@ -32,8 +32,9 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
         &mut source,
         "def _generate(args, runtime):",
         &format!(
-            "{}\ndef _generate(args, runtime):",
-            include_str!("../pixal3d_mlx_flow.py")
+            "{}\n{}\ndef _generate(args, runtime):",
+            include_str!("../pixal3d_mlx_flow.py"),
+            include_str!("../pixal3d_mlx_structure.py")
         ),
     )?;
     // Retain=False on the SS flow. Once z_s is evaluated the decoder only
@@ -60,6 +61,51 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
     cleanup_model(ss_dec)
     del ss_dec",
     )?;
+    wrap_structure(source)
+}
+
+// Keep the original sampling and decoding block intact on a miss. Hoist its
+// settings so the normal sampler overlay tunes them *before* the lookup.
+fn wrap_structure(mut source: String) -> CoreResult<String> {
+    const SAMPLER: &str = "    # SS sampler params from Pixal3D pipeline.json
+    SS_SAMPLER = dict(steps=args.ss_steps, guidance_strength=7.5, guidance_rescale=0.7,
+                      guidance_interval=(0.6, 1.0), rescale_t=5.0)\n";
+    const IMPORT: &str = "        from pixalmlx.quantize import quantize_model\n";
+    const GRID: &str = "    lr_resolution = 32\n";
+    const START: &str = "    ss_load_started = time.perf_counter()";
+    const END: &str =
+        "    if save_ckpts:\n        save_checkpoint(ckpt_dir, \"ss\", lr_coords=lr_coords)";
+    for statement in [SAMPLER, IMPORT, GRID] {
+        replace_once(&mut source, statement, "")?;
+    }
+    let start = source.find(START).ok_or_else(mismatch)?;
+    let end = source.find(END).ok_or_else(mismatch)?;
+    let block = source.get(start..end).ok_or_else(mismatch)?;
+    if !block.contains("    lr_coords = np.argwhere(decoded_ds)") {
+        return Err(mismatch());
+    }
+    let indented = block
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("    {line}\n"))
+        .collect::<String>();
+    let managed = format!(
+        "{SAMPLER}
+{GRID}    if args.quantize:
+{IMPORT}    ss_cache = _MeshHarborStructure(
+        args, SS_SAMPLER, camera_params, ss_cond, HF_PIXAL3D,
+        (mx.__version__, image_fingerprint(cond_image), checkpoint_fingerprint(DINOV3_WEIGHTS)))
+    lr_coords = ss_cache.read()
+    runtime.job_metadata['ss_cache_hit'] = lr_coords is not None
+    if lr_coords is None:
+{indented}        ss_cache.save(decoded_ds)
+    else:
+        del ss_cond, ss_neg_cond
+        print('  Reused sparse structure grid.', flush=True)
+
+"
+    );
+    source.replace_range(start..end, &managed);
     Ok(source)
 }
 

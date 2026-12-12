@@ -48,6 +48,14 @@ The managed entrypoint loads the four pinned linear flow checkpoints with lazy M
 
 To check loader parity without downloading models, run the managed MLX interpreter with `-B -m unittest scripts/test_pixal3d_mlx_flow.py` from the repository root.
 
+### Reusing the sparse structure
+
+For iterations in the same running engine, keep the reference asset, seed, camera, structure settings and checkpoints unchanged. You can change the shape or texture sampler, face targets and output settings without resampling the coarse structure. The worker still prepares the image and checks its projected features, then recomputes shape, textures and export. It does not reuse an existing GLB. Setting **Feature cache** (`feature_cache_mb`) to zero bypasses both reading and saving the structure for that request.
+
+The engine keeps at most **one** committed 32³ occupancy grid in memory (4,096 packed bytes plus a 32-byte dependency checksum). Workers exchange it through the job's temporary staging directory. It is not a library artifact, and it is lost on restart. Separate `local` CLI invocations therefore cannot share it. Cancelled or rejected generations cannot replace the last good entry. A different reference, seed, camera, structure sampler, precision, quantization or changed checkpoint fingerprint forces a miss. Invalid records fall back to normal generation.
+
+Inspect the output asset's `metadata.inference.ss_cache_hit` to distinguish these cases. To exercise the mask and invalidation tests without loading any weights, run `python -B -m unittest scripts/test_pixal3d_mlx_structure.py` in an environment with NumPy.
+
 ### Sampling presets
 
 In Studio, select **New model → Pixal3D → Sampling preset**. These shortcuts change only the four step counts and structure precision. Manual edits remain available. Seed, camera settings, output settings and guidance are preserved.

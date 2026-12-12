@@ -106,6 +106,7 @@ done
 [ "$target_faces" -ge 4 ]
 [ "$HF_HUB_OFFLINE" = 1 ] && [ "$TRANSFORMERS_OFFLINE" = 1 ]
 [ -z "${HF_TOKEN-}" ]
+if [ -f fixture.mask ]; then cp fixture.mask "${output%/*}/structure.next"; fi
 printf '%s\n' '=== Stage 3: Decode Shape ==='
 while [ -f hold-generation ]; do sleep 0.1; done
 cp "fixture.glb" "$output"
@@ -558,6 +559,10 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     let hold_generation = runtime.source_root.join("hold-generation");
     fs::write(&hold_generation, []).unwrap();
 
+    // Model-free worker: exercise the engine handoff; the Python tests cover
+    // the mask layout and dependency checksum itself.
+    let mask = runtime.source_root.join("fixture.mask");
+    fs::write(&mask, [1; 4128]).unwrap();
     let job_body = json!({
         "input": { "kind": "image", "asset_id": source_id },
         "parameters": {
@@ -715,6 +720,17 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         steps.len()
     );
 
+    fs::write(&mask, [2; 4128]).unwrap();
+    let staged_mask = || {
+        let staging = data_dir.join("staging");
+        let dir = fs::read_dir(staging)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        dir.join("structure.previous")
+    };
     let hold_generation = runtime.source_root.join("hold-generation");
     fs::write(&hold_generation, []).unwrap();
     let (status, body) = http_request(
@@ -751,6 +767,7 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         false
     });
     assert!(at_worker_stage);
+    assert_eq!(fs::read(staged_mask()).unwrap(), [1; 4128]);
 
     // The inference worker cannot finish until we release its marker. An
     // independent small edit must commit its version and result meanwhile.
@@ -858,6 +875,8 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         assert!(Instant::now() < deadline, "retry did not start the worker");
         thread::sleep(Duration::from_millis(25));
     }
+    // Cancelling the second job must not replace the committed mask.
+    assert_eq!(fs::read(staged_mask()).unwrap(), [1; 4128]);
     let queued = engine_cli(&[
         "generation",
         "image",
@@ -947,6 +966,10 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(25));
     }
+    assert!(
+        !staged_mask().exists(),
+        "restart must clear the in-memory cache"
+    );
     server.terminate();
     fs::remove_file(hold_generation).unwrap();
     let (mut server, _) = start_server();

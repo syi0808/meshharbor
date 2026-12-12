@@ -73,6 +73,9 @@ fn project(report: &Value, mlx: bool) -> Option<Value> {
         }
     }
     if mlx {
+        if let Some(hit) = report["job"]["ss_cache_hit"].as_bool() {
+            result["ss_cache_hit"] = json!(hit);
+        }
         for key in [
             "peak_mlx_bytes",
             "model_loads",
@@ -107,11 +110,11 @@ mod tests {
 
     #[test]
     fn summaries_exclude_raw_inputs_and_keep_memory_counters_separate() {
-        let mlx = json!({"job":{"image":"/private/input","hr_tokens":123,"ss_sample_ms":321,"ss_load_ms":"/private"},"peak_mlx_bytes":42,
+        let mlx = json!({"job":{"image":"/private/input","ss_cache_hit":false,"hr_tokens":123,"ss_sample_ms":321,"ss_load_ms":"/private"},"peak_mlx_bytes":42,
             "stages":[{"stage":"sparse_structure","seconds":1.2341},{"stage":"private data","seconds":2}]});
         assert_eq!(
             project(&mlx, true).unwrap(),
-            json!({"stages_ms":{"sparse_structure":1234},"peak_mlx_bytes":42,"hr_tokens":123,"ss_sample_ms":321})
+            json!({"stages_ms":{"sparse_structure":1234},"peak_mlx_bytes":42,"ss_cache_hit":false,"hr_tokens":123,"ss_sample_ms":321})
         );
         let cuda = json!({"identity":{"path":"private"},"stages":[
             {"name":"shape_lr","elapsed_seconds":0.5,"peak_allocated_bytes":20,"peak_reserved_bytes":40},

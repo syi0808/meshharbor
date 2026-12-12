@@ -5,6 +5,9 @@
 
 mod metrics;
 mod mlx;
+mod structure;
+
+pub(crate) use structure::StructureCache;
 
 use std::{
     collections::BTreeMap,
@@ -897,6 +900,11 @@ pub(crate) fn generate_model(
         metadata,
         execution.begin_asset_commit(result)?,
     )?;
+    if selected_backend_id == "pixal3d-mlx"
+        && let Some(reference) = input.asset_id()
+    {
+        core.mlx_structure.remember(reference, &work_dir);
+    }
     drop(cleanup);
     Ok(GenerationResult {
         asset,
@@ -941,6 +949,7 @@ fn generate_from_images(
 
     let elapsed_ms = match selected_backend_id {
         "pixal3d-mlx" => {
+            core.mlx_structure.stage(input_asset_id, work_dir);
             let runtime = Pixal3dMlxRuntime::discover(core.store().root());
             runtime
                 .generate(&input_paths[0], output_path, options, execution)?
@@ -1285,7 +1294,23 @@ mod tests {
     #[test]
     fn managed_mlx_sampling_overlays_only_the_reviewed_pinned_sampler_assignments() {
         let upstream = include_str!("../../../runtimes/pixal3d/mlx/upstream/generate_pixal3d.py");
-        let patched = patch_mlx_samplers(upstream).unwrap();
+        let patched = patch_mlx_samplers(&patch_mlx_inference(upstream).unwrap()).unwrap();
+        let tune = patched
+            .find("    SS_SAMPLER = _meshharbor_tune_sampler(")
+            .unwrap();
+        let lookup = patched
+            .find("    ss_cache = _MeshHarborStructure(")
+            .unwrap();
+        let generate = patched
+            .find("        ss_flow = Pixal3DSparseStructureFlowModel(")
+            .unwrap();
+        assert!(tune < lookup && lookup < generate);
+        assert!(
+            patched
+                .find("        from pixalmlx.quantize import quantize_model")
+                .unwrap()
+                < lookup
+        );
         assert!(
             patched.contains("_meshharbor_tune_sampler(\"sparse_structure_sampler\", SS_SAMPLER)")
         );
