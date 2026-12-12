@@ -28,28 +28,45 @@ def load_tables(path):
 
 
 def grid_attributes(coords, features, resolution):
-    size = resolution + 1
+    # A single int32 index per grid point instead of four dense float32
+    # channels. Row zero represents untouched corners: SDF=1, no deformation.
+    # A one-cell border lets every negative corner mark all eight incident
+    # cells, including those outside the domain, without wrapping rows.
+    size = resolution + 2
     shape = (size,) * 3
-    counts = np.zeros(shape, dtype=np.uint8)
-    attrs = np.zeros((*shape, 4), dtype=np.float32)
+    if np.any(coords < 0) or np.any(coords >= resolution):
+        raise ValueError("TRELLIS mesh cell outside the decoder grid.")
+    bases = np.ravel_multi_index((coords.astype(np.int32, copy=False) + 1).T, shape).astype(np.int32)
+    offsets = CORNERS @ np.array([size * size, size, 1], dtype=np.int32)
+    index = np.zeros(size ** 3, dtype=np.int32)
+    for offset in offsets:
+        index[bases + offset] = 1
+    active = np.flatnonzero(index).astype(np.int32)
+    index[active] = np.arange(1, len(active) + 1, dtype=np.int32)
+
+    counts = np.zeros(len(active) + 1, dtype=np.uint8)
+    attrs = np.zeros((len(active) + 1, 4), dtype=np.float32)
+    attrs[0, 0] = 1
+    counts[0] = 1
+    # Preserve the reference accumulation order at shared grid corners.
     deformation = features[:, 8:32].reshape(-1, 8, 3)
-    for corner, offset in enumerate(CORNERS):
-        indices = tuple((coords + offset).T)
-        counts[indices] += 1
-        attrs[indices + (0,)] += features[:, corner] - 1.0 / resolution
-        attrs[indices + (slice(1, 4),)] += deformation[:, corner]
-    attrs /= np.maximum(counts, 1)[..., None]
-    attrs[..., 0][counts == 0] = 1
-    return attrs
+    for corner, offset in enumerate(offsets):
+        rows = index[bases + offset]
+        counts[rows] += 1
+        attrs[rows, 0] += features[:, corner] - 1.0 / resolution
+        attrs[rows, 1:] += deformation[:, corner]
+    attrs /= counts[:, None]
+    negative = active[attrs[1:, 0] < 0]
+    padded = np.zeros(size ** 3, dtype=np.uint8)
+    for corner, offset in enumerate(offsets):
+        padded[negative - offset] |= 1 << corner
+    return attrs, index.reshape(shape)[1:, 1:, 1:], padded.reshape(shape)[1:-1, 1:-1, 1:-1]
 
 
-def surface_cases(sdf, resolution, check_table):
-    occupancy = sdf < 0
-    case_grid = np.zeros((resolution,) * 3, dtype=np.uint8)
-    for corner, offset in enumerate(CORNERS):
-        corner_slice = tuple(slice(start, start + resolution) for start in offset)
-        case_grid |= occupancy[corner_slice].astype(np.uint8) << corner
-    cells = np.argwhere((case_grid != 0) & (case_grid != 255)).astype(np.int32)
+def surface_cases(case_grid, check_table):
+    resolution = case_grid.shape[0]
+    mixed = np.flatnonzero((case_grid != 0) & (case_grid != 255))
+    cells = np.column_stack(np.unravel_index(mixed, case_grid.shape)).astype(np.int32)
     case_ids = case_grid[tuple(cells.T)]
     configs = check_table[case_ids]
     candidates = np.flatnonzero(configs[:, 0] == 1)
@@ -80,8 +97,9 @@ def extract_surface(coords, features, resolution, tables):
     if not np.isfinite(features).all():
         raise ValueError("TRELLIS mesh decoder produced non-finite features.")
     dual_table, check_table = tables
-    attrs = grid_attributes(coords, features, resolution)
-    cells, case_ids = surface_cases(attrs[..., 0], resolution, check_table)
+    attrs, index, case_grid = grid_attributes(coords, features, resolution)
+    cells, case_ids = surface_cases(case_grid, check_table)
+    del case_grid
     if not len(cells):
         raise ValueError("TRELLIS mesh decoder produced no surface.")
     weights = cell_weights(coords, features, cells, resolution)
@@ -94,7 +112,8 @@ def extract_surface(coords, features, resolution, tables):
 
     corners = EDGES[edge_ids]
     endpoints = cells[cell_ids, None, :] + CORNERS[corners]
-    endpoint_attrs = attrs[tuple(endpoints.transpose(2, 0, 1))]
+    endpoint_attrs = attrs[index[tuple(endpoints.transpose(2, 0, 1))]]
+    del attrs, index
     positions = endpoints.astype(np.float32) / resolution - 0.5
     positions += np.tanh(endpoint_attrs[..., 1:]) / (2 * resolution)
     alpha = 1.0 + 0.99 * np.tanh(weights[cell_ids[:, None], 12 + corners])
