@@ -32,11 +32,29 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
         &mut source,
         "def _generate(args, runtime):",
         &format!(
-            "{}\n{}\ndef _generate(args, runtime):",
+            "{}\n{}\n{}\ndef _generate(args, runtime):",
             include_str!("../pixal3d_mlx_flow.py"),
-            include_str!("../pixal3d_mlx_structure.py")
+            include_str!("../pixal3d_mlx_structure.py"),
+            include_str!("../pixal3d_mlx_transformer.py")
         ),
     )?;
+    // The wrappers only see fully loaded, cast models. Insert before we
+    // indent the SS cache-miss branch, so a cache hit does no kernel setup.
+    for (result, model, stage) in [
+        ("z_s", "ss_flow", "ss"),
+        ("lr_slat", "lr_slat_flow", "lr"),
+        ("hr_slat", "hr_slat_flow", "hr"),
+        ("tex_slat", "tex_flow", "texture"),
+    ] {
+        let site = format!("    {result} = flow_euler_sample(");
+        replace_once(
+            &mut source,
+            &site,
+            &format!(
+                "    _meshharbor_accelerate({model}, args, runtime.job_metadata, '{stage}')\n{site}"
+            ),
+        )?;
+    }
     // Retain=False on the SS flow. Once z_s is evaluated the decoder only
     // consumes the latent, so release the 1.3B weights before its allocations.
     replace_once(
@@ -115,6 +133,17 @@ mod tests {
 
     const SOURCE: &str =
         include_str!("../../../../runtimes/pixal3d/mlx/upstream/generate_pixal3d.py");
+
+    #[test]
+    fn transformer_overlay_is_scoped_to_the_four_sampler_calls() {
+        let source = patch_flows(SOURCE.to_owned()).unwrap();
+        assert_eq!(source.matches(", args, runtime.job_metadata, '").count(), 4);
+        assert!(source.contains("        _meshharbor_accelerate(ss_flow, args, runtime.job_metadata, 'ss')\n        z_s = flow_euler_sample("));
+        assert!(source.contains("    _meshharbor_accelerate(tex_flow, args, runtime.job_metadata, 'texture')\n    tex_slat = flow_euler_sample("));
+        let site = "    hr_slat = flow_euler_sample(";
+        assert!(patch_flows(SOURCE.replace(site, "changed")).is_err());
+        assert!(patch_flows(format!("{SOURCE}{site}")).is_err());
+    }
 
     #[test]
     fn only_flow_models_use_the_native_loader_and_structure_dies_before_decode() {

@@ -48,6 +48,21 @@ The managed entrypoint loads the four pinned linear flow checkpoints with lazy M
 
 To check loader parity without downloading models, run the managed MLX interpreter with `-B -m unittest scripts/test_pixal3d_mlx_flow.py` from the repository root.
 
+### Transformer execution
+
+With **Compile transformer operations** enabled (the default), unquantized FP32 flows can combine per-head query/key normalization and rotary embedding in one Metal kernel. This is limited to the pinned 12 × 128-channel heads and 1–4,096 tokens. Each flow checks the first pair of rotated tensors bit-for-bit against the pinned operators. If the check fails or Metal cannot compile the kernel, that flow uses the original attention path. The attention scores and values still use the original MLX scaled dot-product attention.
+
+For the default structure grid and **Feed-forward chunk size** of 2,048, the engine submits the two FFN chunks asynchronously, then waits at the end of each block. This preserves chunk boundaries and prevents queued activations from accumulating across blocks. Other chunk sizes retain the original FFN schedule. Mixed-precision flows, quantized jobs and `compile_transformer: false` keep the pinned transformer path. No weights, sampling steps or precision choices change.
+
+To reproduce the operator checks and a small paired benchmark on Apple Silicon, use the managed MLX interpreter from the repository root. Neither command loads downloaded weights or calls a model host:
+
+```sh
+python -B -m unittest scripts/test_pixal3d_mlx_transformer.py
+python -B scripts/benchmark_pixal3d_mlx_transformer.py --pairs 5
+```
+
+The benchmark measures one guided sampling step through four full-width blocks with synthetic inputs. It alternates execution order, excludes the warm-up pair, verifies the output bits, and prints timings and activation flags. Check the flags before interpreting the timings. This is not end-to-end generation latency.
+
 ### Reusing the sparse structure
 
 For iterations in the same running engine, keep the reference asset, seed, camera, structure settings and checkpoints unchanged. You can change the shape or texture sampler, face targets and output settings without resampling the coarse structure. The worker still prepares the image and checks its projected features, then recomputes shape, textures and export. It does not reuse an existing GLB. Setting **Feature cache** (`feature_cache_mb`) to zero bypasses both reading and saving the structure for that request.
