@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import numpy as np
@@ -8,6 +10,16 @@ from torch.nn import functional as F
 
 import mlx_kernels as kernels
 from mesh_conditioning import WhiteModelRenderer, mesh_voxels
+
+
+class SparseInput:
+    def __init__(self, features, coords):
+        self.feats = features
+        self.coords = coords
+        self.shape = (1, features.shape[-1])
+
+    def replace(self, features):
+        return SparseInput(features, self.coords)
 
 
 @unittest.skipUnless(mx.metal.is_available(), "requires Apple Silicon and Metal")
@@ -41,6 +53,88 @@ class MlxKernels(unittest.TestCase):
         output = kernels.flash_varlen(packed, packed, packed, offsets, offsets, 7, 7)
         expected = F.scaled_dot_product_attention(tensor, tensor, tensor).transpose(1, 2).reshape(14, 3, 16)
         torch.testing.assert_close(output, expected, atol=0.002, rtol=0.01)
+
+    def test_strided_projection_import_and_independent_torch_storage(self):
+        packed = torch.randn(2, 257, 3, 4, 32)
+        view = packed[:, :, 1].transpose(1, 2)
+        actual = kernels.array(view)
+        expected = mx.array(view.numpy(), dtype=mx.float16)
+        self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+        for dtype in (torch.float16, torch.float32):
+            result = kernels.tensor(actual, dtype)
+            self.assertTrue(torch.equal(result, view.half().to(dtype)))
+            result.zero_()
+            self.assertTrue(mx.array_equal(actual, expected).item())
+
+    def test_gelu_table_matches_every_finite_half_input(self):
+        values = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.float16))
+        finite = values[torch.isfinite(values)].float()
+        expected = kernels.array(F.gelu(finite, approximate="tanh"))
+        actual = mx.take(kernels._gelu_table(), kernels.array(finite).view(mx.uint16))
+        self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+
+    @torch.no_grad()
+    def test_flow_selection_leaves_other_activations_and_packed_batches_alone(self):
+        class TopologySiTFlow:
+            pass
+
+        flow = TopologySiTFlow()
+        flow.blocks = [
+            SimpleNamespace(mlp=nn.Sequential(nn.Linear(8, 32), nn.GELU(approximate=mode), nn.Linear(32, 8)))
+            for mode in ("tanh", "none")
+        ]
+        other = flow.blocks[1].mlp
+        kernels.prepare_flow(flow)
+        self.assertIsInstance(flow.blocks[0].mlp, kernels.FlowMLP)
+        self.assertIs(flow.blocks[1].mlp, other)
+        source = SparseInput(torch.randn(4, 8), torch.zeros(4, 4, dtype=torch.int32))
+        source.shape = (2, 8)
+        original = Mock(return_value=source)
+        self.assertIs(kernels.VertexAttention(original).eval()(source), source)
+        original.assert_called_once_with(source, None)
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_flow_mlp_preserves_dense_and_sparse_hidden_rounding(self):
+        layers = nn.Sequential(nn.Linear(64, 256), nn.GELU(approximate="tanh"), nn.Linear(256, 64))
+        fused = kernels.FlowMLP(*layers).eval()
+        x = torch.randn(3, 127, 64)
+        self.assertTrue(torch.equal(fused(x), layers(x)))
+        source = SparseInput(x[0], torch.zeros(127, 4, dtype=torch.int32))
+        result = fused(source)
+        self.assertIs(result.coords, source.coords)
+        self.assertTrue(torch.equal(result.feats, layers(x[0])))
+        # Other dtypes retain the explicit host casts.
+        self.assertTrue(torch.equal(fused(x.half()), layers(x.half())))
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_vertex_attention_matches_packed_host_transfers(self):
+        heads, width, tokens = 4, 64, 173
+        dim = heads * width
+        x = torch.randn(tokens, dim)
+        source = SparseInput(x, torch.randint(64, (tokens, 4)))
+        context = torch.randn(1, 37, 64)
+        layer = SimpleNamespace(
+            num_heads=heads, channels=dim, to_out=nn.Linear(dim, dim),
+            to_qkv=nn.Linear(dim, 3 * dim), to_q=nn.Linear(dim, dim), to_kv=nn.Linear(64, 2 * dim),
+            rope=lambda q, k, coords: (q * 0.25, k * 0.5),
+            q_rms_norm=F.normalize, k_rms_norm=F.normalize,
+        )
+        optimized = kernels.VertexAttention(layer).eval()
+        for ctx in (None, context):
+            if ctx is None:
+                q, k, v = layer.to_qkv(x).reshape(tokens, 3, heads, width).unbind(1)
+                q, k = layer.rope(q, k, source.coords[:, 1:])
+                packed = torch.stack([layer.q_rms_norm(q), layer.k_rms_norm(k), v], dim=1)
+                q, k, v = packed.unbind(1)
+            else:
+                q = layer.to_q(x).reshape(tokens, heads, width)
+                k, v = layer.to_kv(ctx).reshape(-1, 2, heads, width).unbind(1)
+            expected = layer.to_out(kernels.flash(q[None], k[None], v[None]).reshape(tokens, dim))
+            result = optimized(source, ctx)
+            self.assertIs(result.coords, source.coords)
+            self.assertTrue(torch.equal(result.feats, expected))
 
     def test_sparse_krsc_weights_match_dense_cross_correlation(self):
         coords = torch.tensor([[0, 0, 0, 0], [1, 0, 0, 1], [0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 1, 0]])

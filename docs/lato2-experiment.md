@@ -13,6 +13,14 @@ Both workers run offline for inference. `GET /api/v1/runtime` exposes image read
 
 The managed profiles target [LATO.2 source revision `650b48f`](https://github.com/LoHhhha/LATO.2/tree/650b48fb1257c83ec1358f0c9f1d95d5cb9c7468). The pinned BiRefNet model includes Python code that runs in the local worker. Review dependency and checkpoint terms before installation.
 
+### MLX flow execution
+
+Both Image to 3D and Mesh to Mesh run the vertex and topology flows. For the pinned FP32 inference inputs, the worker keeps the expanded feed-forward activations on Metal. The two linear operators already round to FP16 at the MLX boundary. A 128 KiB lookup table covers every FP16 input bit pattern with the worker's own PyTorch FP32 tanh GELU followed by the existing FP16 conversion. This avoids a CPU round trip without introducing another approximation. Other input precisions retain the original feed-forward path.
+
+Single-mesh vertex attention also avoids repacking Q/K/V between rotary embedding and normalization. Those two operations still run in PyTorch, while attention and the output projection run together on MLX. Multi-batch inputs retain the packed attention implementation. No flow step counts, vertex targets, or checkpoint formats change.
+
+To run the Metal operator checks without loading model weights, use the LATO.2 MLX interpreter from the repository root: `python -B -m unittest discover -s crates/core/src/lato2_mlx -p 'test_*.py'`.
+
 ## Mesh To Mesh
 
 In Studio, select a textured GLB, open **Mesh to Mesh**, select **LATO.2**, and run the job. The model appears once; Studio automatically uses a ready backend, preferring MLX on macOS and CUDA on Linux. This is separate from **Optimize** and QuadriFlow **Retopology**.

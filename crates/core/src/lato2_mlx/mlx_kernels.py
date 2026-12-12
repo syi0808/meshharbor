@@ -1,6 +1,7 @@
 import itertools
 import types
 import sys
+from functools import lru_cache
 
 import mlx.core as mx
 import numpy as np
@@ -13,13 +14,18 @@ def array(tensor, dtype=mx.float16):
     value = tensor.detach().cpu()
     if value.dtype == torch.bfloat16:
         value = value.float()
+    # Q/K/V are typically interleaved strided views. Pack large projections
+    # with Torch rather than doing a strided element-wise import in MLX.
+    if value.ndim >= 3 and value.stride(-1) == 1 and value.numel() >= 65536:
+        value = value.contiguous()
     return mx.array(value.numpy(), dtype=dtype)
 
 
 def tensor(value, dtype):
     if value.dtype == mx.bfloat16:
         value = value.astype(mx.float32)
-    return torch.from_numpy(np.array(value)).to(dtype=dtype)
+    # Borrow for the conversion, then return an independent Torch buffer.
+    return torch.from_numpy(np.asarray(value)).to(dtype=dtype, copy=True)
 
 
 def weights(module, permutation=None):
@@ -36,10 +42,98 @@ def weights(module, permutation=None):
     return cached
 
 
-def linear(module, value):
+def _project(module, value):
     kernel, bias = weights(module)
-    result = array(value) @ kernel.T
-    return tensor(result if bias is None else result + bias, value.dtype)
+    result = value @ kernel.T
+    return result if bias is None else result + bias
+
+
+def linear(module, value):
+    return tensor(_project(module, array(value)), value.dtype)
+
+
+@lru_cache(maxsize=1)
+def _gelu_table():
+    # The hybrid worker rounds both linear outputs and inputs to FP16. All
+    # 65,536 possible hidden values fit in a 128 KiB table. Use Torch's own
+    # FP32 tanh GELU and the same MLX import rounding, not another approximation.
+    values = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.float16))
+    table = array(F.gelu(values.float(), approximate="tanh"))
+    mx.eval(table)
+    return table
+
+
+class FlowMLP(nn.Sequential):
+    """Keep the expanded hidden layer on Metal across both projections."""
+
+    def forward(self, source):
+        dense = torch.is_tensor(source)
+        x = source if dense else source.feats
+        if self.training or torch.is_grad_enabled() or x.dtype != torch.float32:
+            return super().forward(source)
+        hidden = _project(self[0], array(x))
+        activated = mx.take(_gelu_table(), hidden.view(mx.uint16))
+        result = tensor(_project(self[2], activated), x.dtype)
+        return result if dense else source.replace(result)
+
+
+class VertexAttention(nn.Module):
+    """The pinned single-mesh V-Flow uses full attention and no padding."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+
+    def forward(self, source, context=None):
+        layer = self.layer
+        x = source.feats
+        if (self.training or torch.is_grad_enabled() or source.shape[0] != 1
+                or x.dtype != torch.float32 or not len(x)
+                or (context is not None and (context.ndim != 3 or context.shape[0] != 1
+                                            or context.dtype != torch.float32))):
+            return layer(source, context)
+
+        heads = layer.num_heads
+        width = layer.channels // heads
+        if context is None:
+            # Keep the upstream CPU rotary and normalization math, but don't
+            # stack all three tensors after each transform just to unbind them.
+            packed = layer.to_qkv(x).reshape(len(x), 3, heads, width)
+            q, k, v = packed.unbind(1)
+            q, k = layer.rope(q, k, source.coords[:, 1:])
+            q = array(layer.q_rms_norm(q))
+            k = array(layer.k_rms_norm(k))
+            v = array(v)
+        else:
+            q = _project(layer.to_q, array(x)).reshape(len(x), heads, width)
+            kv = _project(layer.to_kv, array(context)).reshape(-1, 2, heads, width)
+            k, v = kv[:, 0], kv[:, 1]
+        attended = mx.fast.scaled_dot_product_attention(
+            *(mx.contiguous(item.transpose(1, 0, 2)[None]) for item in (q, k, v)),
+            scale=width ** -0.5,
+        )
+        output = attended[0].transpose(1, 0, 2).reshape(len(x), layer.channels)
+        return source.replace(tensor(_project(layer.to_out, output), x.dtype))
+
+
+def prepare_flow(model):
+    """Install only on the reviewed flow layouts, after strict checkpoint loading."""
+    vertex = type(model).__name__ == "VertexSLatFlowModel"
+    if not vertex and type(model).__name__ != "TopologySiTFlow":
+        return
+    for block in model.blocks:
+        parent = block.mlp if vertex else block
+        layers = parent.mlp
+        if (isinstance(layers, nn.Sequential) and len(layers) == 3
+                and isinstance(layers[0], nn.Linear) and isinstance(layers[2], nn.Linear)
+                and isinstance(layers[1], nn.GELU) and layers[1].approximate == "tanh"):
+            parent.mlp = FlowMLP(*layers)
+        if vertex:
+            own, cross = block.self_attn, block.cross_attn
+            if own.attn_mode == "full" and own.use_rope and own.qk_rms_norm:
+                block.self_attn = VertexAttention(own)
+            if cross.attn_mode == "full" and not cross.qk_rms_norm:
+                block.cross_attn = VertexAttention(cross)
 
 
 def conv3d(module, value):
