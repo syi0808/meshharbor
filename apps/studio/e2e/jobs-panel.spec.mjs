@@ -18,22 +18,26 @@ test('running and failed jobs put their status and actions below full-width deta
   const failed = page.getByRole('region', { name: 'History' }).getByRole('listitem');
   const assertLayout = async (card, status, lastAction, expectSameRow) => {
     await expect(card).toBeVisible();
-    const [content, badge, actions, detailsButton, lastButton] = await Promise.all([
-      card.locator('[data-slot="item-content"]').boundingBox(),
-      card.getByText(status, { exact: true }).boundingBox(),
-      card.locator('[data-slot="item-actions"]').boundingBox(),
-      card.getByRole('button', { name: 'View details for Generate model' }).boundingBox(),
-      card.getByRole('button', { name: lastAction }).boundingBox(),
-    ]);
-    expect(badge.y).toBeGreaterThanOrEqual(content.y + content.height);
-    expect(actions.y).toBeGreaterThanOrEqual(content.y + content.height);
-    expect(badge.x).toBeCloseTo(content.x, 0);
-    expect(actions.x + actions.width).toBeCloseTo(content.x + content.width, 0);
-    expect(lastButton.x + lastButton.width).toBeCloseTo(content.x + content.width, 0);
-    expect(badge.x + badge.width).toBeLessThan(detailsButton.x);
-    if (expectSameRow) {
-      expect(lastButton.y).toBeLessThan(badge.y + badge.height);
-    }
+    // The drawer can still be sliding in while separate boundingBox calls
+    // sample different frames. Check all constraints together once settled.
+    await expect(async () => {
+      const [content, badge, actions, detailsButton, lastButton] = await Promise.all([
+        card.locator('[data-slot="item-content"]').boundingBox(),
+        card.getByText(status, { exact: true }).boundingBox(),
+        card.locator('[data-slot="item-actions"]').boundingBox(),
+        card.getByRole('button', { name: 'View details for Generate model' }).boundingBox(),
+        card.getByRole('button', { name: lastAction }).boundingBox(),
+      ]);
+      expect(badge.y).toBeGreaterThanOrEqual(content.y + content.height);
+      expect(actions.y).toBeGreaterThanOrEqual(content.y + content.height);
+      expect(badge.x).toBeCloseTo(content.x, 0);
+      expect(actions.x + actions.width).toBeCloseTo(content.x + content.width, 0);
+      expect(lastButton.x + lastButton.width).toBeCloseTo(content.x + content.width, 0);
+      expect(badge.x + badge.width).toBeLessThan(detailsButton.x);
+      if (expectSameRow) {
+        expect(lastButton.y).toBeLessThan(badge.y + badge.height);
+      }
+    }).toPass({ timeout: 5000 });
   };
   await assertLayout(running, 'Running', 'Stop job', true);
   await assertLayout(failed, 'Failed', 'View input', false);
