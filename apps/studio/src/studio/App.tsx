@@ -1,5 +1,5 @@
 import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assetComparisonPairForSelection,
   assetComparisonPairFromJob,
@@ -35,7 +35,6 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { InventorySearch } from './InventorySearch';
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
 import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from '@/components/ui/native-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -53,6 +52,8 @@ import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
 import { createPreviewLoader } from './preview-requests';
 import { CloudNotice } from './CloudNotice';
+import { InventorySearch } from './InventorySearch';
+import { PreviewSurface } from './PreviewSurface';
 import { LibraryManager } from './LibraryManager';
 import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
@@ -71,8 +72,6 @@ import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
 import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
-
-const ModelPreview = lazy(async () => ({ default: (await import('./ModelPreview')).ModelPreview }));
 
 type Connection = 'disconnected' | 'connecting' | 'connected';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
@@ -1918,9 +1917,7 @@ export function App() {
                   aria-labelledby={selectedComparisonPair ? `preview-tab-${activeView}` : undefined}
                   tabIndex={selectedComparisonPair ? 0 : undefined}
                   className="flex min-h-0 flex-1 flex-col">
-                  <Suspense fallback={<Spinner role="status" aria-label="Opening preview" className="m-auto" />}>
-                    <ModelPreview asset={previewAsset} comparison={previewComparison} loadModel={loadPreview} onError={reportPreviewError} theme={theme} />
-                  </Suspense>
+                  <PreviewSurface asset={previewAsset} comparison={previewComparison} loadModel={loadPreview} onError={reportPreviewError} theme={theme} />
                 </div>
                 {showVersionStats && <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t bg-card px-3 py-2 text-xs tabular-nums text-muted-foreground [&_strong]:font-medium [&_strong]:text-foreground" role="group" aria-label="Original to result comparison">
                   {typeof beforeTriangles === 'number' && typeof afterTriangles === 'number' && <span>Triangles <strong>{beforeTriangles.toLocaleString()} → {afterTriangles.toLocaleString()}</strong></span>}
