@@ -4,6 +4,7 @@
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/noto-sans";
 @source not "../dist";
+@source not "../README.md";
 
 @custom-variant dark (&:is(.dark *));
 
