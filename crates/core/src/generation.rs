@@ -848,7 +848,6 @@ pub(crate) fn generate_model(
     execution.stage("validate_output")?;
     let (output, descriptor) = read_generated_glb(&output_path, selected_backend_id)?;
     execution.stage("save_model")?;
-    execution.begin_commit()?;
     let texture_size = profile.has_textures().then_some(options.texture_size);
     let resolution = profile.has_resolution().then_some(options.resolution);
     let target_faces = profile.has_face_target().then_some(options.target_faces);
@@ -873,11 +872,27 @@ pub(crate) fn generate_model(
     if let Some(metrics) = metrics::read(&work_dir, selected_backend_id) {
         metadata["inference"] = metrics;
     }
+    let mut result = json!({
+        "backend_id": selected_backend_id,
+        "seed": options.seed,
+        "elapsed_ms": elapsed_ms,
+    });
+    for key in [
+        "target_faces",
+        "target_vertices",
+        "resolution",
+        "texture_size",
+    ] {
+        if !metadata[key].is_null() {
+            result[key] = metadata[key].clone();
+        }
+    }
     let asset = core.store().import_generated_asset(
         (&output_name, &output, descriptor),
         input.asset_id(),
         options.view_input.as_ref(),
         metadata,
+        execution.begin_asset_commit(result)?,
     )?;
     drop(cleanup);
     Ok(GenerationResult {

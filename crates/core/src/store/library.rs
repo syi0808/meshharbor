@@ -487,6 +487,7 @@ mod tests {
                 Some(&views.references[0].asset_id),
                 Some(views),
                 json!({}),
+                None,
             )
             .unwrap()
     }
@@ -699,6 +700,7 @@ mod tests {
                 Some(&image.id),
                 None,
                 json!({}),
+                None,
             )
             .unwrap();
         store
@@ -711,7 +713,7 @@ mod tests {
             .unwrap();
         let source = store.get_asset(&model.id).unwrap().unwrap();
         let edited = store
-            .save_mesh_version(&source, "cleaned", &mesh, json!({}), &[])
+            .save_mesh_version(&source, "cleaned", &mesh, json!({}), &[], None)
             .unwrap();
         assert_eq!(edited.name, "image-generated-cleaned.glb");
         store.organize(&image.id, LibraryAction::Trash).unwrap();
@@ -789,7 +791,8 @@ mod tests {
                 "cleaned",
                 &output,
                 json!({}),
-                &[("quad_topology", "model/obj", extra)]
+                &[("quad_topology", "model/obj", extra)],
+                None
             ),
             Err(CoreError::Conflict(_))
         ));

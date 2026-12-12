@@ -18,6 +18,11 @@ pub(crate) struct CommandTrace<'a> {
     id: i64,
 }
 
+pub(crate) struct AssetJob<'a> {
+    pub id: &'a str,
+    pub result: serde_json::Value,
+}
+
 impl<'a> JobExecution<'a> {
     pub(crate) fn for_job(store: &'a Store, id: &'a str) -> Self {
         Self(Some((store, id)), None)
@@ -196,6 +201,16 @@ impl<'a> JobExecution<'a> {
                 }
             }
         }
+    }
+
+    /// Reserve the non-cancellable commit phase. The store writes success and
+    /// the final asset ID in the same transaction that inserts the asset.
+    pub(crate) fn begin_asset_commit(
+        self,
+        result: serde_json::Value,
+    ) -> CoreResult<Option<AssetJob<'a>>> {
+        self.begin_commit()?;
+        Ok(self.0.map(|(_, id)| AssetJob { id, result }))
     }
 
     pub(crate) fn begin_commit(self) -> CoreResult<()> {
