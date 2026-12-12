@@ -317,11 +317,13 @@ class SubMConv3d(nn.Module):
     def forward(self, source):
         features = source.features
         kernel, bias = weights(self)
-        kernel = kernel.reshape(self.out_channels, -1).T
         packed = array(features)
         if self.kernel_size == 1:
-            result = packed @ kernel
+            # spconv 2.3.8 (FILTER_HWIO=False) views the 1³ KRSC buffer
+            # as [in, out] without transposing it for the non-int8 fast path.
+            result = packed @ kernel.reshape(-1, self.out_channels)
             return source.replace_feature(tensor(result if bias is None else result + bias, features.dtype))
+        kernel = kernel.reshape(self.out_channels, -1).T
         coords = source.indices
         memo = (self.kernel_size, self.dilation)
         cached = source.indice_dict.get(memo)
