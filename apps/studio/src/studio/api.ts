@@ -675,6 +675,14 @@ export function jobReportMatchesAsset(job: Job | null, assetId: string | null): 
     && (assetId === job.input_asset_id || assetId === job.result?.asset_id);
 }
 
+class ApiResponseError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export class MeshHarborApi {
   private readonly dashboardHeaders = { 'X-MeshHarbor-Dashboard': 'local-ui-v1' };
 
@@ -693,7 +701,7 @@ export class MeshHarborApi {
       } catch {
         // Keep the useful HTTP status when the server did not return JSON.
       }
-      throw new Error(detail);
+      throw new ApiResponseError(detail, response.status);
     }
     return response;
   }
@@ -997,8 +1005,28 @@ export class MeshHarborApi {
     });
   }
 
-  derivedAsset(assetId: string): Promise<Asset> {
-    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}`);
+  derivedAsset(assetId: string, signal?: AbortSignal): Promise<Asset> {
+    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}`, { signal });
+  }
+
+  // A saved result is independent of the job that produced it. Only retry
+  // transient reads, never a submission or a permanent error such as 404.
+  async jobResultAsset(assetId: string, signal?: AbortSignal): Promise<Asset> {
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const timeout = AbortSignal.timeout(10_000);
+      try {
+        const asset = await this.derivedAsset(assetId, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        if (asset.id !== assetId) throw new Error('The saved result did not match the requested asset.');
+        return asset;
+      } catch (cause) {
+        const transient = cause instanceof ApiResponseError
+          ? cause.status >= 500 || cause.status === 408 || cause.status === 429
+          : cause instanceof TypeError || timeout.aborted;
+        if (signal?.aborted || !transient || attempt >= 2) throw cause;
+        await new Promise(resolve => setTimeout(resolve, jobPollRetryDelay(attempt + 1)));
+      }
+    }
   }
 }
 

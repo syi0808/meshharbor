@@ -511,7 +511,7 @@ export function App() {
       }
       let derived: Asset | null = null;
       if (savedAssetId) {
-        derived = await api.derivedAsset(savedAssetId);
+        derived = await api.jobResultAsset(savedAssetId);
         if (!historySelectionGuard.current.isCurrent(requestId)) return;
         if (!canInspectJobHistoryRecord(jobRef.current, latest)) {
           notify('warning', 'A new job is active. Try viewing the saved result after it finishes.');
@@ -671,20 +671,43 @@ export function App() {
   const pendingPreviewAssetId = selectedPendingJob ? savedJobAssetId(selectedPendingJob) : undefined;
   useEffect(() => {
     if (!pendingPreviewJobId || !pendingPreviewAssetId || connection !== 'connected') return;
-    let stopped = false;
-    void api.derivedAsset(pendingPreviewAssetId).then(asset => {
-      if (asset.id !== pendingPreviewAssetId) throw new Error('The generation result did not match the selected job.');
-      if (stopped || pendingSelectionRef.current?.id !== pendingPreviewJobId) return;
-      markJobResult(pendingPreviewJobId);
+    const controller = new AbortController();
+    markJobResult(pendingPreviewJobId);
+    void api.jobResultAsset(pendingPreviewAssetId, controller.signal).then(asset => {
+      if (controller.signal.aborted || pendingSelectionRef.current?.id !== pendingPreviewJobId) return;
       receiveJobAsset(asset);
       selectAssetId(asset.id);
     }).catch(cause => {
-      if (!stopped && pendingSelectionRef.current?.id === pendingPreviewJobId) {
-        notify('error', 'Could not open the generated model.', cause instanceof Error ? cause.message : undefined);
+      if (!controller.signal.aborted && pendingSelectionRef.current?.id === pendingPreviewJobId) {
+        notify('error', 'Could not open the generated model. Use View result in Jobs to try again.', cause instanceof Error ? cause.message : undefined);
       }
     });
-    return () => { stopped = true; };
+    return () => controller.abort();
   }, [api, connection, pendingPreviewAssetId, pendingPreviewJobId, pendingSelectionRef, markJobResult, receiveJobAsset, selectAssetId]);
+
+  // Finishing a job unlocks the workspace immediately. Loading its saved
+  // model can fail or finish after the user has moved on to something else.
+  useEffect(() => {
+    if (job?.state !== 'succeeded' || !job.result?.asset_id || job.operation.startsWith('runtime.')) return;
+    const controller = new AbortController();
+    const selection = assetSelectionInteractionRevision.current;
+    const current = () => !controller.signal.aborted && jobRef.current?.id === job.id;
+    markJobResult(job.id);
+    void api.jobResultAsset(job.result.asset_id, controller.signal).then(asset => {
+      if (!current()) return;
+      receiveJobAsset(asset);
+      if (selection !== assetSelectionInteractionRevision.current) return;
+      const pair = assetComparisonPairFromJob(job, asset);
+      if (!shouldAutoSelectComparisonResult(pair, selectedIdRef.current)) return;
+      setComparisonPair(pair);
+      setReportJob(job);
+      selectAssetId(asset.id);
+    }).catch(cause => {
+      if (current()) notify('warning', 'Job complete, but the model could not be opened. Use View result in Jobs to try again.',
+        cause instanceof Error ? cause.message : undefined);
+    });
+    return () => controller.abort();
+  }, [api, job, markJobResult, receiveJobAsset, selectAssetId]);
 
   useEffect(() => {
     if (!job || !['queued', 'running', 'validating', 'cancelling'].includes(job.state)) return;
@@ -740,25 +763,7 @@ export function App() {
                     : 'The NAF checkpoint is converted and the Pixal3D runtime is ready.');
             return;
           }
-          let derived: Asset | null = null;
-          if (latest.result?.asset_id) {
-            derived = await api.derivedAsset(latest.result.asset_id);
-          }
-          if (stopped) return;
           setJob(latest);
-          if (derived) {
-            const completedAsset = derived;
-            const pair = assetComparisonPairFromJob(latest, completedAsset);
-            const advance = shouldAutoSelectComparisonResult(pair, selectedIdRef.current);
-            setComparisonPair(pair);
-            setReportJob(latest);
-            markJobResult(latest.id);
-            publishInventoryAsset(completedAsset);
-            setAssets(current => mergeCachedAssets([completedAsset], current));
-            if (advance) {
-              selectAssetId(completedAsset.id);
-            }
-          }
           const resultReport = latest.result?.report ?? {};
           if (latest.operation === 'mesh.cleanup') {
             const removed = Math.max(
