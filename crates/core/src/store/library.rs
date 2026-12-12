@@ -138,7 +138,7 @@ impl Store {
     }
 
     fn read_library_status(&self, cursor: Option<&str>, all: bool) -> CoreResult<LibraryStatus> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = self.scan_reader.lock().expect("SQLite mutex poisoned");
         let tx = conn.unchecked_transaction()?;
         // Count shared files once, and only count a file as reclaimable when
         // every reference is in the trash.
@@ -361,12 +361,7 @@ impl Store {
             backup.join("meshharbor.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let store = Self {
-            root: backup.into(),
-            artifact_root: backup.join("artifacts"),
-            staging_root: backup.join("staging"),
-            connection: Mutex::new(connection),
-        };
+        let store = Self::from_connection(backup.into(), connection)?;
         store.snapshot_to(destination)
     }
 

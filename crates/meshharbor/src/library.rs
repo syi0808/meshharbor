@@ -97,25 +97,35 @@ pub(super) async fn api_list_asset_page(
     State(state): State<AppState>,
     Query(query): Query<AssetPageQuery>,
 ) -> Result<Json<meshharbor_core::AssetPage>, ApiError> {
-    Ok(Json(state.core.store().list_assets_page(
-        query.limit.unwrap_or(50),
-        query.cursor.as_deref(),
-        query.q.as_deref(),
-        query.kind,
-        query.derived,
-    )?))
+    let page = task::spawn_blocking(move || {
+        state.core.store().list_assets_page(
+            query.limit.unwrap_or(50),
+            query.cursor.as_deref(),
+            query.q.as_deref(),
+            query.kind,
+            query.derived,
+        )
+    })
+    .await
+    .map_err(worker_error)??;
+    Ok(Json(page))
 }
 
 pub(super) async fn api_list_model_page(
     State(state): State<AppState>,
     Query(query): Query<ModelPageQuery>,
 ) -> Result<Json<meshharbor_core::AssetPage>, ApiError> {
-    Ok(Json(state.core.store().list_models_page(
-        query.limit.unwrap_or(50),
-        query.cursor.as_deref(),
-        query.q.as_deref(),
-        query.generated,
-    )?))
+    let page = task::spawn_blocking(move || {
+        state.core.store().list_models_page(
+            query.limit.unwrap_or(50),
+            query.cursor.as_deref(),
+            query.q.as_deref(),
+            query.generated,
+        )
+    })
+    .await
+    .map_err(worker_error)??;
+    Ok(Json(page))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

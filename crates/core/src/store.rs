@@ -243,6 +243,8 @@ pub struct Store {
     artifact_root: PathBuf,
     staging_root: PathBuf,
     connection: Mutex<Connection>,
+    // A bounded second WAL snapshot for scans, never used for writes or job polling.
+    scan_reader: Mutex<Connection>,
 }
 
 impl Store {
@@ -253,27 +255,39 @@ impl Store {
     pub fn open(root: impl AsRef<Path>) -> CoreResult<Self> {
         // Workers change their cwd. Resolve relative roots once, without following venv symlinks.
         let root = std::path::absolute(root)?;
-        let artifact_root = root.join("artifacts");
-        let staging_root = root.join("staging");
-        fs::create_dir_all(&artifact_root)?;
-        fs::create_dir_all(&staging_root)?;
-        let mut connection = Connection::open(root.join("meshharbor.sqlite3"))?;
-        // Match Studio's literal toLowerCase().includes() for non-ASCII names.
-        use rusqlite::functions::FunctionFlags;
-        connection.create_scalar_function(
-            "unicode_lower",
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| Ok(ctx.get_raw(0).as_str()?.to_lowercase()),
-        )?;
+        fs::create_dir_all(root.join("artifacts"))?;
+        fs::create_dir_all(root.join("staging"))?;
+        let database = root.join("meshharbor.sqlite3");
+        let mut connection = Connection::open(&database)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         schema::migrate(&mut connection)?;
+        Self::from_connection(root, connection)
+    }
+
+    fn from_connection(root: PathBuf, connection: Connection) -> CoreResult<Self> {
+        let artifact_root = root.join("artifacts");
+        let staging_root = root.join("staging");
+        let scan_reader = Connection::open_with_flags(
+            root.join("meshharbor.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        // Match Studio's literal toLowerCase().includes() for non-ASCII names.
+        use rusqlite::functions::FunctionFlags;
+        for conn in [&connection, &scan_reader] {
+            conn.create_scalar_function(
+                "unicode_lower",
+                1,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| Ok(ctx.get_raw(0).as_str()?.to_lowercase()),
+            )?;
+        }
         Ok(Self {
             root,
             artifact_root,
             staging_root,
             connection: Mutex::new(connection),
+            scan_reader: Mutex::new(scan_reader),
         })
     }
 
@@ -874,7 +888,12 @@ impl Store {
         }
         let search_pattern = query.map(str::to_lowercase);
 
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let reader = if search_pattern.is_some() || derived.is_some() {
+            &self.scan_reader
+        } else {
+            &self.connection
+        };
+        let conn = reader.lock().expect("SQLite mutex poisoned");
         let transaction = conn.unchecked_transaction()?;
         let asset_ids = {
             let cursor_created_at = match cursor {
@@ -2564,6 +2583,43 @@ mod tests {
 
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scans_can_run_during_a_write_and_do_not_see_uncommitted_data() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let png = crate::glb::test_png_with_dimensions(1, 1);
+        store.import_asset("before.png", &png).unwrap();
+        std::thread::scope(|scope| {
+            let mut conn = store.connection.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("UPDATE assets SET name='after.png'", [])
+                .unwrap();
+            let reader = &store;
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let page = reader
+                    .list_assets_page(10, None, Some("BEFORE"), None, None)
+                    .unwrap();
+                let status = reader.library_status(None).unwrap();
+                let _ = send.send((page.items.len(), status.stored_bytes));
+            });
+            let observed = receive.recv_timeout(std::time::Duration::from_secs(5));
+            tx.commit().unwrap();
+            drop(conn);
+            assert_eq!(observed.unwrap(), (1, png.len() as i64));
+        });
+        assert_eq!(
+            store
+                .list_assets_page(10, None, Some("after"), None, None)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
