@@ -31,6 +31,8 @@ Paths in the tables are relative to `/api/v1`. Submit new work through its featu
 | Runtime | `GET /runtime` lists the installed environment and model catalog. `POST /runtime/environment/setup` prepares shared Python, uv, and account tools. `POST /runtime/{backend}/install` installs a catalog backend or an optional package. `GET /runtime/{backend}/jobs` returns the six newest provisioning jobs; `DELETE /runtime/{backend}/model-files` removes managed files. QuadriFlow status and guarded install are at `GET /runtime/quadriflow` and `POST /runtime/quadriflow/install`. |
 | Blender | `GET /blender` checks the connection; `GET /blender/addon` downloads the add-on. `POST /blender/send` accepts `{"asset_id":"..."}` and returns a transfer ID for `GET /blender/send/{id}`. `POST /blender/install` is Studio-only and requires Blender to be closed. Native companion routes are not public API. |
 
+`GET /library` also reports `pending_deletions`, the number of unreferenced file cleanup records from a prior purge. Retry cleanup using the offline CLI.
+
 Asset and model pages return `{items,next_cursor}` newest-first. Model filters and cursors are based on the original model record. Version pages accept `limit` and `before` (a version number).
 
 ### Export a saved model in another format
