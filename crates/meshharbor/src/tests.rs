@@ -916,6 +916,10 @@ fn interrupted_job_recovery_requires_an_explicit_stopped_process_acknowledgement
 async fn startup_records_tool_detection_without_queuing_a_download() {
     let root = std::env::temp_dir().join(format!("meshharbor-detect-{}", uuid::Uuid::new_v4()));
     let service = open_job_service(&root).await.unwrap();
+    let discovery =
+        RuntimeDiscovery::start(service.state.core.clone(), HuggingFaceStatuses::default());
+    discovery.wait().await;
+    assert!(!discovery.pending());
     assert!(root.join("model-environment/tools-v2.json").is_file());
     assert!(!root.join("model-environment/huggingface").exists());
     assert!(service.state.core.store().list_jobs(20).unwrap().is_empty());

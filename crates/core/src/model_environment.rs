@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DIRECTORY: &str = "model-environment";
 const DOWNLOADS: &str = "model-environment/downloads";
 const MANIFEST: &str = "model-environment/tools-v2.json";
@@ -26,6 +27,9 @@ const PYTHONS: [&str; 2] = ["3.10", "3.12"];
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ModelEnvironmentStatus {
+    /// The service is still probing local tools; other fields reflect the last saved selection.
+    #[serde(default)]
+    pub detecting: bool,
     pub ready: bool,
     pub python_versions: Vec<String>,
     #[serde(default)]
@@ -52,6 +56,7 @@ impl ModelEnvironment {
     pub(crate) fn status(root: &Path) -> ModelEnvironmentStatus {
         let tools = read_selected_tools(root).unwrap_or_default();
         ModelEnvironmentStatus {
+            detecting: false,
             ready: tools.ready(&root.join(DIRECTORY)),
             python_versions: PYTHONS.map(str::to_owned).into(),
             uv_found: tools.uv.is_some(),
@@ -414,7 +419,7 @@ fn detect_tools(
     fallback_python: impl Fn(&str) -> Vec<PathBuf>,
 ) -> CoreResult<()> {
     let downloads = root.join(DOWNLOADS);
-    let execution = JobExecution::default();
+    let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
     let uv_usable = |path: &Path| {
         execution
             .capture(
@@ -584,7 +589,7 @@ fn python_candidates(root: &Path, version: &str) -> impl Iterator<Item = PathBuf
 }
 
 fn python_is_usable(root: &Path, path: &Path, version: &str) -> bool {
-    JobExecution::default().capture(
+    JobExecution::default().with_timeout(PROBE_TIMEOUT).capture(
         tool_command(root, path).args(["-I", "-c",
             "import platform, struct, sys; print(sys.implementation.name, '%d.%d' % sys.version_info[:2], platform.machine().lower(), struct.calcsize('P'), sys.prefix == sys.base_prefix)"]),
         "Could not inspect Python",

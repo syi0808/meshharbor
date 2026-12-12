@@ -182,6 +182,13 @@ impl<'a> JobExecution<'a> {
                     stop_child(child)?;
                     return Err(CoreError::OperationUnavailable("Worker timed out.".into()));
                 }
+                // Local tool probes often finish in a few milliseconds. Avoid
+                // adding a full job polling interval to every short command.
+                Ok(None)
+                    if !self.is_tracked() && started.elapsed() < Duration::from_millis(100) =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
                 Ok(None) => thread::sleep(Duration::from_millis(100)),
                 Err(error) => {
                     stop_child(child)?;

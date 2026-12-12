@@ -578,23 +578,59 @@ async fn open_job_service(
     let owner = uuid::Uuid::new_v4();
     let owner_lock = DataDirLock::try_acquire_for_job_owner(root, owner)?;
     let scheduler = Arc::new(JobScheduler::owned(owner.to_string()));
-    let detection_core = core.clone();
-    match task::spawn_blocking(move || {
-        let _runtime_lock = acquire_runtime_write_lock(detection_core.store().root())?;
-        detection_core.detect_model_environment()
-    })
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "Could not detect shared model tools at startup"),
-        Err(error) => tracing::warn!(%error, "Shared model tool detection worker failed"),
-    }
     Ok(JobService {
         state: AppState { core, scheduler },
         _service_lock: service_lock,
         owner_lock: Some(owner_lock),
         owner,
     })
+}
+
+/// Only runtime consumers wait for startup discovery, never library or CPU routes.
+/// Each server has its own signal and retains its data-directory lease until completion.
+#[derive(Clone)]
+struct RuntimeDiscovery(tokio::sync::watch::Receiver<bool>);
+
+impl RuntimeDiscovery {
+    fn start(detection_core: OperationCore, statuses: HuggingFaceStatuses) -> Self {
+        let (pending, subscriber) = tokio::sync::watch::channel(true);
+        tokio::spawn(async move {
+            let root = detection_core.store().root().to_owned();
+            match task::spawn_blocking(move || {
+                let _runtime_lock = acquire_runtime_write_lock(detection_core.store().root())?;
+                detection_core.detect_model_environment()
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Could not detect shared model tools at startup")
+                }
+                Err(error) => tracing::warn!(%error, "Shared model tool detection worker failed"),
+            }
+
+            pending.send_replace(false);
+            statuses.start(&root);
+        });
+        Self(subscriber)
+    }
+
+    fn pending(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn wait(&self) {
+        let _ = self.0.clone().wait_for(|pending| !pending).await;
+    }
+}
+
+async fn wait_for_runtime(
+    Extension(discovery): Extension<RuntimeDiscovery>,
+    request: Request,
+    next: Next,
+) -> Response {
+    discovery.wait().await;
+    next.run(request).await
 }
 
 async fn shutdown_signal() {
@@ -642,8 +678,14 @@ async fn serve(
     let jobs = open_job_service(root).await?;
     let state = &jobs.state;
     let statuses = HuggingFaceStatuses::default();
-    statuses.start(root);
-    let app = api_router_with_statuses(state.clone(), token.value.clone(), statuses, listen);
+    let discovery = RuntimeDiscovery::start(state.core.clone(), statuses.clone());
+    let app = api_router_with_statuses(
+        state.clone(),
+        token.value.clone(),
+        statuses,
+        discovery.clone(),
+        listen,
+    );
     report_startup(format!(
         "MeshHarbor REST API listening at http://{listen}; {}",
         token_startup_log(&token)
@@ -657,6 +699,7 @@ async fn serve(
         .await;
     stop_jobs(state);
     state.scheduler.drain().await;
+    discovery.wait().await;
     served?;
     Ok(())
 }
@@ -925,6 +968,7 @@ fn api_router(state: AppState, token: String) -> Router {
         state,
         token,
         HuggingFaceStatuses::default(),
+        RuntimeDiscovery(tokio::sync::watch::channel(false).1),
         SocketAddr::from(([127, 0, 0, 1], 7432)),
     )
 }
@@ -933,19 +977,10 @@ fn api_router_with_statuses(
     state: AppState,
     token: String,
     statuses: HuggingFaceStatuses,
+    discovery: RuntimeDiscovery,
     listen: SocketAddr,
 ) -> Router {
     Router::new()
-        .merge(blender_bridge::routes(listen))
-        .merge(openapi::routes())
-        .route("/api/v1/health", get(api_health))
-        .route("/api/v1/runtime", get(api_runtime))
-        .route(
-            "/api/v1/connections/cloud/{provider}",
-            post(cloud_generation::connect)
-                .delete(cloud_generation::disconnect)
-                .layer(DefaultBodyLimit::max(4096)),
-        )
         .route(
             "/api/v1/runtime/environment/setup",
             post(api_start_model_environment).layer(DefaultBodyLimit::max(1024)),
@@ -979,6 +1014,21 @@ fn api_router_with_statuses(
         .route(
             "/api/v1/runtime/{backend}/install",
             post(api_start_catalog_install).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/v1/assets/{asset_id}/retopology-lato2",
+            post(api_lato2_retopology),
+        )
+        .route_layer(middleware::from_fn(wait_for_runtime))
+        .merge(blender_bridge::routes(listen))
+        .merge(openapi::routes())
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/runtime", get(api_runtime))
+        .route(
+            "/api/v1/connections/cloud/{provider}",
+            post(cloud_generation::connect)
+                .delete(cloud_generation::disconnect)
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/v1/runtime/{backend}/jobs", get(api_runtime_jobs))
         .route(
@@ -1029,10 +1079,6 @@ fn api_router_with_statuses(
         .route("/api/v1/assets/{asset_id}/compress", post(api_compress))
         .route("/api/v1/assets/{asset_id}/retopology", post(api_retopology))
         .route(
-            "/api/v1/assets/{asset_id}/retopology-lato2",
-            post(api_lato2_retopology),
-        )
-        .route(
             "/api/v1/assets/{asset_id}/retopology-preflight",
             post(api_retopology_preflight).layer(DefaultBodyLimit::max(1024)),
         )
@@ -1060,6 +1106,7 @@ fn api_router_with_statuses(
         .layer(axum::Extension(
             browser_login::BrowserLoginSessions::default(),
         ))
+        .layer(Extension(discovery))
         .layer(Extension(statuses))
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(state)
@@ -1270,10 +1317,14 @@ async fn api_health() -> Json<Value> {
 }
 async fn api_runtime(
     State(state): State<AppState>,
+    Extension(discovery): Extension<RuntimeDiscovery>,
     Extension(statuses): Extension<HuggingFaceStatuses>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = task::spawn_blocking(move || {
+        // Read the signal first: never return a stale manifest marked complete.
+        let detecting = discovery.pending();
         let mut runtime = state.core.runtime_doctor();
+        runtime.environment.detecting = detecting;
         statuses.decorate(&mut runtime);
         cloud_generation::RuntimeReport::new(runtime, state.core.store().root())
     })
@@ -1607,8 +1658,12 @@ mesh_endpoint!(
 
 async fn api_generate_model(
     State(state): State<AppState>,
+    Extension(discovery): Extension<RuntimeDiscovery>,
     Json(body): Json<actions::GenerateModel>,
 ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
+    if cloud_catalog::Model::for_backend(&body.parameters.backend_id).is_none() {
+        discovery.wait().await;
+    }
     let job =
         start_generation_job(state.core, state.scheduler, body.input, body.parameters).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
@@ -1616,6 +1671,7 @@ async fn api_generate_model(
 
 async fn api_retry_job(
     State(state): State<AppState>,
+    Extension(discovery): Extension<RuntimeDiscovery>,
     Path(job_id): Path<String>,
     Json(confirmation): Json<actions::RetryJob>,
 ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
@@ -1637,6 +1693,12 @@ async fn api_retry_job(
         return Err(CoreError::Conflict(
             "Cloud jobs are not resubmitted. Check the provider's task before starting a new generation.".into(),
         ).into());
+    }
+    if saved.operation.starts_with("runtime.")
+        || meshharbor_core::is_generation_operation(&saved.operation)
+        || saved.operation == meshharbor_core::LATO2_OPERATION
+    {
+        discovery.wait().await;
     }
     let kind = match saved.operation.as_str() {
         "runtime.environment.setup" => Some(RuntimeJobKind::EnvironmentSetup),
