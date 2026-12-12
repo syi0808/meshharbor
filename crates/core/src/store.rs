@@ -950,7 +950,14 @@ impl Store {
                 ),
                 None => None,
             };
-            let mut statement = transaction.prepare(
+            // The optional-cursor OR forces a scan from the start of assets_page_idx.
+            // Seek to the timestamp, then break ties in ascending ID order.
+            let range = if cursor.is_some() {
+                "AND created_at <= ?4 AND (created_at < ?4 OR id > ?5)"
+            } else {
+                ""
+            };
+            let mut statement = transaction.prepare_cached(&format!(
                 "SELECT id, COALESCE(model_heads.current_asset_id, id) FROM assets
                  LEFT JOIN model_heads ON ?7 AND model_heads.model_id=assets.id
                  LEFT JOIN library_items AS item ON item.root_id=COALESCE(assets.model_id,assets.id)
@@ -960,10 +967,10 @@ impl Store {
                    AND (NOT ?7 OR assets.model_id=assets.id)
                    AND (?3 IS NULL OR ?3 = (
                         source_asset_id IS NOT NULL OR json_extract(metadata_json,'$.origin') IS 'generated'))
-                   AND (?4 IS NULL OR created_at < ?4 OR (created_at = ?4 AND id > ?5))
+                   {range}
                  ORDER BY created_at DESC, id ASC
-                 LIMIT ?6",
-            )?;
+                 LIMIT ?6"
+            ))?;
             let rows = statement.query_map(
                 params![
                     search_pattern,
@@ -1070,72 +1077,84 @@ impl Store {
 
     /// List persisted job records, newest update first. This does not resume or modify jobs.
     pub fn list_jobs(&self, limit: usize) -> CoreResult<Vec<Job>> {
-        self.read_jobs(limit, false, None)
+        self.query_jobs(
+            "ORDER BY j.updated_at DESC, j.id DESC LIMIT ?1",
+            [limit.clamp(1, 200) as i64],
+        )
     }
 
     pub fn list_dashboard_jobs(&self, limit: usize, before: Option<&str>) -> CoreResult<Vec<Job>> {
-        self.read_jobs(limit, true, before)
+        let limit = limit.clamp(1, 200) as i64;
+        if let Some(before) = before {
+            return self.query_jobs(
+                "WHERE j.state IN ('succeeded','failed','cancelled')
+                 AND (j.updated_at, j.id) < (SELECT updated_at, id FROM jobs WHERE id=?2
+                    AND state IN ('succeeded','failed','cancelled'))
+                 ORDER BY j.updated_at DESC, j.id DESC LIMIT ?1",
+                params![limit, before],
+            );
+        }
+        // Bound the terminal page independently of the active queue. Both sets
+        // and their input names come from the same SQLite statement/snapshot.
+        self.query_jobs(
+            "WHERE j.id IN (
+                SELECT id FROM jobs WHERE state NOT IN ('succeeded','failed','cancelled')
+                UNION ALL SELECT id FROM (
+                    SELECT id FROM jobs WHERE state IN ('succeeded','failed','cancelled')
+                    ORDER BY updated_at DESC, id DESC LIMIT ?1
+                )
+             )
+             ORDER BY j.state IN ('succeeded','failed','cancelled'), j.updated_at DESC, j.id DESC",
+            [limit],
+        )
     }
 
     pub fn list_runtime_jobs(&self, backend: &str) -> CoreResult<Vec<Job>> {
-        let ids = {
-            let conn = self.connection.lock().expect("SQLite mutex poisoned");
-            let mut statement = conn.prepare(
-                "SELECT id FROM jobs WHERE operation GLOB 'runtime.*' AND json_extract(parameters_json, '$.backend_id') = ?1
-                 ORDER BY updated_at DESC, id DESC LIMIT 6",
-            )?;
-            statement
-                .query_map([backend], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        ids.iter()
-            .filter_map(|id| self.get_job(id).transpose())
-            .collect()
+        self.query_jobs(
+            "WHERE j.operation GLOB 'runtime.*' AND json_extract(j.parameters_json, '$.backend_id') = ?1
+             ORDER BY j.updated_at DESC, j.id DESC LIMIT 6",
+            [backend],
+        )
     }
 
-    fn read_jobs(
+    pub fn get_job(&self, id: &str) -> CoreResult<Option<Job>> {
+        Ok(self.query_jobs("WHERE j.id=?1", [id])?.pop())
+    }
+
+    fn query_jobs(
         &self,
-        limit: usize,
-        dashboard: bool,
-        before: Option<&str>,
+        clause: &'static str,
+        params: impl rusqlite::Params,
     ) -> CoreResult<Vec<Job>> {
-        let ids = {
-            let conn = self.connection.lock().expect("SQLite mutex poisoned");
-            let sql = match (dashboard, before) {
-                (false, _) => "SELECT id FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ?1",
-                (true, None) => "SELECT id FROM jobs WHERE state NOT IN ('succeeded','failed','cancelled')
-                    UNION ALL SELECT id FROM (SELECT id FROM jobs WHERE state IN ('succeeded','failed','cancelled')
-                    ORDER BY updated_at DESC, id DESC LIMIT ?1)",
-                (true, Some(_)) => "SELECT id FROM jobs WHERE state IN ('succeeded','failed','cancelled')
-                    AND (updated_at, id) < (SELECT updated_at, id FROM jobs WHERE id=?2 AND state IN ('succeeded','failed','cancelled'))
-                    ORDER BY updated_at DESC, id DESC LIMIT ?1",
+        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT j.id,j.operation,j.state,j.input_asset_id,j.parameters_json,j.progress,
+                    j.result_json,j.error_json,j.created_at,j.updated_at,j.started_at,j.stage,a.name
+             FROM jobs AS j LEFT JOIN assets AS a ON a.id=j.input_asset_id {clause}"
+        ))?;
+        let mut rows = statement.query(params)?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let json = |index: usize| -> CoreResult<Option<Value>> {
+                Ok(row
+                    .get::<_, Option<String>>(index)?
+                    .map(|value| serde_json::from_str(&value))
+                    .transpose()?)
             };
-            let mut statement = conn.prepare(sql)?;
-            let limit = limit.clamp(1, 200) as i64;
-            let mut rows = if let Some(before) = before {
-                statement.query(params![limit, before])?
-            } else {
-                statement.query([limit])?
-            };
-            let mut ids = Vec::new();
-            while let Some(row) = rows.next()? {
-                ids.push(row.get::<_, String>(0)?);
-            }
-            ids
-        };
-        let mut jobs = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(job) = self.get_job(&id)? {
-                jobs.push(job);
-            }
-        }
-        if dashboard && before.is_none() {
-            jobs.sort_by(|left, right| {
-                left.state
-                    .is_terminal()
-                    .cmp(&right.state.is_terminal())
-                    .then_with(|| right.updated_at.cmp(&left.updated_at))
-                    .then_with(|| right.id.cmp(&left.id))
+            jobs.push(Job {
+                id: row.get(0)?,
+                operation: row.get(1)?,
+                state: JobState::parse(&row.get::<_, String>(2)?)?,
+                input_asset_id: row.get(3)?,
+                parameters: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                progress: row.get(5)?,
+                result: json(6)?,
+                error: json(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+                started_at: row.get(10)?,
+                stage: row.get(11)?,
+                input_asset_name: row.get(12)?,
             });
         }
         Ok(jobs)
@@ -1289,68 +1308,6 @@ impl Store {
         drop(conn);
         self.get_job(&id)?
             .ok_or_else(|| CoreError::Conflict("Created job was not visible after commit.".into()))
-    }
-
-    pub fn get_job(&self, id: &str) -> CoreResult<Option<Job>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
-        let row = conn
-            .query_row(
-                "SELECT id,operation,state,input_asset_id,parameters_json,progress,result_json,error_json,created_at,updated_at,started_at,stage,
-                        (SELECT name FROM assets WHERE id=jobs.input_asset_id)
-                 FROM jobs WHERE id=?1",
-                [id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                        row.get::<_, Option<String>>(11)?,
-                        row.get::<_, Option<String>>(12)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            id,
-            operation,
-            state,
-            input_asset_id,
-            parameters_json,
-            progress,
-            result_json,
-            error_json,
-            created_at,
-            updated_at,
-            started_at,
-            stage,
-            input_asset_name,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Job {
-            id,
-            operation,
-            state: JobState::parse(&state)?,
-            input_asset_id,
-            input_asset_name,
-            parameters: serde_json::from_str(&parameters_json)?,
-            progress: progress as u8,
-            result: result_json.map(|v| serde_json::from_str(&v)).transpose()?,
-            error: error_json.map(|v| serde_json::from_str(&v)).transpose()?,
-            created_at,
-            updated_at,
-            started_at,
-            stage,
-        }))
     }
 
     pub fn update_job(
@@ -2192,6 +2149,19 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(root_ids.is_sorted());
         assert!(root_ids.contains(&original.id.as_str()) && root_ids.contains(&next.id.as_str()));
+        let first = store
+            .list_models_page(1, None, Some(".glb"), Some(false))
+            .unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some(root_ids[0]));
+        // The cursor is the root, not its current version, even when hidden
+        // between requests and another model shares its timestamp.
+        store.organize(root_ids[0], LibraryAction::Trash).unwrap();
+        let second = store
+            .list_models_page(1, first.next_cursor.as_deref(), Some(".glb"), Some(false))
+            .unwrap();
+        assert_eq!(second.items[0].id, models.items[1].id);
+        assert!(second.next_cursor.is_none());
+        store.organize(root_ids[0], LibraryAction::Restore).unwrap();
         let version = models
             .items
             .iter()
@@ -2563,6 +2533,51 @@ mod tests {
         assert!(store.list_assets(10).unwrap().is_empty());
         assert!(fs::read_dir(&store.artifact_root).unwrap().next().is_none());
 
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn job_lists_preserve_input_names_payloads_and_runtime_filters() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let source = store
+            .import_asset("입력.png", &crate::glb::test_png_with_dimensions(1, 1))
+            .unwrap();
+        let job = store
+            .create_running_job(
+                "model.generate",
+                Some(&source.id),
+                &json!({"backend_id":"test"}),
+            )
+            .unwrap();
+        store
+            .update_running_job_stage(&job.id, "prepare_references")
+            .unwrap();
+        store
+            .finish_job(&job.id, Ok(json!({"asset_id":"result"})))
+            .unwrap();
+        let saved = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.input_asset_name.as_deref(), Some("입력.png"));
+        assert_eq!(saved.result.as_ref().unwrap()["asset_id"], "result");
+        for list in [store.list_jobs(20), store.list_dashboard_jobs(20, None)] {
+            assert_eq!(json!(list.unwrap()), json!([saved]));
+        }
+        for backend in [
+            "test", "other", "test", "test", "test", "test", "test", "test",
+        ] {
+            store
+                .create_job(
+                    "runtime.models.install",
+                    None,
+                    &json!({"backend_id":backend}),
+                )
+                .unwrap();
+        }
+        let runtime = store.list_runtime_jobs("test").unwrap();
+        assert_eq!(runtime.len(), 6);
+        assert!(runtime.iter().all(|job| job.parameters["backend_id"] == "test" && job.input_asset_name.is_none()));
+        assert!(runtime.windows(2).all(|pair| (&pair[0].updated_at, &pair[0].id) > (&pair[1].updated_at, &pair[1].id)));
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
