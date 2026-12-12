@@ -191,6 +191,9 @@ impl OperationCore {
                 "Mesh processing requires a GLB mesh asset.".into(),
             ));
         }
+        if source.trashed {
+            return Err(crate::store::trashed_model_error());
+        }
         if source.metadata["compressed"] == true || source.metadata["operation"] == "mesh.compress"
         {
             return Err(CoreError::InvalidInput(format!(

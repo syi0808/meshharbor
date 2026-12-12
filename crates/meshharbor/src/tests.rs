@@ -2067,6 +2067,12 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
     let mesh = core
         .import_asset("square.glb", &minimal_triangle_glb())
         .unwrap();
+    let discarded = core
+        .import_asset("discarded.glb", &minimal_triangle_glb())
+        .unwrap();
+    core.store()
+        .organize(&discarded.id, meshharbor_core::LibraryAction::Trash)
+        .unwrap();
     let animated = core
         .store()
         .import_derived_asset(
@@ -2100,6 +2106,8 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
             json!({"target_triangles":2,"max_error":1.0}),
         ),
         (&image, "cleanup", json!({})),
+        (&discarded, "cleanup", json!({})),
+        (&discarded, "simplify", json!({"target_triangles":1})),
         (&compressed, "cleanup", json!({})),
         (&animated, "cleanup", json!({})),
         (
@@ -2122,11 +2130,18 @@ async fn mesh_routes_reject_unsupported_inputs_before_queueing() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let status = if asset.id == discarded.id {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(response.status(), status);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let error = serde_json::from_slice::<Value>(&body).unwrap();
         let message = error["error"].as_str().unwrap();
-        if asset.id == compressed.id {
+        if asset.id == discarded.id {
+            assert!(message.contains("Restore"));
+        } else if asset.id == compressed.id {
             assert!(message.contains("mesh.cleanup") && message.contains("Version history"));
         } else if asset.id == animated.id {
             assert!(message.contains("animated GLB") && message.contains("static GLB"));

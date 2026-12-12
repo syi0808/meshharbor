@@ -60,7 +60,7 @@ The retired connected-part split has no submit or retry API. Its saved assets an
 
 ## Model versions
 
-A mesh derived from another mesh is an immutable version of the same model. A GLB import or the result of 3D generation starts a new model. A new edit advances the current version only if it was based on the current version; an edit from an older version creates a branch without replacing the current one. Restoring changes the current pointer, not any stored file. Existing data is grouped by its recorded source lineage on first open; the latest saved version becomes current. The existing asset endpoints, CLI, MCP, and job results still address individual assets.
+A mesh derived from another mesh is an immutable version of the same model. A GLB import or the result of 3D generation starts a new model. A new edit advances the current version only if it was based on the current version; an edit from an older version creates a branch without replacing the current one. Restoring changes the current pointer, not any stored file. Trashed models remain readable and exportable, but editing, renaming or changing the current version returns HTTP 409 until the model is restored from Trash. If a model moves to Trash during an edit, the new version is not published. Existing data is grouped by its recorded source lineage on first open; the latest saved version becomes current. The existing asset endpoints, CLI, MCP, and job results still address individual assets.
 
 ## Generation inputs
 
