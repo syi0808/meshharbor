@@ -1,7 +1,9 @@
 use meshopt::{SimplifyOptions, SimplifyVertex, VertexDataAdapter};
 
 mod blender;
+mod indices;
 pub use blender::{export_embedded_gltf, prepare_blender_glb};
+use indices::{append_index_accessor, read_primitive_indices};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -1450,11 +1452,6 @@ pub(crate) fn cleanup_glb_with_options(
     }
 
     let modified_primitives = per_primitive.len() as u64;
-    for (mesh_index, primitive_index, indices) in per_primitive {
-        let accessor_index = append_index_accessor(&mut glb.document, binary, &indices)?;
-        glb.document["meshes"][mesh_index]["primitives"][primitive_index]["indices"] =
-            json!(accessor_index);
-    }
 
     let total_removed = repeated_removed
         + zero_area_removed
@@ -1464,12 +1461,7 @@ pub(crate) fn cleanup_glb_with_options(
     let encoded = if total_removed == 0 {
         bytes.to_vec()
     } else {
-        let buffers = glb
-            .document
-            .get_mut("buffers")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| CoreError::InvalidInput("GLB buffer metadata is missing.".into()))?;
-        buffers[0]["byteLength"] = json!(binary.len());
+        glb.rewrite_indices(per_primitive)?;
         glb.write()?
     };
     let mut preserved = vec![
@@ -1598,20 +1590,10 @@ pub fn optimize_render_glb(
         ));
     }
 
-    for (mesh_index, primitive_index, indices) in per_primitive {
-        let accessor_index = append_index_accessor(&mut glb.document, binary, &indices)?;
-        glb.document["meshes"][mesh_index]["primitives"][primitive_index]["indices"] =
-            json!(accessor_index);
-    }
     let encoded = if reordered_primitives == 0 {
         bytes.to_vec()
     } else {
-        let buffers = glb
-            .document
-            .get_mut("buffers")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| CoreError::InvalidInput("GLB buffer metadata is missing.".into()))?;
-        buffers[0]["byteLength"] = json!(binary.len());
+        glb.rewrite_indices(per_primitive)?;
         glb.write()?
     };
     let mut warnings = Vec::new();
@@ -1936,23 +1918,15 @@ pub fn simplify_glb(
     }
 
     let mut report_error = 0.0f32;
-    let mut optimized_primitives = 0;
+    let mut updates = Vec::new();
     for (mesh_index, primitive_index, _, _, result) in per_primitive {
-        let Some((indices, error)) = result else {
-            continue;
-        };
-        report_error = report_error.max(error);
-        optimized_primitives += 1;
-        let accessor_index = append_index_accessor(&mut glb.document, binary, &indices)?;
-        glb.document["meshes"][mesh_index]["primitives"][primitive_index]["indices"] =
-            json!(accessor_index);
+        if let Some((indices, error)) = result {
+            report_error = report_error.max(error);
+            updates.push((mesh_index, primitive_index, indices));
+        }
     }
-    let buffers = glb
-        .document
-        .get_mut("buffers")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::InvalidInput("GLB buffer metadata is missing.".into()))?;
-    buffers[0]["byteLength"] = json!(binary.len());
+    let optimized_primitives = updates.len() as u64;
+    glb.rewrite_indices(updates)?;
     let encoded = glb.write()?;
     Ok((
         encoded,
@@ -2705,130 +2679,6 @@ fn validate_single_embedded_buffer(document: &Value, binary_len: usize) -> Resul
     Ok(())
 }
 
-fn read_primitive_indices(
-    document: &Value,
-    binary: &[u8],
-    primitive: &Value,
-) -> Result<Vec<u32>, CoreError> {
-    let accessor_index = primitive
-        .get("indices")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            CoreError::OperationUnavailable(
-                "Simplification requires indexed triangle primitives.".into(),
-            )
-        })? as usize;
-    let accessor = array(document, "accessors")
-        .get(accessor_index)
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Primitive references a missing index accessor.".into())
-        })?;
-    if accessor.get("type").and_then(Value::as_str) != Some("SCALAR")
-        || accessor.get("sparse").is_some()
-    {
-        return Err(CoreError::OperationUnavailable(
-            "Index accessor must be a non-sparse SCALAR.".into(),
-        ));
-    }
-    let view_index = accessor
-        .get("bufferView")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            CoreError::OperationUnavailable("Index accessor has no bufferView.".into())
-        })? as usize;
-    let view = array(document, "bufferViews")
-        .get(view_index)
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index accessor references a missing bufferView.".into())
-        })?;
-    if view.get("buffer").and_then(Value::as_u64).unwrap_or(0) != 0 {
-        return Err(CoreError::OperationUnavailable(
-            "Index accessor references a non-GLB buffer.".into(),
-        ));
-    }
-    let component_type = accessor
-        .get("componentType")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index accessor componentType is missing.".into())
-        })?;
-    let element_size = match component_type {
-        5121 => 1usize,
-        5123 => 2,
-        5125 => 4,
-        _ => {
-            return Err(CoreError::OperationUnavailable(
-                "Index components must be unsigned byte, unsigned short, or unsigned int.".into(),
-            ));
-        }
-    };
-    let count = accessor
-        .get("count")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CoreError::InvalidInput("Index accessor count is missing.".into()))?
-        as usize;
-    if count == 0 || !count.is_multiple_of(3) {
-        return Err(CoreError::InvalidInput(
-            "Triangle index count must be nonzero and divisible by three.".into(),
-        ));
-    }
-    let view_offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let view_length = view
-        .get("byteLength")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CoreError::InvalidInput("Index bufferView byteLength is missing.".into()))?
-        as usize;
-    let view_end = view_offset
-        .checked_add(view_length)
-        .filter(|end| *end <= binary.len())
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index bufferView exceeds the GLB binary chunk.".into())
-        })?;
-    let accessor_offset = accessor
-        .get("byteOffset")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let stride = view
-        .get("byteStride")
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .unwrap_or(element_size);
-    if stride < element_size || !stride.is_multiple_of(element_size) {
-        return Err(CoreError::InvalidInput(
-            "Index byteStride is invalid.".into(),
-        ));
-    }
-    let start = view_offset
-        .checked_add(accessor_offset)
-        .ok_or_else(|| CoreError::InvalidInput("Index offset overflowed.".into()))?;
-    let mut result = Vec::with_capacity(count);
-    for index in 0..count {
-        let offset = start
-            .checked_add(
-                index
-                    .checked_mul(stride)
-                    .ok_or_else(|| CoreError::InvalidInput("Index offset overflowed.".into()))?,
-            )
-            .ok_or_else(|| CoreError::InvalidInput("Index offset overflowed.".into()))?;
-        let element_end = offset
-            .checked_add(element_size)
-            .filter(|end| *end <= view_end)
-            .ok_or_else(|| {
-                CoreError::InvalidInput("Index accessor exceeds the GLB binary chunk.".into())
-            })?;
-        let slice = binary.get(offset..element_end).ok_or_else(|| {
-            CoreError::InvalidInput("Index accessor exceeds the GLB binary chunk.".into())
-        })?;
-        result.push(match component_type {
-            5121 => slice[0] as u32,
-            5123 => u16::from_le_bytes([slice[0], slice[1]]) as u32,
-            5125 => u32::from_le_bytes(slice.try_into().expect("4-byte index")),
-            _ => unreachable!(),
-        });
-    }
-    Ok(result)
-}
-
 fn decode_float_vectors(
     document: &Value,
     binary: &[u8],
@@ -3055,55 +2905,6 @@ fn component_size(component_type: u64) -> Result<usize, CoreError> {
             "Unsupported accessor component type {component_type}."
         ))),
     }
-}
-
-fn append_index_accessor(
-    document: &mut Value,
-    binary: &mut Vec<u8>,
-    indices: &[u32],
-) -> Result<usize, CoreError> {
-    while !binary.len().is_multiple_of(4) {
-        binary.push(0);
-    }
-    let byte_offset = binary.len();
-    let minimum = indices.iter().min().copied().unwrap_or(0);
-    let maximum = indices.iter().max().copied().unwrap_or(0);
-    // glTF reserves the largest value of each index type for primitive restart.
-    let (component_type, element_size) = if maximum < u8::MAX as u32 {
-        (5121u32, 1usize)
-    } else if maximum < u16::MAX as u32 {
-        (5123u32, 2usize)
-    } else if maximum < u32::MAX {
-        (5125u32, 4usize)
-    } else {
-        return Err(CoreError::InvalidInput(
-            "Index exceeds the glTF vertex range.".into(),
-        ));
-    };
-    for index in indices {
-        match element_size {
-            1 => binary.push(*index as u8),
-            2 => binary.extend_from_slice(&(*index as u16).to_le_bytes()),
-            _ => binary.extend_from_slice(&index.to_le_bytes()),
-        }
-    }
-    let byte_length = indices
-        .len()
-        .checked_mul(element_size)
-        .ok_or_else(|| CoreError::InvalidInput("Index buffer length overflowed.".into()))?;
-    let views = document
-        .get_mut("bufferViews")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::InvalidInput("GLB bufferViews are missing.".into()))?;
-    let view_index = views.len();
-    views.push(json!({ "buffer": 0, "byteOffset": byte_offset, "byteLength": byte_length, "target": 34963 }));
-    let accessors = document
-        .get_mut("accessors")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::InvalidInput("GLB accessors are missing.".into()))?;
-    let accessor_index = accessors.len();
-    accessors.push(json!({ "bufferView": view_index, "byteOffset": 0, "componentType": component_type, "count": indices.len(), "type": "SCALAR", "min": [minimum], "max": [maximum] }));
-    Ok(accessor_index)
 }
 
 fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
@@ -3515,10 +3316,69 @@ mod tests {
             parsed.document["meshes"][0]["primitives"][0]["attributes"],
             glb.document["meshes"][0]["primitives"][0]["attributes"]
         );
-        assert_eq!(
-            &parsed.binary.as_ref().unwrap()[..binary.len()],
-            binary.as_slice()
-        );
+        for id in [0, 2, 3] {
+            let before = &glb.document["bufferViews"][id];
+            let after = &parsed.document["bufferViews"][id];
+            let len = before["byteLength"].as_u64().unwrap() as usize;
+            assert_eq!(before["byteLength"], after["byteLength"]);
+            let old = before["byteOffset"].as_u64().unwrap() as usize;
+            let new = after["byteOffset"].as_u64().unwrap() as usize;
+            assert_eq!(
+                &parsed.binary.as_ref().unwrap()[new..new + len],
+                &binary[old..old + len]
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_mesh_edits_reuse_dedicated_index_views() {
+        let original = grid_glb(16);
+        let (first, _) = simplify_glb(&original, 250, 0.1).unwrap();
+        let (optimized, _) = optimize_render_glb(&first, 1.05).unwrap();
+        let (second, _) = simplify_glb(&optimized, 130, 0.1).unwrap();
+        assert!(first.len() < original.len());
+        assert_eq!(optimized.len(), first.len());
+        assert!(second.len() < optimized.len());
+        for bytes in [first, optimized, second] {
+            let glb = GlbFile::parse(&bytes).unwrap();
+            assert_eq!(array(&glb.document, "accessors").len(), 2);
+            assert_eq!(array(&glb.document, "bufferViews").len(), 2);
+            assert_eq!(glb.document["accessors"][1]["componentType"], 5123);
+        }
+    }
+
+    #[test]
+    fn index_rewrite_preserves_shared_and_opaque_references() {
+        for alias in ["primitive", "view", "overlap", "image", "extension"] {
+            let mut glb = GlbFile::parse(&grid_glb(4)).unwrap();
+            let original = glb.binary.clone().unwrap();
+            let doc = &mut glb.document;
+            match alias {
+                "primitive" => {
+                    let other = doc["meshes"][0]["primitives"][0].clone();
+                    doc["meshes"][0]["primitives"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(other);
+                }
+                "view" => {
+                    let other = doc["accessors"][1].clone();
+                    doc["accessors"].as_array_mut().unwrap().push(other);
+                }
+                "overlap" => {
+                    let other = doc["bufferViews"][1].clone();
+                    doc["bufferViews"].as_array_mut().unwrap().push(other);
+                }
+                "image" => doc["images"] = json!([{"bufferView":1}]),
+                _ => doc["extensions"] = json!({"CUSTOM_index":{"accessor":1}}),
+            }
+            glb.rewrite_indices(vec![(0, 0, vec![2, 1, 0])]).unwrap();
+            assert_eq!(
+                glb.document["meshes"][0]["primitives"][0]["indices"],
+                if alias == "view" { 3 } else { 2 }
+            );
+            assert_eq!(&glb.binary.unwrap()[..original.len()], original);
+        }
     }
 
     #[test]
