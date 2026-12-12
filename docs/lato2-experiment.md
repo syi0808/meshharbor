@@ -53,6 +53,8 @@ Use one static opaque indexed triangle primitive and one material with `TEXCOORD
 
 The topology checks reject open edges, nonmanifold edges/vertices, inconsistent winding, and degenerate or duplicate faces on the retopologized geometry before vertex splits at UV seams. The bake casts rays in both directions along the target face normal, and retries rejected hits along the interpolated vertex normal where it still points toward the same side. Hits must face the target and lie within 3% of the source bounds diagonal. An opposing intersection near or in front of the selected hit causes that ray to be rejected. The bake needs at least 95% direct-hit coverage before infill. Missed texels can be filled from nearby accepted pixels in the same UV chart, never across charts. If more than 0.5% of occupied texels remain empty, the job fails. Passing does not certify correct-side projection on thin shells, self-intersection freedom, or geometric distance from the source.
 
+If either LATO.2 workflow fails the edge check, the job error reports the predicted triangle count and the number of distinct boundary edges (one incident face) and non-manifold edges (more than two). A worker completing inference does not mean a GLB was saved. MeshHarbor does not patch holes or discard triangles to pass validation.
+
 ## Image To 3D
 
 In Studio, open **New model**, select **LATO.2**, and provide a single PNG or JPEG. This mode uses the upstream [Image2Mesh script](https://github.com/LoHhhha/LATO.2/blob/650b48fb1257c83ec1358f0c9f1d95d5cb9c7468/scripts/image_e2e_inference.py) and outputs a geometry-only GLB; no texture or PBR map is synthesized. The job rejects open or nonmanifold predictions.
