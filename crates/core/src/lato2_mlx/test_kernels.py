@@ -357,6 +357,45 @@ class MlxKernels(unittest.TestCase):
         # Other dtypes retain the explicit host casts.
         self.assertTrue(torch.equal(fused(x.half()), layers(x.half())))
 
+    def test_flow_residual_preserves_half_bias_and_fp32_addition_order(self):
+        raw = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.float16))
+        # All finite half values, including signed zeros, subnormals and ties.
+        raw = raw[torch.isfinite(raw)].reshape(-1, 256)
+        bias = torch.tensor([2 ** -11, -(2 ** -11), -0., 2 ** -24], dtype=torch.float16).repeat(64)
+        x = torch.randn(raw.shape)
+        gate = torch.randn(256).half().float()
+        offset = torch.randn(256).half().float()
+        for b, g, row in ((bias, gate, None), (bias, None, None), (bias, gate, offset),
+                          (None, gate, None), (None, None, None)):
+            product = kernels.array(raw)
+            projected = product if b is None else product + kernels.array(b)
+            update = kernels.tensor(projected, torch.float32)
+            expected = x + (update if g is None else update * g)
+            if row is not None:
+                expected = expected + row
+            actual = kernels._flow_residual(
+                kernels.array(x, mx.float32), (product, None if b is None else kernels.array(b)),
+                None if g is None else kernels.array(g, mx.float32),
+                None if row is None else kernels.array(row, mx.float32),
+            )
+            self.assertEqual(actual.dtype, mx.float32)
+            self.assertTrue(torch.equal(kernels.tensor(actual, torch.float32).view(torch.int32),
+                                        expected.view(torch.int32)))
+
+    @torch.no_grad()
+    def test_gated_mlp_matches_separate_projections_with_and_without_output_bias(self):
+        for has_bias in (True, False):
+            layers = nn.Sequential(nn.Linear(768, 3072), nn.GELU(approximate="tanh"),
+                                   nn.Linear(3072, 768, bias=has_bias))
+            x, gate = torch.randn(73, 768), torch.randn(768).half().float()
+            with patch.object(nn.Linear, "forward", kernels.linear):
+                expected = x + layers(x) * gate
+            parts = kernels._mlp_parts(layers, kernels.array(x))
+            self.assertEqual(parts[1] is not None, has_bias)
+            result = kernels._flow_residual(kernels.array(x, mx.float32), parts, kernels.array(gate, mx.float32))
+            self.assertTrue(torch.equal(kernels.tensor(result, torch.float32).view(torch.int32),
+                                        expected.view(torch.int32)))
+
     def test_single_mesh_modulation_broadcast_is_a_view_only_for_full_inference_batches(self):
         source = SparseInput(torch.randn(173, 64), torch.zeros(173, 4, dtype=torch.int32))
         source.layout = [slice(0, 173)]
