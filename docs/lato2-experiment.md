@@ -35,7 +35,7 @@ To run the Metal operator checks without loading model weights, use the LATO.2 M
 
 ## Mesh To Mesh
 
-In Studio, select a textured GLB, open **Mesh to Mesh**, select **LATO.2**, and run the job. The model appears once; Studio automatically uses a ready backend, preferring MLX on macOS and CUDA on Linux. This is separate from **Optimize** and QuadriFlow **Retopology**.
+In Studio, select a textured GLB, open **Mesh to Mesh**, select **LATO.2**, and run the job. The model appears once; Studio automatically uses a ready backend, preferring MLX on macOS and CUDA on Linux. This is separate from **Optimize** and QuadriFlow **Retopology**. If a prediction fails validation, change **Seed** and run a new job to sample a different mesh without changing the triangle target. Retrying the original job keeps its parameters.
 
 Submit to `POST /api/v1/assets/{asset_id}/retopology-lato2` using the imported GLB asset ID:
 
@@ -43,13 +43,15 @@ Submit to `POST /api/v1/assets/{asset_id}/retopology-lato2` using the imported G
 {
   "backend_id": "lato2-mlx",
   "target_triangles": 3008,
-  "atlas_resolution": 1024
+  "atlas_resolution": 1024,
+  "seed": 42
 }
 ```
 
 - `backend_id`: `lato2-cuda`, `lato2-mlx`, or `auto` (default: an available LATO.2 backend). Explicit selection does not fall back.
 - `target_triangles`: approximate output face count, at least 4, default 4000. It replaces the former Mesh to Mesh `target_vertices` and `max_triangles` fields. MeshHarbor converts the target using the closed genus-zero estimate `ceil(target_triangles / 2) + 2`, clamped to LATO.2's 200–5000 vertex conditioning range. The actual output can be below or above the target or source face count. The job does not reject or resimplify a prediction just for missing this target.
 - `atlas_resolution`: square atlas size, 512, 1024, or 2048; default 1024.
+- `seed`: integer from 0 to 4294967295; defaults to 42 as in earlier releases. The same seed is passed to the upstream Mesh2Mesh script and recorded in the output report. Each job makes a single attempt. Changing the seed does not relax validation or guarantee a closed surface.
 
 Poll `GET /api/v1/jobs/{job_id}` for the derived asset and report. The report distinguishes the triangle target, the internal vertex conditioning, and actual output counts, and records the selected backend, topology check, baked maps, direct ray-hit coverage, and counts of ambiguous, locally filled, and unfilled texels. Use `GET /api/v1/jobs/{job_id}/steps` for stage and worker logs. Inference timeouts are five minutes on CUDA and fifteen on MLX. Cancellation during native baking is checked after the bake, before saving.
 

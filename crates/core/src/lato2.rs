@@ -57,7 +57,7 @@ pub(crate) const MAX_TARGET_VERTICES: u32 = 5000;
 const DEFAULT_TARGET_TRIANGLES: usize = 4000;
 const MAX_GLB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_OBJ_BYTES: u64 = 4 * 1024 * 1024;
-const SEED: u32 = 42;
+const DEFAULT_SEED: u32 = 42;
 const RAY_DISTANCE_RATIO: f32 = 0.03;
 
 const INFERENCE_ENTRY: &str = r#"
@@ -94,6 +94,7 @@ pub(crate) struct Lato2Options {
     backend_id: String,
     target_triangles: usize,
     atlas_resolution: u32,
+    seed: u32,
 }
 
 impl Default for Lato2Options {
@@ -102,6 +103,7 @@ impl Default for Lato2Options {
             backend_id: "auto".into(),
             target_triangles: DEFAULT_TARGET_TRIANGLES,
             atlas_resolution: 1024,
+            seed: DEFAULT_SEED,
         }
     }
 }
@@ -451,7 +453,7 @@ impl Lato2Runtime {
             .arg("--out_dir")
             .arg(&predictions)
             .args(["--num_workers", "0", "--batch_size", "1", "--seed"])
-            .arg(SEED.to_string())
+            .arg(options.seed.to_string())
             .arg("--vert_num")
             .arg(conditioning_vertices.to_string());
         execution
@@ -523,7 +525,7 @@ impl Lato2Runtime {
                 backend_id: self.id,
                 target_triangles: options.target_triangles,
                 conditioning_vertices,
-                seed: SEED,
+                seed: options.seed,
                 input_triangles,
                 output_triangles,
                 retopology_vertices: geometry.positions.len(),
@@ -930,6 +932,22 @@ mod tests {
             r#"{"target_vertices":1200}"#,
         ] {
             assert!(serde_json::from_str::<Lato2Options>(obsolete).is_err());
+        }
+    }
+
+    #[test]
+    fn mesh_seed_defaults_to_42_and_accepts_the_upstream_numpy_range() {
+        let parse = |params| Lato2Options::parse(params).map(|options| options.seed);
+        assert_eq!(parse(serde_json::json!({})).unwrap(), 42);
+        for seed in [0, 43, u32::MAX] {
+            assert_eq!(parse(serde_json::json!({ "seed": seed })).unwrap(), seed);
+        }
+        for seed in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(4294967296_u64),
+        ] {
+            assert!(parse(serde_json::json!({ "seed": seed })).is_err());
         }
     }
 
