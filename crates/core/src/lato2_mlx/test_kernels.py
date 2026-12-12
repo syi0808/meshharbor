@@ -205,6 +205,47 @@ class MlxKernels(unittest.TestCase):
             actual = mx.take(kernels._gelu_table(mode), kernels.array(finite).view(mx.uint16))
             self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
 
+    def test_metal_bias_gelu_preserves_half_bits_and_broadcasts_across_rows(self):
+        self.assertIsNotNone(kernels._bias_gelu_kernel())
+        bits = np.arange(65536, dtype=np.uint16)
+        for width, mode in ((3072, "tanh"), (256, "none")):
+            table = kernels._gelu_table(mode)
+            hidden = mx.array(np.tile(bits, 3).view(np.float16).reshape(1, -1, width))
+            bias = kernels.array(torch.randn(width))
+            expected = mx.take(table, (hidden + bias).view(mx.uint16))
+            with patch.object(kernels, "_metal_bias_gelu", wraps=kernels._metal_bias_gelu) as fused:
+                actual = kernels._bias_gelu(hidden, bias, table)
+                fused.assert_called_once()
+            self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+
+    def test_bias_gelu_falls_back_after_failed_kernel_probe(self):
+        self.addCleanup(kernels._bias_gelu_kernel.cache_clear)
+        table = kernels._gelu_table("tanh")
+        hidden, bias = kernels.array(torch.randn(17, 3072)), kernels.array(torch.randn(3072))
+        expected = mx.take(table, (hidden + bias).view(mx.uint16))
+        for fail in (True, False):
+            kernels._bias_gelu_kernel.cache_clear()
+            with patch.object(kernels, "_metal_bias_gelu") as fused:
+                if fail:
+                    fused.side_effect = RuntimeError("kernel unavailable")
+                else:
+                    fused.side_effect = lambda kernel, x, b, lut: mx.zeros_like(x)
+                for _ in range(2):
+                    actual = kernels._bias_gelu(hidden, bias, table)
+                    self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+                fused.assert_called_once()
+
+    def test_bias_gelu_skips_unreviewed_widths_empty_inputs_and_missing_bias(self):
+        table = kernels._gelu_table("tanh")
+        with patch.object(kernels, "_bias_gelu_kernel") as probe:
+            for shape, bias in (((5, 257), mx.ones(257, mx.float16)), ((0, 256), mx.ones(256, mx.float16)),
+                                ((3, 3072), None)):
+                hidden = kernels.array(torch.randn(*shape))
+                expected = mx.take(table, (hidden if bias is None else hidden + bias).view(mx.uint16))
+                actual = kernels._bias_gelu(hidden, bias, table)
+                self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+            probe.assert_not_called()
+
     @torch.no_grad()
     @patch.object(nn.Linear, "forward", kernels.linear)
     def test_topology_connections_preserve_both_orders_and_edge_threshold(self):

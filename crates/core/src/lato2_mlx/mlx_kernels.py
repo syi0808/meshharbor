@@ -63,9 +63,63 @@ def _gelu_table(approximate):
     return table
 
 
+def _metal_bias_gelu(kernel, hidden, bias, table):
+    result, = kernel(
+        inputs=[hidden, bias, table],
+        grid=(hidden.size // 4, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[hidden.shape], output_dtypes=[mx.float16],
+    )
+    return result
+
+
+@lru_cache(maxsize=1)
+def _bias_gelu_kernel():
+    # Keep matmul's FP16 rounding *before* the bias. Only fuse the two
+    # elementwise passes over the expanded hidden layer, not the GEMM.
+    if not hasattr(mx.fast, "metal_kernel"):
+        return None
+    try:
+        kernel = mx.fast.metal_kernel(
+            name="meshharbor_lato2_bias_gelu",
+            input_names=["hidden", "bias", "table"],
+            output_names=["activated"],
+            source=r"""
+            const uint i = thread_position_in_grid.x;
+            const uint col = i % (bias_shape[0] / 4);
+            const half4 x = reinterpret_cast<const device half4*>(hidden)[i];
+            const half4 b = reinterpret_cast<const device half4*>(bias)[col];
+            const ushort4 bits = as_type<ushort4>(x + b);
+            reinterpret_cast<device half4*>(activated)[i] =
+                half4(table[bits.x], table[bits.y], table[bits.z], table[bits.w]);
+            """,
+        )
+        # Check every half input bit pattern once per worker, including
+        # subnormals and signed zero, before using Metal's half addition.
+        values = mx.arange(65536).astype(mx.uint16).view(mx.float16).reshape(256, 256)
+        bias = mx.tile(mx.array([-0.0, 1e-6, -0.25, 1.0], mx.float16), 64)
+        table = _gelu_table("tanh")
+        expected = mx.take(table, (values + bias).view(mx.uint16))
+        actual = _metal_bias_gelu(kernel, values, bias, table)
+        matches = mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+        return kernel if matches else None
+    except RuntimeError:
+        return None
+
+
+def _bias_gelu(hidden, bias, table):
+    # Both flow MLPs and the connection predictor use whole half4 rows.
+    if (bias is not None and hidden.size and hidden.shape[-1] in (256, 3072)
+            and bias.shape == (hidden.shape[-1],) and hidden.dtype == bias.dtype == mx.float16):
+        kernel = _bias_gelu_kernel()
+        if kernel is not None:
+            return _metal_bias_gelu(kernel, hidden, bias, table)
+    values = hidden if bias is None else hidden + bias
+    return mx.take(table, values.view(mx.uint16))
+
+
 def _gelu_mlp(layers, value):
-    hidden = _project(layers[0], value)
-    activated = mx.take(_gelu_table(layers[1].approximate), hidden.view(mx.uint16))
+    kernel, bias = weights(layers[0])
+    activated = _bias_gelu(value @ kernel.T, bias, _gelu_table(layers[1].approximate))
     return tensor(_project(layers[2], activated), torch.float32)
 
 
