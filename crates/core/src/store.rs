@@ -2049,7 +2049,9 @@ mod tests {
         {
             let conn = store.connection.lock().unwrap();
             conn.execute_batch(
-                "DROP TABLE model_heads;
+                "DROP TABLE library_items;
+                 DROP TABLE model_heads;
+                 DROP INDEX assets_cloud_task_idx;
                  DROP INDEX assets_model_idx;
                  DROP INDEX assets_source_idx;
                  ALTER TABLE assets DROP COLUMN model_version;
