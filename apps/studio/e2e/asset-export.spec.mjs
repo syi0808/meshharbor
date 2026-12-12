@@ -17,6 +17,10 @@ test('converts a saved model to self-contained glTF without a generation job', a
   await page.getByRole('button', { name: 'Convert & export' }).click();
   const dialog = page.getByRole('dialog', { name: 'Convert & export' });
   await expect(dialog.getByLabel('File format').locator('option')).toHaveText(['glTF', 'FBX', 'OBJ', 'STL', 'USDZ', '3MF']);
+  for (const [format, hint] of [['obj', 'MTL'], ['fbx', 'roughness'], ['usdz', 'shading'], ['stl', 'geometry only'], ['3mf', 'geometry only'], ['gltf', 'material factors']]) {
+    await dialog.getByLabel('File format').selectOption(format);
+    await expect(dialog).toContainText(hint);
+  }
   const [download, response] = await Promise.all([
     page.waitForEvent('download'),
     page.waitForResponse(response => response.url().endsWith('/exports')),
@@ -28,6 +32,9 @@ test('converts a saved model to self-contained glTF without a generation job', a
   const binary = Buffer.from(gltf.buffers[0].uri.split(',')[1], 'base64');
   expect(binary).toEqual(original.subarray(28 + original.readUInt32LE(12)).subarray(0, binary.length));
   expect(gltf.images).toHaveLength(3);
+  const source = JSON.parse(original.subarray(20, 20 + original.readUInt32LE(12)));
+  expect(gltf.materials).toEqual(source.materials);
+  expect(gltf.textures).toEqual(source.textures);
   await expect(selected.getByTitle(name, { exact: true })).toBeVisible();
   await page.getByRole('banner').getByRole('button', { name: 'Jobs', exact: true }).click();
   await expect(page.getByRole('complementary', { name: 'Jobs' }).getByText('No finished jobs yet.')).toBeVisible();

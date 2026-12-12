@@ -1,6 +1,6 @@
 {
   "index.html": {
-    "file": "assets/index-BMha6QCv.js",
+    "file": "assets/index-BDPyNGAs.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -8,7 +8,7 @@
       "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js"
     ],
     "css": [
-      "assets/index-BifGEbGv.css"
+      "assets/index-BJV3UYlm.css"
     ],
     "assets": [
       "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2",
@@ -89,7 +89,7 @@
     "src": "node_modules/.pnpm/@fontsource-variable+noto-sans@5.3.0/node_modules/@fontsource-variable/noto-sans/files/noto-sans-vietnamese-wght-normal.woff2"
   },
   "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js": {
-    "file": "assets/FBXLoader-CFG2FYg1.js",
+    "file": "assets/FBXLoader-DTfCM834.js",
     "name": "FBXLoader",
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js",
     "isDynamicEntry": true,
