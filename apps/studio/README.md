@@ -8,7 +8,7 @@ Studio's workbench has tools on the left, the viewport in the center, and the in
 
 The right **Inventory** dock opens on a first desktop visit. Browse the thumbnail grid, search by filename, or expand **Filters** within either tab. Use **Inventory** in the header to reopen it. The icon-only left rail always shows one tool panel, initially **New model**. Optimize, Retopology, Cleanup, UV atlas rebake, Render optimization, and Compression have their own buttons. The header **Jobs** button swaps the right dock from Inventory to job history without covering the preview. Operations that require a GLB stay disabled until one is selected. Use the dividers or arrow keys to resize the panels; Studio remembers panel sizes and the Inventory's visibility. At 760px or less, the tool panel stacks above the preview and either **Inventory** or **Jobs** opens a right drawer.
 
-Job starts and outcomes appear as toasts. Work starts immediately if the engine slot is free; only jobs that have to wait are marked **Queued**. Open **Jobs** to follow active jobs and browse completed, failed, or stopped records. In **Details**, expand a step to see saved diagnostics, commands, exit status, and available stdout/stderr. Active logs refresh while the dialog is open. Generation output is grouped under the worker command; worker stage changes appear separately in the timeline. Output is limited to the latest 16 KiB per stream before redaction, and jobs created before this feature have no saved execution log. Imports and exports appear while they run, not in persisted history.
+Job starts and outcomes appear as toasts. Local jobs and hosted generation each have an independent slot; only jobs that have to wait are marked **Queued**. Open **Jobs** to follow active jobs and browse completed, failed, or stopped records. In **Details**, expand a step to see saved diagnostics, commands, exit status, and available stdout/stderr. Active logs refresh while the dialog is open. Generation output is grouped under the worker command; worker stage changes appear separately in the timeline. Output is limited to the latest 16 KiB per stream before redaction, and jobs created before this feature have no saved execution log. Imports and exports appear while they run, not in persisted history.
 
 Submit multiple generation requests without waiting for the current one to finish. Under **Generation queue**, move waiting jobs earlier or later, or remove them. Other operations keep their places in the local engine queue. Running or interrupted jobs cannot be reordered, and Studio never resumes interrupted jobs automatically.
 
@@ -142,7 +142,7 @@ The test fails at the installer status gate when the bundled manifest has no app
 
 ## Persisted job history
 
-Studio loads active jobs and up to 20 recent finished records on connection. Open a completed record to show its derived asset in the preview. On restart the engine marks interrupted jobs as failed without resuming them. **Retry job** starts a new attempt with the original inputs and settings, keeping the old record and logs. Text prompts are not stored and must be entered again. After force-killing the engine, verify any orphaned runtime process has exited before retrying.
+Studio loads active jobs and up to 20 recent finished records on connection. Open a completed record to show its derived asset in the preview. On restart the engine marks interrupted jobs as failed without resuming them. **Retry job** for local work starts a new attempt with the original inputs and settings, keeping the old record and logs. Text prompts are not stored and must be entered again. After force-killing the engine, verify any orphaned runtime process has exited before retrying.
 
 ## Operation limits
 
@@ -156,3 +156,12 @@ Studio loads active jobs and up to 20 recent finished records on connection. Ope
 - The remaining mesh operations create derived assets and leave source files unchanged. Their accepted GLB layouts and size/count limits are enforced by the Rust engine, not by the UI.
 
 The Studio bundle and local browser workflow can be tested without a model runtime; actual 3D rendering and image-to-3D generation require a suitable WebGL and MLX/CUDA environment, respectively. The Studio sources and local bundle are not a desktop installer.
+
+
+### Library and cloud recovery
+
+Select an item in **Inventory → Manage** to rename a model or move it (all versions together) or a reference image to Trash. Shared files count once. **Restore** brings an item back. See [library maintenance](../../docs/cli.md#library-maintenance) for portable snapshots and permanent deletion.
+
+Cloud generation shows an offline estimate based on [Tripo](https://developers.tripo3d.ai/en/pricing) and [Meshy](https://docs.meshy.ai/en/api/pricing) list prices checked 2026-12-12, not a quote. Settings and conversion can affect the cost. Unknown rates are not treated as free. Local and cloud queue positions are independent.
+
+If the extra format fails, the primary model remains available. In **Jobs → Details**, copy a remote task ID or conversion ID. **Retry download** checks an existing task only: it never re-submits a prompt or starts a conversion. If the ID is missing check the provider dashboard first. Use **Convert & export** on the saved model when a provider download has expired.

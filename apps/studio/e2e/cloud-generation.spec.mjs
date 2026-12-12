@@ -82,8 +82,10 @@ test('connected cloud models are selectable without a local model environment', 
   const outputFormat = options.getByLabel('Output format', { exact: true });
   const quad = options.getByRole('checkbox', { name: 'Native quad topology' });
   await picker.selectOption('tripo-h35');
+  await expect(page.getByText('Estimated cost: $0.40')).toBeVisible();
   await expect(outputFormat.locator('option')).toHaveText(['GLB', 'FBX', 'OBJ', 'STL', 'USDZ', '3MF', 'glTF']);
   await outputFormat.selectOption('fbx');
+  await expect(page.getByText('Estimated cost: $0.45')).toBeVisible();
   await expect(quad).toHaveCount(0);
   await expect(options.getByLabel('Geometry quality', { exact: true })).toBeVisible();
   await options.getByRole('button', { name: 'Reference', exact: true }).click();
@@ -115,7 +117,9 @@ test('connected cloud models are selectable without a local model environment', 
   const texture = options.getByLabel('Texture model', { exact: true });
   const resolution = options.getByLabel('Texture resolution', { exact: true });
   await resolution.selectOption('8k');
+  await expect(page.getByText('Estimated cost: 20 credits')).toBeVisible();
   await texture.selectOption('meshy-n1');
+  await expect(page.getByText('Estimated cost: 15 credits')).toBeVisible();
   await expect(resolution).toHaveValue('2k');
   await expect(resolution).toBeDisabled();
   await expect(options.getByLabel('PBR maps', { exact: true })).toHaveCount(0);
@@ -188,4 +192,68 @@ Connections:  {
   ]);
   expect(download.suggestedFilename()).toBe('quad.fbx');
   expect(await readFile(await download.path())).toEqual(quadFbx);
+});
+
+test('partial export shows task IDs and recovers on the same asset without generation', async ({ page, studioOrigin, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: studioOrigin });
+  const glb = texturedGlb();
+  const job = {
+    id: 'partial', operation: 'model.generate', state: 'succeeded', progress: 100,
+    parameters: { provider: 'tripo', backend_id: 'tripo-h35', input_mode: 'text', cloud_task_id: 'task-123', cloud_conversion_task_id: 'convert-456' },
+    created_at: '1796600000000', updated_at: '1796600000001',
+    result: { asset_id: 'primary', export_warning: 'The GLB is saved. FBX export is unavailable.' },
+  };
+  const recovery = {
+    ...job, id: 'recover', parameters: { ...job.parameters, recovery_of: job.id },
+    created_at: '1796600000002', updated_at: '1796600000003', result: { asset_id: 'primary' },
+  };
+  const asset = {
+    id: 'primary', name: 'panel.glb', kind: 'mesh', mime_type: 'model/gltf-binary',
+    sha256: 'primary', byte_size: glb.length, created_at: job.created_at,
+    metadata: { origin: 'generated', output_format: 'fbx', mesh_count: 1, triangles: 576 },
+    artifacts: [{ id: 'panel', kind: 'derived', mime_type: 'model/gltf-binary', byte_size: glb.length }],
+  };
+  const posts = [];
+  let recovered = false;
+  page.on('request', request => { if (request.method() === 'POST') posts.push(new URL(request.url()).pathname); });
+  await page.route('**/api/v1/models?*', route => route.fulfill({ json: { items: [asset], next_cursor: null } }));
+  await page.route('**/api/v1/assets/primary', route => route.fulfill({ json: asset }));
+  await page.route('**/api/v1/artifacts/panel', route => route.fulfill({ contentType: asset.mime_type, body: glb }));
+  await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill({ json: recovered ? [recovery, job] : [job] }));
+  await page.route('**/api/v1/jobs/partial/steps', route => route.fulfill({ json: [] }));
+  await page.route('**/api/v1/jobs/partial/recover-cloud', route => {
+    expect(route.request().postData()).toBeNull();
+    recovered = true;
+    asset.artifacts.push({ id: 'extra', kind: 'cloud_export', mime_type: 'application/vnd.autodesk.fbx', byte_size: 128 });
+    return route.fulfill({ status: 202, json: { ...recovery, state: 'running', result: null, progress: 0 } });
+  });
+  await page.goto(studioOrigin + '/jobs');
+  const history = page.getByRole('region', { name: 'History' });
+  await expect(history).toContainText(job.result.export_warning);
+  await expect(history.getByRole('button', { name: 'Retry job' })).toHaveCount(0);
+  await history.getByRole('button', { name: /View details/ }).click();
+  const details = page.getByRole('dialog', { name: 'Job details' });
+  await expect(details.getByText('task-123', { exact: true })).toBeVisible();
+  await details.getByRole('button', { name: 'Copy Conversion task ID' }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('convert-456');
+  await page.keyboard.press('Escape');
+  await history.getByRole('button', { name: 'Retry download' }).click();
+  const confirm = page.getByRole('alertdialog', { name: 'Retry this download?' });
+  await expect(confirm).toContainText('does not submit a new generation or conversion');
+  await confirm.getByRole('button', { name: 'Retry download' }).click();
+  await expect(page.getByRole('button', { name: 'Export FBX' })).toBeVisible();
+  expect(posts).toEqual(['/api/v1/jobs/partial/recover-cloud']);
+});
+
+test('local and cloud queue movement never crosses execution slots', async ({ page, studioOrigin }) => {
+  const jobs = ['local', 'cloud'].map((id, i) => ({
+    id, state: 'queued', progress: 0, operation: 'model.generate', parameters: i ? { provider: 'meshy' } : {},
+    created_at: '1796600000000', updated_at: '1796600000000',
+  }));
+  await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill({ json: jobs }));
+  await page.route('**/api/v1/generation/queue', route => route.fulfill({ json: jobs.map(job => job.id) }));
+  await page.goto(studioOrigin + '/jobs');
+  const queue = page.getByRole('region', { name: /Generation queue/ });
+  await expect(queue.getByText('#1 in queue')).toHaveCount(2);
+  await expect(queue.getByRole('button', { name: /Move (earlier|later)/, disabled: true })).toHaveCount(4);
 });

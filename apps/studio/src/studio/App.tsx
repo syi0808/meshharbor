@@ -9,6 +9,7 @@ import {
   planAssetImportUiCompletion,
   cancelJobNotice,
   canInspectJobHistoryRecord,
+  savedJobAssetId,
   generationLabel,
   isActiveJob,
   isGenerationOperation,
@@ -51,6 +52,7 @@ import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
+import { CloudNotice } from './CloudNotice';
 import { LibraryManager } from './LibraryManager';
 import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters, type AssetOriginFilter } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
@@ -299,7 +301,7 @@ export function App() {
   const pendingGenerationJobs = recentJobs.filter(saved => isGenerationOperation(saved.operation) && isActiveJob(saved));
   const selectedPendingJob = pendingSelection ? recentJobs.find(saved => saved.id === pendingSelection.id) ?? pendingSelection : null;
   const retopologyAssetId = inspector === 'mesh.retopology' && !settingsSection
-    && connection === 'connected' && !isRunning && !pendingGenerationJobs.some(saved => localGenerations.current.has(saved.id))
+    && connection === 'connected' && !isRunning && !pendingGenerationJobs.some(saved => !saved.parameters?.provider && localGenerations.current.has(saved.id))
     && validQuadTarget && selectedAsset?.mime_type === 'model/gltf-binary' ? selectedAsset.id : null;
   const { checking: checkingRetopology, report: retopologyCheck } = useRetopologyPreflight(api, retopologyAssetId, requestedQuads);
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
@@ -396,11 +398,12 @@ export function App() {
       const prior = observedJobStates.current.get(saved.id);
       observed.set(saved.id, saved.state);
       if (!prior || prior === saved.state || saved.id === jobRef.current?.id) continue;
-      const operation = isGenerationOperation(saved.operation) ? generationLabel(saved.parameters?.input_mode) : studioOperationLabel(saved.operation);
+      const operation = saved.parameters?.recovery_of ? 'Cloud download' : isGenerationOperation(saved.operation) ? generationLabel(saved.parameters?.input_mode) : studioOperationLabel(saved.operation);
       const input = saved.input_asset_name ?? undefined;
       if (saved.state === 'running' && prior === 'queued') notify('info', `${operation} started.`, input);
       if (saved.state === 'succeeded') {
-        notify('success', `${operation} complete.`, input);
+        if (saved.result?.export_warning) notify('warning', 'Model saved without the extra format.', saved.result.export_warning);
+        else notify('success', `${operation} complete.`, input);
         if (localGenerations.current.delete(saved.id) && saved.result?.asset_id) newestGenerationResult ??= saved;
       } else if (saved.state === 'failed') {
         localGenerations.current.delete(saved.id);
@@ -507,19 +510,19 @@ export function App() {
       });
       setJobFeedLoaded(true);
       for (const saved of jobs) {
-        const assetId = saved.state === 'succeeded' ? saved.result?.asset_id : undefined;
-        if (!assetId || observedJobResults.current.has(assetId)) continue;
+        const assetId = savedJobAssetId(saved);
+        if (!assetId || observedJobResults.current.has(saved.id)) continue;
         if (saved.id === jobRef.current?.id) {
-          observedJobResults.current.add(assetId);
+          observedJobResults.current.add(saved.id);
           continue;
         }
         if (saved.id === pendingSelectionRef.current?.id || assetFiltersRef.current.kind !== 'mesh') continue;
-        observedJobResults.current.add(assetId);
+        observedJobResults.current.add(saved.id);
         void api.derivedAsset(assetId).then(asset => {
           if (asset.id !== assetId) return;
           publishInventoryAsset(asset);
           setAssets(current => mergeCachedAssets([asset], current));
-        }).catch(() => { observedJobResults.current.delete(assetId); });
+        }).catch(() => { observedJobResults.current.delete(saved.id); });
       }
       return true;
     }).catch(cause => {
@@ -591,9 +594,10 @@ export function App() {
       }
 
       const active = isActiveJob(latest);
+      const savedAssetId = savedJobAssetId(latest);
       let inputAsset: Asset | null = null;
       if (latest.input_asset_id
-        && (active || !latest.result?.asset_id)
+        && !savedAssetId
         && !assets.some((asset) => asset.id === latest.input_asset_id)) {
         inputAsset = await api.derivedAsset(latest.input_asset_id);
         if (!historySelectionGuard.current.isCurrent(requestId)) return;
@@ -602,8 +606,8 @@ export function App() {
         }
       }
       let derived: Asset | null = null;
-      if (!active && latest.result?.asset_id) {
-        derived = await api.derivedAsset(latest.result.asset_id);
+      if (savedAssetId) {
+        derived = await api.derivedAsset(savedAssetId);
         if (!historySelectionGuard.current.isCurrent(requestId)) return;
         if (!canInspectJobHistoryRecord(jobRef.current, latest)) {
           notify('warning', 'A new job is active. Try viewing the saved result after it finishes.');
@@ -702,7 +706,7 @@ export function App() {
       });
       setAssetNextCursor(assetPage.next_cursor);
       observedJobResults.current = new Set(jobList.flatMap(saved =>
-        saved.state === 'succeeded' && saved.result?.asset_id ? [saved.result.asset_id] : []));
+        savedJobAssetId(saved) ? [saved.id] : []));
       setJobSnapshot(jobList);
       setJobFeedLoaded(true);
       setSelectedId((current) => {
@@ -766,14 +770,14 @@ export function App() {
   }
 
   const pendingPreviewJobId = selectedPendingJob?.id;
-  const pendingPreviewAssetId = selectedPendingJob?.state === 'succeeded' ? selectedPendingJob.result?.asset_id : undefined;
+  const pendingPreviewAssetId = selectedPendingJob ? savedJobAssetId(selectedPendingJob) : undefined;
   useEffect(() => {
     if (!pendingPreviewJobId || !pendingPreviewAssetId || connection !== 'connected') return;
     let stopped = false;
     void api.derivedAsset(pendingPreviewAssetId).then(asset => {
       if (asset.id !== pendingPreviewAssetId) throw new Error('The generation result did not match the selected job.');
       if (stopped || pendingSelectionRef.current?.id !== pendingPreviewJobId) return;
-      observedJobResults.current.add(asset.id);
+      observedJobResults.current.add(pendingPreviewJobId);
       publishInventoryAsset(asset);
       setAssets(current => mergeCachedAssets([asset], current));
       selectAssetId(asset.id);
@@ -851,7 +855,7 @@ export function App() {
             const advance = shouldAutoSelectComparisonResult(pair, selectedIdRef.current);
             setComparisonPair(pair);
             setReportJob(latest);
-            observedJobResults.current.add(completedAsset.id);
+            observedJobResults.current.add(latest.id);
             publishInventoryAsset(completedAsset);
             setAssets(current => mergeCachedAssets([completedAsset], current));
             if (advance) {
@@ -1328,7 +1332,9 @@ export function App() {
     if (!retryTarget || busy || isRunning || connection !== 'connected') return;
     setBusy(true);
     try {
-      const next = await api.retryJob(retryTarget.id, retryTarget.operation.startsWith('runtime.'));
+      const recover = Boolean(retryTarget.parameters?.provider);
+      const next = recover ? await api.recoverCloudJob(retryTarget.id)
+        : await api.retryJob(retryTarget.id, retryTarget.operation.startsWith('runtime.'));
       if (isGenerationOperation(next.operation)) {
         localGenerations.current.add(next.id);
         observedJobStates.current.set(next.id, next.state);
@@ -1338,7 +1344,10 @@ export function App() {
       }
       setFocusedJobId(next.id);
       setRetryTarget(null);
-      notify('info', `${studioOperationLabel(next.operation)} ${next.state === 'queued' ? 'queued' : 'started'} again.`);
+      if (recover) {
+        selectPendingModel(next, true);
+        notify('info', 'Checking existing cloud files. No new generation or conversion will be submitted.');
+      } else notify('info', `${studioOperationLabel(next.operation)} ${next.state === 'queued' ? 'queued' : 'started'} again.`);
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'Could not retry this job.');
     } finally {
@@ -1518,10 +1527,7 @@ export function App() {
             </Field>
           }
           {selectedGenerationProfile && <>
-            {cloudModel && <p className="text-muted-foreground">
-              {inputModes?.length === 1 && inputMode === 'image' && 'Image input only. '}
-              Sends {inputMode === 'text' ? 'your prompt' : 'your reference image'} to {cloudModel.provider === 'tripo' ? 'Tripo' : 'Meshy'} and uses that account’s credits.
-            </p>}
+            {cloudModel && <CloudNotice model={cloudModel} inputMode={inputMode} parameters={generationPayload} />}
             {selectedGenerationProfile.output === 'geometry_glb' && <p className="text-muted-foreground">Output: geometry-only GLB (no textures).</p>}
             {!selectedGenerationProfile.ready && <div className="grid gap-2">
               <p role="status" className="text-muted-foreground">{selectedGenerationProfile.setupMessage ?? 'The local runtime needs setup.'}</p>
@@ -2090,9 +2096,11 @@ export function App() {
           else focusPanelHeading();
         }}>
           <AlertDialogHeader>
-            <AlertDialogTitle>Retry this job?</AlertDialogTitle>
+            <AlertDialogTitle>{retryTarget?.parameters?.provider ? 'Retry this download?' : 'Retry this job?'}</AlertDialogTitle>
             <AlertDialogDescription>
-              With the same input and settings, this starts a new attempt and keeps the previous record.
+              {retryTarget?.parameters?.provider
+                ? 'Check the existing provider task and download missing files only. This does not submit a new generation or conversion.'
+                : 'With the same input and settings, this starts a new attempt and keeps the previous record.'}
               {retryTarget?.operation.startsWith('runtime.') && ' The attempt may download large files and reuses available cached data.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -2101,7 +2109,7 @@ export function App() {
             <AlertDialogAction disabled={busy || isRunning || connection !== 'connected'} onClick={event => {
               event.preventDefault();
               void retryJob();
-            }}>{busy ? 'Starting…' : 'Retry job'}</AlertDialogAction>
+            }}>{busy ? 'Starting…' : retryTarget?.parameters?.provider ? 'Retry download' : 'Retry job'}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

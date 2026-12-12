@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
-import { isActiveJob, isGenerationOperation, isJobCancellable, isJobRetryable, type MeshHarborApi } from './api';
+import { savedJobAssetId, canRecoverCloudJob, isActiveJob, isGenerationOperation, isJobCancellable, isJobRetryable, type MeshHarborApi } from './api';
 import { JOB_PAGE_SIZE, formatDuration, generationJobName, jobStage, jobTiming, lastGenerationStage, mergeJobRecords } from './job-activity';
 import { JobListItem } from './JobListItem';
 import { notify } from './notify';
@@ -50,7 +50,7 @@ export function PendingGenerationCards({ jobs, sources, selectedId, onSelect }: 
           <span className="relative grid aspect-square w-full place-items-center overflow-hidden border-b bg-muted/60">
             <CubeIcon className="size-10 text-primary/60" weight="duotone" aria-hidden="true" />
             <Badge className="absolute inset-x-1.5 bottom-1.5 mx-auto max-w-full" variant="secondary">
-              <Spinner aria-hidden="true" /> {job.state === 'queued' ? 'Queued' : job.state === 'cancelling' ? 'Stopping' : 'Generating'}
+              <Spinner aria-hidden="true" /> {job.state === 'queued' ? 'Queued' : job.state === 'cancelling' ? 'Stopping' : job.parameters?.recovery_of ? 'Recovering' : 'Generating'}
             </Badge>
           </span>
           <span className="grid min-w-0 gap-1 p-2">
@@ -94,6 +94,8 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
   const queueById = new Map(jobs.filter(job => isGenerationOperation(job.operation) && job.state === 'queued').map(job => [job.id, job]));
   const hasQueuedGeneration = queueById.size > 0;
   const queued = queue.flatMap(id => { const job = queueById.get(id); return job ? [job] : []; });
+  const localQueue = queued.filter(job => !job.parameters?.provider);
+  const cloudQueue = queued.filter(job => job.parameters?.provider);
   const queuedIds = new Set(queued.map(job => job.id));
   const active = jobs.filter(job => isActiveJob(job) && !queuedIds.has(job.id));
   const history = useMemo(() => mergeJobRecords(jobs.filter(job => !isActiveJob(job)), historyCache), [jobs, historyCache]);
@@ -161,16 +163,17 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
     }
   }
 
-  function renderJob(job: Job, position?: number) {
+  function renderJob(job: Job, position?: number, lane: Job[] = []) {
     const { label, duration, queuedFor } = jobTiming(job, now);
     const lastStage = job.state === 'failed' ? lastGenerationStage(job) : undefined;
     const selected = job.id === focusedJobId;
-    return <JobListItem key={job.id} job={job} title={operationLabel(job.operation)} showUpdated selected={selected} onDetails={onDetails}
+    return <JobListItem key={job.id} job={job} title={job.parameters?.recovery_of ? 'Recover cloud download' : operationLabel(job.operation)} showUpdated selected={selected} onDetails={onDetails}
       detail={<div ref={selected ? focusRow : undefined} className="grid min-w-0 gap-1">
         {job.input_asset_name && <ItemDescription className="line-clamp-none wrap-anywhere">{job.input_asset_name}</ItemDescription>}
         <ItemDescription className="line-clamp-none wrap-anywhere">
           {position !== undefined ? `#${position + 1} in queue` : jobStage(job)}{lastStage && ` · Last stage: ${lastStage}`}
         </ItemDescription>
+        {job.result?.export_warning && <p className="wrap-anywhere">{job.result.export_warning}</p>}
         <p className="flex flex-wrap gap-x-2 tabular-nums text-muted-foreground">
           <span>{label}: {duration}</span>
           {queuedFor && <span>Queued for: {queuedFor}</span>}
@@ -178,16 +181,18 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
       </div>}>
       {position !== undefined && <>
         <Button variant="ghost" size="icon-sm" aria-label="Move earlier" disabled={position === 0 || reordering || connection !== 'connected'}
-          onClick={() => void moveQueued(job, queued[position - 1])}><ArrowUpIcon aria-hidden="true" /></Button>
-        <Button variant="ghost" size="icon-sm" aria-label="Move later" disabled={position === queued.length - 1 || reordering || connection !== 'connected'}
-          onClick={() => void moveQueued(job, queued[position + 1])}><ArrowDownIcon aria-hidden="true" /></Button>
+          onClick={() => void moveQueued(job, lane[position - 1])}><ArrowUpIcon aria-hidden="true" /></Button>
+        <Button variant="ghost" size="icon-sm" aria-label="Move later" disabled={position === lane.length - 1 || reordering || connection !== 'connected'}
+          onClick={() => void moveQueued(job, lane[position + 1])}><ArrowDownIcon aria-hidden="true" /></Button>
       </>}
       {isJobCancellable(job) && <Button variant="outline" size="sm" disabled={connection !== 'connected'} onClick={event => onStop(job, event.currentTarget)}>{position !== undefined ? 'Remove from queue' : 'Stop job'}</Button>}
+      {canRecoverCloudJob(job) && <Button variant="outline" size="sm" disabled={retryBlocked || connection !== 'connected'}
+        onClick={event => onRetry(job, event.currentTarget)}>Retry download</Button>}
       {isJobRetryable(job) && <Button variant="outline" size="sm" disabled={retryBlocked || connection !== 'connected'}
         onClick={event => onRetry(job, event.currentTarget)}>Retry job</Button>}
-      {((job.state === 'succeeded' && job.result?.asset_id) || (job.state === 'failed' && job.input_asset_id)) &&
+      {(savedJobAssetId(job) || (job.state === 'failed' && job.input_asset_id)) &&
         <Button variant="ghost" size="sm" onClick={() => onViewResult(job.id)}
-          disabled={resultBlocked || connection !== 'connected'}>{job.state === 'failed' ? 'View input' : 'View result'} <ArrowUpRightIcon aria-hidden="true" /></Button>}
+          disabled={resultBlocked || connection !== 'connected'}>{savedJobAssetId(job) ? 'View result' : 'View input'} <ArrowUpRightIcon aria-hidden="true" /></Button>}
     </JobListItem>;
   }
 
@@ -230,7 +235,12 @@ export function JobsPanel({ api, jobs, localActivities, focusedJobId, connection
         <CardHeader><CardTitle id="jobs-queue" role="heading" aria-level={2} className="flex items-center gap-2">
           Generation queue <Badge variant="secondary">{queued.length}</Badge>
         </CardTitle></CardHeader>
-        <CardContent><ItemGroup>{queued.map((job, position) => renderJob(job, position))}</ItemGroup></CardContent>
+        <CardContent className="grid gap-3">
+          {[localQueue, cloudQueue].map((lane, index) => lane.length > 0 && <div key={index} className="grid gap-1">
+            <h3 className="font-medium">{index === 0 ? 'Local' : 'Cloud'}</h3>
+            <ItemGroup>{lane.map((job, position) => renderJob(job, position, lane))}</ItemGroup>
+          </div>)}
+        </CardContent>
       </Card>}
       <Card size="sm" role="region" aria-labelledby="jobs-history">
         <CardHeader><CardTitle id="jobs-history" role="heading" aria-level={2}>History</CardTitle></CardHeader>

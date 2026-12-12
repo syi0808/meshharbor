@@ -1,9 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { notify } from './notify';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { isActiveJob, type MeshHarborApi } from './api';
 import { jobStage, jobStateLabel, jobStepLabel } from './job-activity';
 import type { Job, JobCommand, JobStep } from './types';
+
+function TaskId({ label, id }: { label: string; id: string }) {
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(id);
+      notify('success', `${label} copied.`);
+    } catch {
+      notify('info', 'Clipboard unavailable. Select the task ID to copy it.');
+    }
+  }
+  return <><dt>{label}</dt><dd className="flex flex-wrap items-center gap-1">
+    <code className="select-all wrap-anywhere">{id}</code>
+    <Button variant="outline" size="sm" aria-label={`Copy ${label}`} onClick={() => void copy()}>Copy</Button>
+  </dd></>;
+}
 
 function JobTime({ value }: { value: string }) {
   const date = new Date(Number(value));
@@ -79,7 +96,14 @@ export function JobDetails({ api, job, title, onClose, returnFocus }: {
           {job.started_at && <><dt>Started</dt><dd><JobTime value={job.started_at} /></dd></>}
           {job.stage && job.state !== 'running' && <><dt>Last stage</dt><dd>{jobStepLabel(job.stage)}</dd></>}
           <dt>Job ID</dt><dd className="wrap-anywhere"><code>{job.id}</code></dd>
+          {job.parameters?.cloud_task_id && <TaskId label="Provider task ID" id={job.parameters.cloud_task_id} />}
+          {job.parameters?.cloud_conversion_task_id && <TaskId label="Conversion task ID" id={job.parameters.cloud_conversion_task_id} />}
         </dl>
+        {job.result?.export_warning && <p className="rounded-md border p-2 wrap-anywhere">{job.result.export_warning}</p>}
+        {job.parameters?.provider && (job.state === 'failed' || job.state === 'cancelled' || job.result?.export_warning) &&
+          <p>{job.parameters.cloud_task_id
+            ? 'Use Retry download in Jobs to check existing files. If they have expired or conversion never started, use Convert & export on the saved model.'
+            : 'No remote task ID was saved. Check the provider dashboard before generating again to avoid a second charge.'}</p>}
         {job.error?.message && <p className="rounded-md border border-destructive/30 p-2 wrap-anywhere whitespace-pre-wrap text-destructive">{job.error.message}</p>}
         {job.parameters && Object.keys(job.parameters).length > 0 && <details className="rounded-md border p-2">
           <summary className="cursor-pointer font-medium">Parameters</summary>
