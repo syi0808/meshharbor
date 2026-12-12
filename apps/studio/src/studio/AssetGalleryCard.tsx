@@ -2,7 +2,6 @@ import { CheckIcon, CubeIcon, ImageSquareIcon } from '@phosphor-icons/react';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { assetThumbnail } from './asset-thumbnails';
 import { STUDIO_IMAGE_DRAG_TYPE } from './reference-drag';
 import type { Asset } from './types';
 
@@ -42,7 +41,8 @@ export function AssetGalleryCard({
     const controller = new AbortController();
     let url: string | undefined;
     setImage(null);
-    void assetThumbnail(asset, loadPreview, controller.signal)
+    void import('./asset-thumbnails')
+      .then(({ assetThumbnail }) => assetThumbnail(asset, loadPreview, controller.signal))
       .then(blob => {
         if (!blob || controller.signal.aborted) return;
         url = URL.createObjectURL(blob);
