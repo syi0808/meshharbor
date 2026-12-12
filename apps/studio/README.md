@@ -30,6 +30,8 @@ Operation failures appear as toasts. Open **Notifications** in the header to rev
 
 Each imported or generated model has one Inventory card. Select a queued or running generation card to open its result automatically when it is ready. This works even if the job finishes outside the latest 20 history entries. If you pick another model first, Studio keeps that selection. Edits such as Cleanup and Optimize create numbered versions under the card. Use **Version history** below the preview to inspect an older version temporarily or **Restore** it as current without deleting later versions. Editing the current version advances the card; editing a historical version records a branch and leaves the current card unchanged until you restore that branch. Use **Original** and **Result** to compare the job input and output at the same angle, and **Export GLB** to download the version being viewed.
 
+Animated GLBs can be previewed and exported unchanged. Import a static GLB for mesh edits.
+
 Compression creates a delivery version, not a new editable source. To keep editing, open **Version history** and view a version from before compression, or import an uncompressed GLB.
 
 Inventory search matches literal text without distinguishing uppercase and lowercase (`école` matches `École`, not `Ecole`). In **Inventory → Filters**, enable **Show all mesh versions** to search and browse individual mesh assets by their own filenames. **Find by ID** opens a specific asset or downloads the exact bytes of a stored artifact. Imported images can also be downloaded from their preview.

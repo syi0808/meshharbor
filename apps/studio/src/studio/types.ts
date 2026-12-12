@@ -15,6 +15,7 @@ export interface LibraryStatus {
   stored_bytes: number;
   trash_bytes: number;
   trash_count: number;
+  pending_deletions: number;
   trash: { id: string; name: string; kind: AssetKind; versions: number; required_by?: string }[];
   next_cursor: string | null;
 }

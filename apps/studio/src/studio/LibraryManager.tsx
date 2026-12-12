@@ -69,6 +69,9 @@ export function LibraryManager({ api, selected, disabled, onChange }: {
           ? `${formatSize(status.stored_bytes)} stored · ${formatSize(status.trash_bytes)} in unshared Trash files`
           : problem ? 'Library storage' : 'Checking storage…'}</DialogDescription>
       </DialogHeader>
+      {status && status.pending_deletions > 0 && <p role="status" className="text-sm">
+        Pending file deletions: {status.pending_deletions}. Check file access and preview Trash in the CLI before emptying it again.
+      </p>}
       {problem && <p role="alert" className="text-destructive wrap-anywhere">{problem}
         <Button variant="link" size="sm" onClick={() => setRevision(value => value + 1)}>Reload</Button></p>}
       {selected && !selected.trashed ? <section className="grid min-w-0 gap-2 rounded-lg border p-3">

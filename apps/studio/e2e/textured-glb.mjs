@@ -129,11 +129,11 @@ export function texturedGlb({ singleMaterial = false } = {}) {
   return Buffer.concat([header, jsonChunk, binChunk]);
 }
 
-export function disconnectedPartsGlb({ separated = false } = {}) {
+export function disconnectedPartsGlb({ separated = false, animated = false } = {}) {
   const positions = [-2, -1, 0, -0.25, -1, 0, -1, 1, 0, 0.25, -1, 0, 2, -1, 0, 1, 1, 0];
   const indices = separated ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 0, 1, 2, 3, 4, 5];
   const positionBytes = positions.length * 4;
-  const binary = Buffer.alloc(positionBytes + indices.length * 2);
+  let binary = Buffer.alloc(positionBytes + indices.length * 2);
   positions.forEach((value, index) => binary.writeFloatLE(value, index * 4));
   indices.forEach((value, index) => binary.writeUInt16LE(value, positionBytes + index * 2));
   const document = {
@@ -156,6 +156,24 @@ export function disconnectedPartsGlb({ separated = false } = {}) {
     document.accessors[1].count = 3;
     document.accessors.push({ ...document.accessors[1], byteOffset: 6 });
     document.meshes[0].primitives.push({ attributes: { POSITION: 0 }, indices: 2 });
+  }
+  if (animated) {
+    const offset = Math.ceil(binary.length / 4) * 4;
+    const frames = Buffer.from(new Float32Array([0, 1, 0, 0, 0, 0, 0.5, 0]).buffer);
+    binary = Buffer.concat([binary, Buffer.alloc(offset - binary.length), frames]);
+    document.buffers[0].byteLength = binary.length;
+    const view = document.bufferViews.length;
+    const input = document.accessors.length;
+    document.bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: 8 },
+      { buffer: 0, byteOffset: offset + 8, byteLength: 24 });
+    document.accessors.push(
+      { bufferView: view, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [1] },
+      { bufferView: view + 1, componentType: 5126, count: 2, type: 'VEC3' },
+    );
+    document.animations = [{
+      samplers: [{ input, output: input + 1, interpolation: 'LINEAR' }],
+      channels: [{ sampler: 0, target: { node: 0, path: 'translation' } }],
+    }];
   }
   const json = chunk('JSON', Buffer.from(JSON.stringify(document)), 0x20);
   const bin = chunk('BIN\0', binary, 0);
