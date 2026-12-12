@@ -43,6 +43,9 @@ pub(super) fn migrate(connection: &mut Connection) -> CoreResult<()> {
             );
             CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs(created_at DESC);
             CREATE INDEX IF NOT EXISTS jobs_updated_at_idx ON jobs(updated_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS runtime_by_backend_idx
+                ON jobs(json_extract(parameters_json, '$.backend_id'), updated_at DESC, id DESC)
+                WHERE operation GLOB 'runtime.*';
             CREATE INDEX IF NOT EXISTS jobs_active_idx ON jobs(updated_at DESC, id DESC)
                 WHERE state NOT IN ('succeeded','failed','cancelled');
             CREATE TABLE IF NOT EXISTS job_steps (
@@ -179,6 +182,43 @@ fn upgrades_existing_libraries_without_scanning_children_on_asset_delete() {
         for index in ["jobs_input_idx", "model_heads_current_idx"] {
             assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
         }
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn runtime_history_uses_ordered_partial_index_on_upgrade() {
+    use super::{Store, tests::temp_dir};
+    let root = temp_dir();
+    let store = Store::open(&root).unwrap();
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute_batch("DROP INDEX runtime_by_backend_idx")
+        .unwrap();
+    drop(store);
+    let store = Store::open(&root).unwrap();
+    {
+        let conn = store.connection.lock().unwrap();
+        let mut statement = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM jobs
+             WHERE operation GLOB 'runtime.*' AND json_extract(parameters_json, '$.backend_id') = ?1
+             ORDER BY updated_at DESC,id DESC LIMIT 6",
+            )
+            .unwrap();
+        let plan = statement
+            .query_map(["pixal3d-mlx"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            plan.contains("runtime_by_backend_idx") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
     }
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
