@@ -995,6 +995,9 @@ fn read_generated_glb(
             "Generated GLB exceeds 512 MiB.".into(),
         ));
     }
+    if selected_backend_id == "pixal3d-mlx" {
+        output = crate::glb::compact_mlx_output(output)?;
+    }
     let descriptor = crate::glb::validate_generated_glb(&output)?;
     Ok((output, descriptor))
 }
