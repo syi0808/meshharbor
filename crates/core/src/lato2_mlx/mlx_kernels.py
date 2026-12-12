@@ -201,6 +201,17 @@ def _metal_vertex_heads(layer, source, packed):
     )
 
 
+def _verify_heads(reference, fused, *args):
+    # Check the first real projection before trusting this Torch/MLX/Metal
+    # combination. Compare storage bits, including the sign of zero.
+    try:
+        heads = fused(*args)
+        return all(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+                   for a, b in zip(heads, reference, strict=True))
+    except RuntimeError:
+        return False
+
+
 class VertexAttention(nn.Module):
     """The pinned single-mesh V-Flow uses full attention and no padding."""
 
@@ -220,16 +231,7 @@ class VertexAttention(nn.Module):
         q, k = layer.rope(q, k, source.coords[:, 1:])
         reference = _attention_layout(array(layer.q_rms_norm(q)), array(layer.k_rms_norm(k)), packed[:, 2])
         if supported:
-            # Check the first real projection of each layer before trusting the
-            # fused arithmetic on this combination of Torch, MLX and Metal.
-            try:
-                heads = _metal_vertex_heads(layer, source, packed)
-                self._heads_verified = all(
-                    mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
-                    for a, b in zip(heads, reference, strict=True)
-                )
-            except RuntimeError:
-                self._heads_verified = False
+            self._heads_verified = _verify_heads(reference, _metal_vertex_heads, layer, source, packed)
         return reference
 
     def forward(self, source, context=None):
@@ -265,6 +267,170 @@ class VertexAttention(nn.Module):
         return source.replace(result)
 
 
+@lru_cache(maxsize=1)
+def _topology_heads_kernel():
+    # Unlike V-Flow, T-Flow normalizes before rotation. Match Torch's Arm
+    # mean of 64 squares: 16 lanes, reduced to four lanes, then to a scalar.
+    return mx.fast.metal_kernel(
+        name="meshharbor_lato2_topology_heads",
+        input_names=["packed", "phases", "qscale", "kscale"],
+        output_names=["heads"],
+        source=r"""
+        {
+            #pragma clang fp contract(off) reassociate(off)
+            const uint row = thread_position_in_grid.x;
+            const uint tokens = packed_shape[0];
+            const uint parts = packed_shape[1];
+            const uint token = row / (12 * parts);
+            const uint head = row % 12;
+            const uint part = (row / 12) % parts;
+            const uint dst = ((part * 12 + head) * tokens + token) * 64;
+            const device half4* input = reinterpret_cast<const device half4*>(packed + row * 64);
+            device half4* out = reinterpret_cast<device half4*>(heads + dst);
+            if (part == 2) {
+                #pragma unroll
+                for (uint i = 0; i < 16; ++i) out[i] = input[i];
+                return;
+            }
+            float4 sums[4] = {};
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                const float4 x = float4(input[i]);
+                sums[i % 4] += x * x;
+            }
+            const float4 s = sums[0] + sums[1] + sums[2] + sums[3];
+            const float inv = 1.f / metal::precise::sqrt((s.x + s.y + s.z + s.w) / 64.f + 1e-5f);
+            const device float4* weight = reinterpret_cast<const device float4*>(part == 0 ? qscale : kscale);
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                float4 x = (float4(input[i]) * inv) * weight[i];
+                if (parts == 3) {
+                    const float4 p = reinterpret_cast<const device float4*>(phases + token * 64)[i];
+                    const float4 rhs = x.yyww * p.yxwz;
+                    x = fma(x.xxzz, p, float4(-rhs.x, rhs.y, -rhs.z, rhs.w));
+                }
+                out[i] = half4(x);
+            }
+        }
+        """,
+    )
+
+
+def _metal_topology_heads(packed, norms, phases):
+    # Cross-attention only needs Q: the kernel never reads phases or K
+    # weights for this layout, so alias the unused buffers to the Q scale.
+    n, parts = packed.shape[:2]
+    qscale = array(norms[0].weight, mx.float32)
+    if parts == 3:
+        kscale = array(norms[1].weight, mx.float32)
+        rotation = array(torch.view_as_real(phases), mx.float32)
+    else:
+        kscale = rotation = qscale
+    heads, = _topology_heads_kernel()(
+        inputs=[packed, rotation, qscale, kscale],
+        grid=(n * parts * 12, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(parts, 1, 12, n, 64)], output_dtypes=[mx.float16],
+    )
+    return tuple(heads[i] for i in range(parts))
+
+
+class TopologyKVCache:
+    """One conditioning snapshot shared by the frozen blocks of one T-Flow."""
+
+    def __init__(self):
+        self._snapshot = None
+        self._kv = {}
+
+    def keys_values(self, layer, context):
+        # The upstream flow rebuilds cond_emb every step. Compare contents,
+        # not object identity or storage addresses (including in-place edits).
+        bits = context.view(torch.int32)
+        if self._snapshot is None or not torch.equal(bits, self._snapshot):
+            self._snapshot = bits.clone()
+            self._kv.clear()
+        if layer not in self._kv:
+            k, v = layer.kv_ca(context).view(1, -1, 2, 12, 64).permute(2, 0, 3, 1, 4)
+            self._kv[layer] = array(layer.norm_k_ca(k)), array(v)
+        return self._kv[layer]
+
+
+def _topology_attention(projection, heads, valid):
+    mask = array(valid.view(1, 1, 1, -1), mx.bool_)
+    attended = mx.fast.scaled_dot_product_attention(*heads, scale=0.125, mask=mask)
+    output = attended.transpose(0, 2, 1, 3).reshape(1, -1, 768)
+    return tensor(_project(projection, output), torch.float32)
+
+
+def _topology_tokens(x, mask):
+    return (x is not None and x.ndim == 3 and x.shape[0] == 1 and x.shape[1] > 0 and x.shape[2] == 768
+            and x.dtype == torch.float32 and x.device.type == "cpu" and mask is not None
+            and mask.dtype == torch.bool and mask.shape == x.shape[:2])
+
+
+class TopologyBlock(nn.Module):
+    """Keep T-Flow attention on Metal, preserving upstream FP32 residuals."""
+
+    def __init__(self, layer, rotate, cache):
+        super().__init__()
+        self.layer = layer
+        self._rotate = rotate
+        self._cache = cache
+        self._heads_verified = None
+
+    def _heads(self, packed, norms, phases=None):
+        if self._heads_verified:
+            return _metal_topology_heads(packed, norms, phases)
+
+        reference = []
+        for i, head in enumerate(tensor(packed, torch.float32).permute(1, 2, 0, 3)):
+            x = head[None]
+            if i < len(norms):
+                x = norms[i](x)
+                if phases is not None:
+                    x = self._rotate(x, phases)
+            reference.append(array(x))
+        if self._heads_verified is None:
+            if not _verify_heads(reference, _metal_topology_heads, packed, norms, phases):
+                self._heads_verified = False
+        return reference
+
+    def forward(self, x, c, key_padding_mask, rope_phases, cond_emb=None, cond_mask=None):
+        layer = self.layer
+        if (self.training or torch.is_grad_enabled() or self._heads_verified is False
+                or not _topology_tokens(x, key_padding_mask) or not _topology_tokens(cond_emb, cond_mask)
+                or c.dtype != torch.float32 or c.shape != (1, 768)
+                or rope_phases is None or rope_phases.dtype != torch.complex64
+                or rope_phases.shape != (1, x.shape[1], 32) or key_padding_mask.any() or not cond_mask.all()):
+            return layer(x, c, key_padding_mask, rope_phases, cond_emb, cond_mask)
+
+        # The upstream block zeros padded residuals. Only skip that final
+        # copy for an unpadded mesh; keep both original boolean SDPA masks.
+        shift, scale, gate, cross_gate, shift2, scale2, gate2 = layer.adaLN_modulation(c)[:, None].chunk(7, dim=2)
+        h = layer.norm1(x) * (1 + scale) + shift
+        packed = _project(layer.qkv, array(h)).reshape(-1, 3, 12, 64)
+        heads = self._heads(packed, (layer.norm_q, layer.norm_k), rope_phases)
+        x = x + gate * _topology_attention(layer.proj_out, heads, ~key_padding_mask)
+
+        query = _project(layer.q_ca, array(layer.norm_ca(x))).reshape(-1, 1, 12, 64)
+        q, = self._heads(query, (layer.norm_q_ca,))
+        kv = self._cache.keys_values(layer, cond_emb)
+        x = x + cross_gate * _topology_attention(layer.proj_ca_out, (q, *kv), cond_mask)
+        # Only switch after both self Q/K/V and the cross query matched.
+        if self._heads_verified is None:
+            self._heads_verified = True
+        h = layer.norm2(x) * (1 + scale2) + shift2
+        return x + gate2 * layer.mlp(h)
+
+
+def _matches_topology_block(layer):
+    return (type(layer).__name__ == "TopologySiTBlockFlashVarlen" and layer.with_cross_attn
+            and layer.num_heads == 12 and layer.head_dim == 64 and layer._n_adaln_chunks == 7
+            and hasattr(mx.fast, "metal_kernel")
+            and all(type(norm).__name__ == "RMSNorm" and norm.eps == 1e-5 and norm.weight is not None
+                    and norm.weight.shape == (64,) and norm.weight.dtype == torch.float32
+                    for norm in (layer.norm_q, layer.norm_k, layer.norm_q_ca, layer.norm_k_ca)))
+
+
 def _matches_mlp(layers, approximate):
     return (isinstance(layers, nn.Sequential) and len(layers) == 3
             and isinstance(layers[0], nn.Linear) and isinstance(layers[2], nn.Linear)
@@ -282,7 +448,8 @@ def prepare_model(model):
     vertex = type(model).__name__ == "VertexSLatFlowModel"
     if not vertex and type(model).__name__ != "TopologySiTFlow":
         return
-    for block in model.blocks:
+    cache = None if vertex else TopologyKVCache()
+    for index, block in enumerate(model.blocks):
         parent = block.mlp if vertex else block
         layers = parent.mlp
         if _matches_mlp(layers, "tanh"):
@@ -293,6 +460,8 @@ def prepare_model(model):
                 block.self_attn = VertexAttention(own)
             if cross.attn_mode == "full" and not cross.qk_rms_norm:
                 block.cross_attn = VertexAttention(cross)
+        elif _matches_topology_block(block) and type(model.rope).__name__ == "RotaryPositionPhasesEmbedder":
+            model.blocks[index] = TopologyBlock(block, model.rope.apply_rotary_embedding, cache)
 
 
 def conv3d(module, value):

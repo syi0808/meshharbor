@@ -69,6 +69,69 @@ def vertex_heads_fixture():
     return kernels.VertexAttention(layer).eval(), source
 
 
+class RMSNorm(nn.Module):
+    eps = 1e-5
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(64))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+class RotaryPositionPhasesEmbedder:
+    @staticmethod
+    def apply_rotary_embedding(x, phases):
+        pairs = torch.view_as_complex(x.unflatten(-1, (32, 2)))
+        return torch.view_as_real(pairs * phases[:, None]).flatten(-2)
+
+
+class TopologySiTBlockFlashVarlen(nn.Module):
+    """Unpadded reference: return to Torch after each MLX linear and SDPA."""
+    num_heads, head_dim, _n_adaln_chunks = 12, 64, 7
+    with_cross_attn = True
+
+    def __init__(self):
+        super().__init__()
+        self.norm1, self.norm_ca, self.norm2 = [nn.LayerNorm(768, elementwise_affine=False) for _ in range(3)]
+        self.norm_q, self.norm_k, self.norm_q_ca, self.norm_k_ca = [RMSNorm() for _ in range(4)]
+        self.qkv, self.kv_ca = nn.Linear(768, 2304), nn.Linear(768, 1536)
+        self.q_ca, self.proj_out, self.proj_ca_out = [nn.Linear(768, 768) for _ in range(3)]
+        self.adaLN_modulation = nn.Linear(768, 7 * 768)
+        self.mlp = nn.Sequential(nn.Linear(768, 64), nn.GELU(approximate="tanh"), nn.Linear(64, 768))
+
+    def forward(self, x, c, padding, phases, context, valid):
+        def attend(q, k, v, mask):
+            out = kernels.attention(q, k, v, attn_mask=mask[:, None, None])
+            return out.transpose(1, 2).reshape_as(x)
+
+        rotate = RotaryPositionPhasesEmbedder.apply_rotary_embedding
+        a, b, g, cross, d, e, f = self.adaLN_modulation(c).chunk(7, dim=1)
+        h = self.norm1(x) * (1 + b[:, None]) + a[:, None]
+        q, k, v = self.qkv(h).view(1, -1, 3, 12, 64).permute(2, 0, 3, 1, 4)
+        q, k = rotate(self.norm_q(q), phases), rotate(self.norm_k(k), phases)
+        x = x + g[:, None] * self.proj_out(attend(q, k, v, ~padding))
+        q = self.q_ca(self.norm_ca(x)).view(1, -1, 12, 64).transpose(1, 2)
+        k, v = self.kv_ca(context).view(1, -1, 2, 12, 64).permute(2, 0, 3, 1, 4)
+        y = attend(self.norm_q_ca(q), self.norm_k_ca(k), v, valid)
+        x = x + cross[:, None] * self.proj_ca_out(y)
+        return x + f[:, None] * self.mlp(self.norm2(x) * (1 + e[:, None]) + d[:, None])
+
+
+def topology_fixture():
+    class TopologySiTFlow:
+        rope = RotaryPositionPhasesEmbedder()
+
+    flow = TopologySiTFlow()
+    flow.blocks = [TopologySiTBlockFlashVarlen()]
+    kernels.prepare_model(flow)
+    angles = torch.randn(1, 173, 32)
+    args = [torch.randn(1, 173, 768), torch.randn(1, 768), torch.zeros(1, 173, dtype=torch.bool),
+            torch.polar(torch.ones_like(angles), angles), torch.randn(1, 37, 768), torch.ones(1, 37, dtype=torch.bool)]
+    return flow.blocks[0].eval(), args
+
+
 @unittest.skipUnless(mx.metal.is_available(), "requires Apple Silicon and Metal")
 class MlxKernels(unittest.TestCase):
     def setUp(self):
@@ -210,6 +273,80 @@ class MlxKernels(unittest.TestCase):
             source.shape = (2, 64)
             source.layout = [slice(0, 86), slice(86, 173)]
             self.assertIs(broadcast(source, shift.expand(2, -1)), original.return_value)
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_block_preserves_host_rounding_and_refreshes_conditioning(self):
+        block, args = topology_fixture()
+        self.assertIsInstance(block, kernels.TopologyBlock)
+        layer = block.layer
+        for step in range(4):
+            args[0].normal_()
+            args[1].normal_()
+            args[3] = args[3].roll(1, dims=1)
+            if step == 1:
+                args[4] = args[4].clone()
+            if step == 2:
+                args[4][0, 0].neg_()
+            expected = layer(*args)
+            with patch.object(layer.kv_ca, "forward", wraps=layer.kv_ca.forward) as kv:
+                actual = block(*args)
+                self.assertEqual(kv.call_count, [1, 0, 1, 0][step])
+            self.assertTrue(block._heads_verified)
+            self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+
+    @torch.no_grad()
+    def test_topology_cache_is_per_layer_and_invalidates_all_entries(self):
+        cache = kernels.TopologyKVCache()
+        layers = [nn.Module(), nn.Module()]
+        for layer in layers:
+            layer.kv_ca = nn.Linear(768, 1536)
+            layer.norm_k_ca = RMSNorm()
+        context = torch.zeros(1, 17, 768)
+        a, b = [cache.keys_values(layer, context) for layer in layers]
+        self.assertIsNot(a, b)
+        self.assertIs(cache.keys_values(layers[0], context.clone()), a)
+        context[0, 0, 0] = -0.0
+        self.assertIsNot(cache.keys_values(layers[0], context), a)
+        self.assertIsNot(cache.keys_values(layers[1], context), b)
+        shorter = cache.keys_values(layers[1], context[:, :5])
+        self.assertEqual(shorter[0].shape, (1, 12, 5, 64))
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_topology_block_falls_back_if_either_head_check_fails(self):
+        fused = kernels._metal_topology_heads
+        for fail_self in (True, False):
+            block, args = topology_fixture()
+
+            def faulty(packed, norms, phases):
+                if fail_self:
+                    raise RuntimeError("kernel unavailable")
+                if phases is None:
+                    return (mx.zeros((1, 12, 173, 64), mx.float16),)
+                return fused(packed, norms, phases)
+
+            expected = block.layer(*args)
+            with patch.object(kernels, "_metal_topology_heads", side_effect=faulty) as heads:
+                self.assertTrue(torch.equal(block(*args), expected))
+                self.assertFalse(block._heads_verified)
+                self.assertTrue(torch.equal(block(*args), expected))
+                self.assertEqual(heads.call_count, 1 if fail_self else 2)
+
+    def test_topology_block_delegates_unreviewed_layouts_and_masks(self):
+        block, args = topology_fixture()
+        with patch.object(block.layer, "forward") as original:
+            self.assertIs(block(*args), original.return_value)  # gradients enabled
+            with torch.no_grad():
+                for index, value in ((0, args[0].half()), (0, args[0].expand(2, -1, -1)),
+                                     (2, ~args[2]), (3, args[3][..., :-1]), (4, None), (5, ~args[5])):
+                    changed = args.copy()
+                    changed[index] = value
+                    self.assertIs(block(*changed), original.return_value)
+                self.assertIs(block.train()(*args), original.return_value)
+        self.assertIsNone(block._heads_verified)
+        block.layer.norm_q.eps = 1e-6
+        self.assertFalse(kernels._matches_topology_block(block.layer))
 
     @torch.no_grad()
     @patch.object(nn.Linear, "forward", kernels.linear)
