@@ -4,6 +4,7 @@
 //! `runtime.rs`; inference itself remains offline and never authenticates.
 
 mod metrics;
+mod mlx;
 
 use std::{
     collections::BTreeMap,
@@ -453,13 +454,15 @@ fn patch_mlx_inference(source: &str) -> CoreResult<String> {
         ));
     }
     let helpers = include_str!("pixal3d_mlx_input.py");
-    Ok(source
-        .replace(GENERATE, &format!("{helpers}\n{GENERATE}"))
-        .replace(
-            PREPARE,
-            "    cond_image = _meshharbor_conditioning_image(args.image, args.output)",
-        )
-        .replace(LOOP, CHECK))
+    mlx::patch_flows(
+        source
+            .replace(GENERATE, &format!("{helpers}\n{GENERATE}"))
+            .replace(
+                PREPARE,
+                "    cond_image = _meshharbor_conditioning_image(args.image, args.output)",
+            )
+            .replace(LOOP, CHECK),
+    )
 }
 
 fn patch_mlx_postprocess(source: &str) -> CoreResult<String> {
