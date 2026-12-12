@@ -210,6 +210,17 @@ pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreRes
             .and_then(Value::as_f64)
             .unwrap_or_else(|| default_number(backend_id, id))
     };
+    if backend_id == "pixal3d-mlx" {
+        // Match the runtime: decimal GB, binary MiB, plus its fixed allocator cache.
+        let reserved = (value("model_cache_gb") * 1e9) as u64
+            + (value("feature_cache_mb") * 1048576.0) as u64
+            + 128 * 1024 * 1024;
+        if (value("memory_budget_gb") * 1e9) as u64 <= reserved {
+            return Err(CoreError::InvalidInput(format!(
+                "memory_budget_gb must exceed the MLX cache reservations ({reserved} bytes)."
+            )));
+        }
+    }
     for stage in ["structure", "shape", "texture"] {
         if value(&format!("{stage}_guidance_start")) > value(&format!("{stage}_guidance_end")) {
             return Err(CoreError::InvalidInput(format!(

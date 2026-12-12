@@ -580,7 +580,10 @@ impl Pixal3dCudaRuntimeManager {
             return Err(CoreError::OperationUnavailable("Install the optional Pixal3D multiview weights before generating from posed views.".into()));
         }
         let python = self.python_path();
-        self.verify_cuda_environment(&python, execution)?;
+        self.verify_cuda_environment(
+            &python,
+            execution.with_timeout(std::time::Duration::from_secs(300)),
+        )?;
         std::fs::create_dir_all(output_dir)?;
         let snapshot = self
             .hf_home()

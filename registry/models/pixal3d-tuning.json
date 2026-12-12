@@ -27,7 +27,7 @@
     {"id":"ss_precision","label":"Structure precision","section":"Performance","kind":"choice","values":["float32","mixed"],"default":"float32"}
   ],
   "pixal3d-cuda": [
-    {"id":"fov_degrees","label":"Camera field of view (°)","section":"Camera","kind":"number","min":1,"max":179,"default":49.13,"single_view_only":true},
+    {"id":"fov_degrees","label":"Camera field of view (°)","section":"Camera","kind":"number","min":1,"max":150,"default":49.13,"single_view_only":true},
     {"id":"attention_queries","label":"Attention query chunk","section":"Performance","kind":"integer","min":1,"max":16384,"default":256},
     {"id":"ffn_rows","label":"Feed-forward chunk rows","section":"Performance","kind":"integer","min":1,"max":65536,"default":1024},
     {"id":"sparse_rows","label":"Sparse processing chunk rows","section":"Performance","kind":"integer","min":1,"max":65536,"default":4096},

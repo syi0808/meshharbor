@@ -244,7 +244,8 @@ impl Store {
     }
 
     pub fn open(root: impl AsRef<Path>) -> CoreResult<Self> {
-        let root = root.as_ref().to_path_buf();
+        // Workers change their cwd. Resolve relative roots once, without following venv symlinks.
+        let root = std::path::absolute(root)?;
         let artifact_root = root.join("artifacts");
         let staging_root = root.join("staging");
         fs::create_dir_all(&artifact_root)?;
