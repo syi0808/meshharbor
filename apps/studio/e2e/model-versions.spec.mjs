@@ -277,3 +277,65 @@ test('animated GLBs stay exportable but cannot start static mesh edits', async (
   ]);
   expect(await readFile(await download.path())).toEqual(buffer);
 });
+
+async function openPanels(page, name) {
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb() });
+  await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle(name)).toBeVisible();
+}
+
+test('a missing result unlocks the workspace and View result retries without another edit', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await openPanels(page, 'panels.glb');
+  let missing = true;
+  let reads = 0;
+  let edits = 0;
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith('/cleanup')) edits++;
+  });
+  await page.route('**/api/v1/assets/asset_*', route => {
+    reads++;
+    return missing ? route.fulfill({ status: 404, json: { error: 'Missing model' } }) : route.continue();
+  });
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await page.getByRole('button', { name: 'Run Cleanup' }).click();
+  await expect(page.getByText(/Job complete, but the model could not be opened/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Manage library' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Run Cleanup' })).toBeEnabled();
+  await page.waitForResponse('**/api/v1/jobs?limit=20&include_active=true');
+  expect(reads).toBe(1);
+  missing = false;
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('button', { name: 'View result' }).click();
+  await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle('panels-cleaned.glb')).toBeVisible();
+  expect(reads).toBe(2);
+  expect(edits).toBe(1);
+});
+
+test('a transient result read cannot override a later model selection', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await openPanels(page, 'other.glb');
+  await openPanels(page, 'panels.glb');
+  const release = Promise.withResolvers();
+  let reads = 0;
+  await page.route('**/api/v1/assets/asset_*', async route => {
+    if (++reads === 1) return route.fulfill({ status: 503, json: { error: 'Try later' } });
+    await release.promise;
+    return route.continue();
+  });
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await page.getByRole('button', { name: 'Run Cleanup' }).click();
+  await expect.poll(() => reads).toBe(2);
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  await page.getByRole('complementary', { name: 'Inventory' }).getByRole('button', { name: /^other\.glb/ }).click();
+  await expect(selected.getByTitle('other.glb')).toBeVisible();
+  const result = page.waitForResponse('**/api/v1/assets/asset_*');
+  release.resolve();
+  await (await result).finished();
+  await page.waitForResponse('**/api/v1/jobs?limit=20&include_active=true');
+  await expect(selected.getByTitle('other.glb')).toBeVisible();
+  expect(reads).toBe(2);
+});

@@ -147,10 +147,10 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
         }
         if (saved.id === pendingSelectionRef.current?.id || assetFiltersRef.current.kind !== 'mesh') continue;
         observedJobResults.current.add(saved.id);
-        void api.derivedAsset(assetId).then(asset => {
-          if (asset.id !== assetId) return;
-          onAsset(asset);
-        }).catch(() => { observedJobResults.current.delete(saved.id); });
+        void api.jobResultAsset(assetId).then(onAsset).catch(() => {
+          // Leave the saved record available in Jobs for manual recovery.
+          // Do not restart failed reads on every feed refresh.
+        });
       }
       return true;
     }).catch(cause => {

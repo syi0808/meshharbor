@@ -852,3 +852,27 @@ test('download recovery remains available after a successful cloud job', () => {
   assert.equal(canRecoverCloudJob({ ...job, state: 'running' }), false);
   assert.equal(canRecoverCloudJob({ ...job, parameters: { provider: 'meshy' } }), false);
 });
+
+test('completed results retry only transient reads and stop after three attempts', async () => {
+  const api = new MeshHarborApi();
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  let status = 404;
+  globalThis.fetch = async (path, init) => {
+    requests.push([path, init.method ?? 'GET']);
+    return Response.json({ error: 'Result unavailable.' }, { status });
+  };
+  try {
+    await assert.rejects(api.jobResultAsset('output'), /Result unavailable/);
+    assert.equal(requests.length, 1);
+    status = 503;
+    await assert.rejects(api.jobResultAsset('output'), /Result unavailable/);
+    assert.equal(requests.length, 4);
+    for (const request of requests) assert.deepEqual(request, ['/api/v1/assets/output', 'GET']);
+    globalThis.fetch = async () => Response.json({ id: 'other' });
+    await assert.rejects(api.jobResultAsset('output'), /did not match/);
+    await assert.rejects(api.jobResultAsset('output', AbortSignal.abort()), { name: 'AbortError' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
