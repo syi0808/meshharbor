@@ -27,6 +27,8 @@ For Mesh to Mesh, the MLX worker builds the 64³ conditioning grid by intersecti
 
 The coordinate checks use the [pinned o-voxel intersection routine](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/o-voxel/src/convert/flexible_dual_grid.cpp) as a reference. On the upstream Crocodile and Spaceman meshes at 64³, the sorted coordinates matched the reference (8,358 and 9,625 active cells respectively). This is not a guarantee of parity for all floating-point grid ties or for the rest of the CUDA pipeline.
 
+The CPU conditioning renderer batches up to 65,536 candidate pixel centers at a time instead of creating a separate grid for each triangle. The nearest face wins, with input order breaking depth ties. The 518×518 RGB views for Crocodile, Spaceman, and Dragon matched the previous MLX renderer byte for byte. This checks the batching change, not visual parity with the [upstream Open3D renderer](https://github.com/LoHhhha/LATO.2/blob/650b48fb1257c83ec1358f0c9f1d95d5cb9c7468/dataset/mesh_render.py); MLX still uses flat shading.
+
 To run the Metal operator checks without loading model weights, use the LATO.2 MLX interpreter from the repository root: `python -B -m unittest discover -s crates/core/src/lato2_mlx -p 'test_*.py'`.
 
 ## Mesh To Mesh
