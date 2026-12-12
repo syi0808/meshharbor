@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -17,6 +18,7 @@ class SparseInput:
         self.feats = features
         self.coords = coords
         self.shape = (1, features.shape[-1])
+        self.layout = [slice(0, len(features))]
         self.cache = {}
 
     def replace(self, features):
@@ -69,12 +71,40 @@ def vertex_heads_fixture():
     return kernels.VertexAttention(layer).eval(), source
 
 
-def vertex_flow_fixture():
+class LayerNorm32(nn.LayerNorm):
+    pass
+
+
+class ModulatedSparseTransformerCrossBlock(nn.Module):
+    """Single-mesh reference using the separate Torch residual updates."""
+    share_mod = use_checkpoint = False
+
+    def __init__(self, own, cross):
+        super().__init__()
+        self.self_attn, self.cross_attn = own, cross
+        self.norm1 = LayerNorm32(768, elementwise_affine=False, eps=1e-6)
+        self.norm2 = LayerNorm32(768, eps=1e-6)
+        self.norm3 = LayerNorm32(768, elementwise_affine=False, eps=1e-6)
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(768, 6 * 768))
+        self.mlp = nn.Module()
+        self.mlp.mlp = nn.Sequential(nn.Linear(768, 64), nn.GELU(approximate="tanh"), nn.Linear(64, 768))
+
+    def forward(self, source, mod, context):
+        shift, scale, gate, shift2, scale2, gate2 = self.adaLN_modulation(mod).chunk(6, dim=1)
+        x = source.feats
+        h = self.norm1(x) * (1 + scale) + shift
+        x = x + self.self_attn(source.replace(h)).feats * gate
+        x = x + self.cross_attn(source.replace(self.norm2(x)), context).feats
+        h = self.norm3(x) * (1 + scale2) + shift2
+        return source.replace(x + self.mlp.mlp(h) * gate2)
+
+
+def vertex_flow_fixture(*, full_blocks=False):
     class VertexSLatFlowModel:
         pass
 
     model = VertexSLatFlowModel()
-    model.blocks = []
+    model.blocks = nn.ModuleList() if full_blocks else []
     for _ in range(2):
         attention, source = vertex_heads_fixture()
         own = attention.layer
@@ -84,9 +114,16 @@ def vertex_flow_fixture():
         cross = nn.Module()
         cross.attn_mode, cross.qk_rms_norm = "full", False
         cross.num_heads, cross.channels = 12, 768
-        cross.to_q, cross.to_kv, cross.to_out = nn.Linear(768, 768), nn.Linear(64, 1536), nn.Linear(768, 768)
-        model.blocks.append(SimpleNamespace(self_attn=own, cross_attn=cross, mlp=SimpleNamespace(mlp=None)))
+        cross.to_q = nn.Linear(768, 768)
+        cross.to_kv = nn.Linear(1024 if full_blocks else 64, 1536)
+        cross.to_out = nn.Linear(768, 768)
+        if full_blocks:
+            model.blocks.append(ModulatedSparseTransformerCrossBlock(own, cross))
+        else:
+            model.blocks.append(SimpleNamespace(self_attn=own, cross_attn=cross, mlp=SimpleNamespace(mlp=None)))
     kernels.prepare_model(model)
+    if full_blocks:
+        return model.blocks[0].eval(), source
     return model.blocks, source
 
 
@@ -481,6 +518,91 @@ class MlxKernels(unittest.TestCase):
                 for a, b in zip(first, second, strict=True):
                     self.assertTrue(mx.array_equal(a, b).item())
                     self.assertTrue(mx.any(a != 0).item())
+
+    @torch.no_grad()
+    def test_vertex_norm_matches_host_affine_and_modulation_bits(self):
+        weight, bias = torch.randn(768), torch.randn(768)
+        for x in (torch.ones(1, 768), torch.randn(173, 768), torch.randn(257, 768) * 1e-5,
+                  torch.randn(35, 768) + 100):
+            for learned in (False, True):
+                if learned:
+                    expected = F.layer_norm(x, (768,), weight, bias, eps=1e-6)
+                else:
+                    expected = F.layer_norm(x, (768,), eps=1e-6) * weight + bias
+                inputs = [kernels.array(t, mx.float32) for t in (x, weight, bias)]
+                actual = kernels._vertex_norm(*inputs)
+                self.assertEqual(actual.dtype, mx.float16)
+                self.assertTrue(mx.array_equal(actual.view(mx.uint16), kernels.array(expected).view(mx.uint16)).item())
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_vertex_stack_matches_separate_blocks_with_one_warm_readback(self):
+        stack, source = vertex_flow_fixture(full_blocks=True)
+        self.assertIsInstance(stack, kernels.VertexFlowStack)
+        reference = deepcopy(stack.blocks)
+        mod, context = torch.randn(1, 768), torch.randn(1, 37, 1024)
+        for step in range(2):
+            if step:
+                mod.normal_()
+                source.feats.normal_()
+                source.coords[0, 1] += 1
+                context[0, 0].neg_()
+            for branch in (context, torch.zeros_like(context)):
+                expected = source
+                for block in reference:
+                    expected = block(expected, mod, branch)
+                with patch.object(kernels, "tensor", wraps=kernels.tensor) as readback:
+                    actual = stack(source, mod, branch)
+                    if step:
+                        readback.assert_called_once()
+                self.assertTrue(stack._verified)
+                self.assertIs(actual.coords, source.coords)
+                self.assertTrue(torch.equal(actual.feats.view(torch.int32), expected.feats.view(torch.int32)))
+                actual.feats.zero_()
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_vertex_stack_disables_failed_or_inexact_transforms(self):
+        for fail in (True, False):
+            stack, source = vertex_flow_fixture(full_blocks=True)
+            mod, context = torch.randn(1, 768), torch.randn(1, 37, 1024)
+            expected = source
+            for block in stack.blocks:
+                expected = block(expected, mod, context)
+            with patch.object(kernels, "_vertex_norm") as norm, patch.object(kernels, "_vertex_block") as fused:
+                if fail:
+                    norm.side_effect = RuntimeError("kernel unavailable")
+                else:
+                    norm.return_value = mx.zeros(source.feats.shape, mx.float16)
+                for _ in range(2):
+                    actual = stack(source, mod, context)
+                    self.assertIs(stack._verified, False)
+                    self.assertTrue(torch.equal(actual.feats.view(torch.int32), expected.feats.view(torch.int32)))
+                self.assertEqual(norm.call_count, 1 if fail else 2)
+                fused.assert_not_called()
+
+    def test_vertex_stack_rejects_other_layouts_and_non_inference_calls(self):
+        stack, source = vertex_flow_fixture(full_blocks=True)
+        first, second = stack.blocks
+        for obj, name, value in ((first, "share_mod", True), (first.norm1, "eps", 1e-5),
+                                 (first.norm2, "bias", None), (first.adaLN_modulation[0], "inplace", True)):
+            with patch.object(obj, name, value):
+                self.assertFalse(kernels._matches_vertex_block(first))
+        mod, context = torch.randn(1, 768), torch.randn(1, 37, 1024)
+        with (patch.object(first, "forward", return_value=source) as one,
+              patch.object(second, "forward", return_value=source) as two,
+              patch.object(kernels, "_verify_vertex_transforms") as probe):
+            stack(source, mod, context)  # gradients enabled
+            with torch.no_grad():
+                stack.train()(source, mod, context)
+                stack.eval()(source, mod.half(), context)
+                stack(source, mod, context[:, :0])
+                stack(source, mod, context.expand(2, -1, -1))
+                source.layout = [slice(0, len(source.feats) - 1)]
+                stack(source, mod, context)
+            probe.assert_not_called()
+            self.assertEqual(one.call_count, 6)
+            self.assertEqual(two.call_count, 6)
 
     @torch.no_grad()
     def test_guidance_reuses_only_the_first_self_attention_and_returns_fresh_storage(self):
