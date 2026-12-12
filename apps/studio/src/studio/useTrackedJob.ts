@@ -1,0 +1,153 @@
+import { useCallback, useEffect, type RefObject } from 'react';
+import { cancelJobNotice, isActiveJob, jobPollRetryDelay, type MeshHarborApi } from './api';
+import { formatSize } from './inventory';
+import { notify } from './notify';
+import type { Job } from './types';
+
+type TrackedJobOptions = {
+  api: MeshHarborApi;
+  job: Job | null;
+  jobRef: RefObject<Job | null>;
+  recentJobs: Job[];
+  setJob: (next: Job) => void;
+  setReportJob: (next: Job | null) => void;
+  refreshRuntime: () => Promise<void>;
+  refreshOperations: () => Promise<void>;
+  operationLabel: (operation: string) => string;
+};
+
+// The detail endpoint is the low-latency path, not the sole authority.
+// setJob advances jobRef synchronously, so only the first terminal update
+// can notify, unlock tools and trigger the result-selection effect.
+export function useTrackedJob({
+  api, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations, operationLabel,
+}: TrackedJobOptions) {
+  const applyUpdate = useCallback((latest: Job) => {
+    const current = jobRef.current;
+    if (!isActiveJob(current) || current.id !== latest.id) return;
+    if (isActiveJob(latest)) {
+      if (current.state === 'cancelling' && latest.state !== 'cancelling') return;
+      if (latest.state === 'running' && current.state === 'queued') {
+        notify('info', `${operationLabel(latest.operation)} started.`);
+      }
+      setJob(latest);
+      return;
+    }
+    setJob(latest);
+    if (latest.operation.startsWith('runtime.')) {
+      void refreshRuntime();
+      void refreshOperations();
+      if (latest.state === 'succeeded') setReportJob(null);
+    }
+    announceCompletion(latest, operationLabel);
+  }, [jobRef, operationLabel, refreshOperations, refreshRuntime, setJob, setReportJob]);
+
+  useEffect(() => {
+    if (!isActiveJob(job)) return;
+    const saved = recentJobs.find(record => record.id === job.id);
+    if (saved && !isActiveJob(saved)) applyUpdate(saved);
+  }, [applyUpdate, job, recentJobs]);
+
+  const activeId = isActiveJob(job) ? job.id : null;
+  useEffect(() => {
+    if (!activeId) return;
+    let stopped = false;
+    let timer = 0;
+    let consecutiveFailures = 0;
+    const current = () => !stopped && isActiveJob(jobRef.current) && jobRef.current.id === activeId;
+    const poll = async () => {
+      if (!current()) return;
+      let delay = 700;
+      try {
+        const latest = await api.job(activeId);
+        if (!current()) return;
+        consecutiveFailures = 0;
+        applyUpdate(latest);
+      } catch (cause) {
+        if (!current()) return;
+        delay = jobPollRetryDelay(++consecutiveFailures);
+        if (consecutiveFailures === 1) {
+          notify('warning', 'Job status unavailable. Retrying…', cause instanceof Error ? cause.message : undefined);
+        }
+      }
+      if (current()) timer = window.setTimeout(poll, delay);
+    };
+    timer = window.setTimeout(poll, 300);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeId, api, applyUpdate, jobRef]);
+}
+
+function announceCompletion(latest: Job, operationLabel: (operation: string) => string) {
+  if (latest.state === 'succeeded') {
+    if (latest.operation.startsWith('runtime.')) {
+      notify('success', latest.operation === 'runtime.models.install'
+        ? (latest.parameters?.backend_id?.startsWith('geosam2-')
+          ? 'GeoSAM2 backend and weights installed for the command-line prototype.'
+          : 'Model installed and ready for offline generation.')
+        : latest.operation === 'runtime.environment.setup'
+        ? 'Shared environment is ready. Sign in to Hugging Face in Connections to install models.'
+        : latest.operation === 'runtime.pixal3d.setup'
+        ? 'The isolated Python environment is ready. Connect Hugging Face in Settings before downloading model files.'
+        : latest.operation === 'runtime.pixal3d.install_models'
+          ? 'Pinned model files are ready. MeshHarbor completed the one-time NAF conversion in an isolated tool environment.'
+          : latest.operation === 'runtime.pixal3d.cuda_setup'
+            ? 'The isolated CUDA environment and GPU preflight are ready. Connect Hugging Face in Settings before downloading model files.'
+            : latest.operation === 'runtime.pixal3d.cuda_install_multiview'
+              ? 'Pixal3D multiview weights are ready.'
+            : latest.operation === 'runtime.pixal3d.cuda_install_models'
+              ? 'Pinned CUDA model files are ready. Generation can now run offline on this NVIDIA host.'
+              : 'The NAF checkpoint is converted and the Pixal3D runtime is ready.');
+      return;
+    }
+    const resultReport = latest.result?.report ?? {};
+    if (latest.operation === 'mesh.cleanup') {
+      const removed = Math.max(
+        0,
+        Number(resultReport.triangles_before ?? 0) - Number(resultReport.triangles_after ?? 0),
+      );
+      const simplified = Number(resultReport.simplified_triangles_removed ?? 0);
+      notify('success', removed > 0
+        ? `Cleanup complete. Removed ${removed.toLocaleString()} triangles (${simplified.toLocaleString()} by simplification).`
+        : 'Cleanup complete. No removable triangles were found.');
+    } else if (latest.operation === 'mesh.voxel_remesh') {
+      notify('success', 'Voxel Remesh complete. The new version contains geometry only.');
+    } else if (latest.operation === 'render.optimize') {
+      const before = Number(resultReport.vertex_cache_misses_before ?? 0);
+      const after = Number(resultReport.vertex_cache_misses_after ?? 0);
+      notify('success', `Render optimization complete. Estimated vertex-cache misses: ${before.toLocaleString()} → ${after.toLocaleString()}.`);
+    } else if (latest.operation === 'mesh.compress') {
+      const saved = Number(resultReport.bytes_saved ?? 0);
+      notify('success', `Compression complete. Saved ${formatSize(saved)}. The exported GLB requires KHR_meshopt_compression support.`);
+    } else if (latest.operation === 'mesh.retopology') {
+      const projection = resultReport.appearance_projection;
+      const coverage = projection && typeof projection === 'object'
+        ? Number((projection as Record<string, unknown>).projection_coverage)
+        : Number.NaN;
+      const projectionNotice = Number.isFinite(coverage)
+        ? ` Supported base-color and metallic-roughness maps passed ${(coverage * 100).toFixed(1)}% projection coverage in the preview.`
+        : ' No appearance maps were projected.';
+      notify('success', `Experimental retopology complete.${projectionNotice}`);
+    } else if (latest.operation === 'uv.unwrap') {
+      const width = Number(resultReport.atlas_width ?? 0);
+      const height = Number(resultReport.atlas_height ?? 0);
+      const size = width && height ? ` at ${width}×${height}px` : '';
+      notify('success', `Atlas UV unwrap and same-mesh texture rebake complete${size}.`);
+    } else if (latest.operation === 'mesh.simplify') {
+      notify('success', 'Mesh simplification complete. Your original file is unchanged.');
+    } else {
+      notify('success', `${operationLabel(latest.operation)} complete.`);
+    }
+    return;
+  }
+  if (latest.state === 'failed') {
+    notify('error', `${operationLabel(latest.operation)} failed.`, latest.error?.message);
+    return;
+  }
+  if (latest.state === 'cancelled') {
+    notify('success', cancelJobNotice(latest));
+    return;
+  }
+}

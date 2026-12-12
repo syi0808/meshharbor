@@ -63,6 +63,8 @@ Use the registry components and their existing variants and sizes. Use utilities
 
 Drag an image from the Inventory onto the single reference or a specific multiview slot to reuse it without uploading again. On touch devices, select the image and use **Use as reference**. The **Original** and **Result** tabs switch the preview; **Export GLB** is below it.
 
+Models opened from Jobs while in Trash are preview/export only. Use **Inventory → Manage library → Restore** to allow editing and restoring versions again. A finished job in the Jobs list also unlocks the workbench if the individual status endpoint is unavailable.
+
 Use **Stop job** in Jobs to cancel queued or running jobs. A running mesh job stops at its next safe checkpoint; a running generation or managed runtime command stops its worker. Once saving starts, the asset cannot be cancelled. Runtime caches and partial downloads stay available for retries.
 
 ## Local development
@@ -90,7 +92,7 @@ The marker is not a secret or local-process authentication: another process runn
 
 Settings has its own URLs and keeps the workbench selection and preview intact. Use **Workbench** to return. Sections appear in a side navigation on desktop and across the top on narrow screens.
 
-- At service startup, MeshHarbor detects compatible uv and Python 3.10/3.12 once and links them into its own downloads directory. It does not download anything at startup. Use **Environment → Set up environment** to download only the missing tools and prepare private Hugging Face account tools. Model cards stay disabled until the shared environment is ready.
+- At service startup, the library and CPU tools are available while MeshHarbor checks the environment in the background. Settings shows the pending check until it finishes. MeshHarbor detects compatible uv and Python 3.10/3.12 once and links them into its own downloads directory. It does not download anything at startup. Use **Environment → Set up environment** to download only the missing tools and prepare private Hugging Face account tools. Model cards stay disabled until the shared environment is ready.
 - **Models → 3D Generation** lists generation models, supported inputs, and Apple MLX and NVIDIA CUDA profiles. **Install model** installs the backend and weights in one job after confirmation, including NAF conversion for Pixal3D MLX. The extra CUDA multiview weights remain optional.
 - **Models → Repart** lists GeoSAM2 for guided mesh separation. **Install model** installs the selected backend and its shared 616 MB checkpoint in one job, reusing existing verified files. These installs are for the [command-line prototype](../../runtimes/geosam2/README.md); Studio cannot run Repart yet.
 - Both model sections show **Recent logs** for supported backends with job history and can copy full downloaded **Model file locations**, one per line. **Delete model files** removes managed weights (and their private download caches, where applicable) without deleting the environment, credentials, shared Hugging Face cache, or Studio assets.

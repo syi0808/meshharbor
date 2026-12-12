@@ -94,14 +94,15 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
   const connectionId = section === 'connections' && (backendId === 'pixal3d-mlx' || backendId === 'pixal3d-cuda')
     ? backendId : platformId;
   const connectionBackend = runtime?.model_backends.find(backend => backend.id === connectionId);
-  const environmentReady = runtime?.environment?.ready === true;
+  const detecting = runtime?.environment?.detecting === true;
+  const environmentReady = !detecting && runtime?.environment?.ready === true;
   const cloudConnections = Array.from(new Map((runtime?.cloud_models ?? []).map(model => [model.provider, model])).values());
   const browserBackend = browserLogin?.backend;
   const browserSessionId = browserLogin?.session.id;
   const browserActive = browserLogin && browserLoginIsActive(browserLogin.session);
   const disabled = pending || busy || Boolean(browserActive);
   useEffect(() => {
-    if ((section !== 'models' && section !== 'connections' && section !== 'environment') || connection !== 'connected' || disabled) return;
+    if (detecting || (section !== 'models' && section !== 'connections' && section !== 'environment') || connection !== 'connected' || disabled) return;
     let stopped = false;
     let timer = 0;
     async function poll() {
@@ -115,7 +116,7 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
     }
     timer = window.setTimeout(poll, 1000);
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [api, connection, disabled, section, onRuntimeChange]);
+  }, [api, connection, detecting, disabled, section, onRuntimeChange]);
   useEffect(() => {
     if (section === 'models' && backendId) {
       const cardHeading = document.getElementById(`runtime-${backendId}`);
@@ -327,7 +328,8 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
                   ? { ...model, connected: updated.connected } : model),
               })} />)}
           </section>}
-          {(section === 'models' || section === 'connections') && !environmentReady && <Alert className="justify-items-start gap-2">
+          {(section === 'models' || section === 'connections') && detecting && <p role="status">Checking local Python and uv tools…</p>}
+          {(section === 'models' || section === 'connections') && !detecting && !environmentReady && <Alert className="justify-items-start gap-2">
             <AlertTitle>{section === 'connections' ? 'Hugging Face needs the local environment' : 'Shared environment required'}</AlertTitle>
             <AlertDescription>Prepare or reuse the shared tools before connecting Hugging Face or installing models.</AlertDescription>
             <Button variant="outline" size="sm" onClick={() => onVisit('environment')}>Go to Environment</Button>
@@ -528,14 +530,15 @@ function EnvironmentSetup({ environment, disabled, onSetup, onConnections }: {
   return <Card>
     <CardHeader>
       <CardTitle className="text-base"><h2>Shared model tools</h2></CardTitle>
-      <CardAction><Badge variant="outline">{environment?.ready ? 'Ready' : 'Setup required'}</Badge></CardAction>
+      <CardAction><Badge variant="outline">{environment?.detecting ? 'Checking…' : environment?.ready ? 'Ready' : 'Setup required'}</Badge></CardAction>
       <CardDescription>{versions ? `Python ${versions}, uv, and the Hugging Face sign-in tool.`
         : 'Python, uv, and the Hugging Face sign-in tool.'}</CardDescription>
     </CardHeader>
     <CardContent className="grid justify-items-start gap-3">
       <p className="text-muted-foreground">These tools are shared across model installs. Each model still uses its own isolated dependencies.</p>
-      {!environment?.ready && found.length > 0 && <p className="text-muted-foreground">Detected: {found.join(', ')}</p>}
-      {environment?.ready ? <Button variant="outline" onClick={onConnections}>Go to Connections</Button>
+      {!environment?.detecting && !environment?.ready && found.length > 0 && <p className="text-muted-foreground">Detected: {found.join(', ')}</p>}
+      {environment?.detecting ? <p role="status">Checking local Python and uv tools…</p>
+        : environment?.ready ? <Button variant="outline" onClick={onConnections}>Go to Connections</Button>
         : <ModelInstallDialog label="Shared model tools" action="Set up environment"
           description="Reuses compatible Python and uv, installs missing tools, and prepares Hugging Face sign-in in MeshHarbor’s local data directory. It does not download model weights."
           consentLabel="I approve setting up the shared tools." disabled={disabled} onConfirm={onSetup} />}

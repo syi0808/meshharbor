@@ -847,3 +847,18 @@ test('settings deep links and confirmations manage one local profile at a time',
   await expect(storage.getByRole('button', { name: 'Install model' })).toBeDisabled();
   await expect(storage.getByRole('button', { name: 'Go to Connections' })).toBeVisible();
 });
+
+test('startup tool discovery is provisional and refreshes without a settings action', async ({ page, studioOrigin }) => {
+  let detecting = true;
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
+    platform: 'macos', model_backends: [], model_catalog: [], operations: [],
+    environment: { ...readyEnvironment, detecting, ready: false },
+  } }));
+  await page.goto(studioOrigin + '/settings/environment');
+  await expect(page.getByRole('status').filter({ hasText: 'Checking local Python and uv tools…' })).toBeVisible();
+  const setup = page.getByRole('button', { name: 'Set up environment' });
+  await expect(setup).toHaveCount(0);
+  detecting = false;
+  await expect(setup).toBeEnabled();
+  await expect(page.getByRole('status').filter({ hasText: 'Checking local Python and uv tools…' })).toHaveCount(0);
+});
