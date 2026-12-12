@@ -196,7 +196,7 @@ pub(super) fn append_index_accessor(
 
 // Static edits reject animations, skins and morph targets. Do not infer
 // ownership when an extension may reference accessors or raw buffer offsets.
-fn has_extensions(value: &Value) -> bool {
+pub(super) fn has_extensions(value: &Value) -> bool {
     match value {
         Value::Object(fields) => {
             fields.contains_key("extensions") || fields.values().any(has_extensions)

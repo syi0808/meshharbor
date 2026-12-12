@@ -188,6 +188,15 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
 // upload budget. Hosted providers can return 4K and 8K textures.
 fn check_texture(mime: &str, data: &[u8]) -> CoreResult<()> {
     const MAX_TEXELS: u64 = 8192 * 8192;
+    // Trimesh includes up to three alignment bytes in image bufferView
+    // lengths. Neither PNG IEND nor JPEG EOI ends with a space or zero.
+    let padding = data
+        .iter()
+        .rev()
+        .take(3)
+        .take_while(|&&b| matches!(b, 0 | b' '))
+        .count();
+    let data = &data[..data.len() - padding];
     match mime {
         "image/png" => super::validate_png(data, MAX_TEXELS),
         "image/jpeg" => super::validate_jpeg(data, MAX_TEXELS),
@@ -453,4 +462,13 @@ pub(crate) fn validate_generated_glb(bytes: &[u8]) -> CoreResult<AssetDescriptor
     }
     check_scene(doc, &surfaces)?;
     Ok(descriptor)
+}
+
+#[test]
+fn embedded_images_accept_alignment_padding_but_not_trailing_payloads() {
+    let mut data = super::test_png_with_dimensions(512, 512);
+    data.extend_from_slice(b"   ");
+    check_texture("image/png", &data).unwrap();
+    data.push(0);
+    assert!(check_texture("image/png", &data).is_err());
 }

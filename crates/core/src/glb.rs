@@ -3,9 +3,11 @@ use meshopt::{SimplifyOptions, SimplifyVertex, VertexDataAdapter};
 mod blender;
 mod generated;
 mod indices;
+mod mlx;
 pub use blender::{export_embedded_gltf, prepare_blender_glb};
 pub(crate) use generated::validate_generated_glb;
 use indices::{append_index_accessor, read_primitive_indices};
+pub(crate) use mlx::compact_mlx_output;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
