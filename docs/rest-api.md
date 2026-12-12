@@ -112,6 +112,8 @@ Mesh edits require a static, uncompressed GLB. Images and known compressed, anim
 
 Pixal3D MLX and CUDA reserve three additional seed values for later stages. The maximum seed is 2^64 − 4. The fixed single-image CUDA camera accepts 1–150 degrees; posed camera rules are separate. Pixal3D and external local generation workers have a two-hour per-command deadline (override with a positive integer `MESHHARBOR_GENERATION_TIMEOUT_SECS` on the engine). The two CUDA inference preflight commands each have a five-minute deadline. This does not change hosted polling or runtime installation.
 
+Generated GLBs must contain usable triangle geometry. The engine checks node references and the selected scene when present, rejects wholly degenerate dense triangle meshes, and checks embedded PNG/JPEG container structure (up to 8192² pixels per texture). This is not a full glTF validator. Importing user files has separate rules.
+
 When available, generated Pixal3D asset metadata includes `inference.stages_ms`, plus MLX peak bytes, step counts, cache counters and HR token count, or CUDA peak allocated and reserved bytes. These are worker measurements, not total machine usage. Stage names differ between backends. Raw reports are not retained. Use job timestamps to distinguish queue time from execution.
 
 Job submissions return `202 Accepted` with `state: "running"` and `started_at` set if the engine can start them immediately. One local slot handles mesh and runtime work and local generation; an independent single slot handles hosted generation and recovery. A slow remote task does not reserve local compute. Only work that waits for the engine slot starts in `queued`.

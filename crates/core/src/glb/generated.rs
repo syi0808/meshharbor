@@ -184,19 +184,44 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
     Ok(Accessor { count, max_index })
 }
 
+// Embedded textures share the GLB byte budget, not the smaller reference
+// upload budget. Hosted providers can return 4K and 8K textures.
+fn check_texture(mime: &str, data: &[u8]) -> CoreResult<()> {
+    const MAX_TEXELS: u64 = 8192 * 8192;
+    match mime {
+        "image/png" => super::validate_png(data, MAX_TEXELS),
+        "image/jpeg" => super::validate_jpeg(data, MAX_TEXELS),
+        // Preserve extension formats such as WebP, KTX2 and DDS.
+        _ => Ok(()),
+    }
+}
+
 fn check_materials(doc: &Value, views: &[View<'_>]) -> CoreResult<()> {
     let images = array(doc, "images");
     for image in images {
         match (image.get("uri"), image.get("bufferView")) {
             (Some(uri), None) => {
-                embedded_data(uri)?;
+                let data = embedded_data(uri)?;
+                let mime = uri
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("data:"))
+                    .and_then(|s| s.split_once(';'))
+                    .map(|(mime, _)| mime)
+                    .ok_or_else(|| invalid("image MIME type"))?;
+                check_texture(mime, &data)?;
+                if let Some(declared) = image.get("mimeType").and_then(Value::as_str)
+                    && declared != mime
+                {
+                    check_texture(declared, &data)?;
+                }
             }
             (None, Some(id))
                 if image["mimeType"]
                     .as_str()
                     .is_some_and(|t| t.starts_with("image/")) =>
             {
-                lookup(views, id, "image bufferView")?;
+                let view = lookup(views, id, "image bufferView")?;
+                check_texture(image["mimeType"].as_str().unwrap(), view.data)?;
             }
             _ => return Err(invalid("image resource")),
         }
@@ -237,6 +262,98 @@ fn check_materials(doc: &Value, views: &[View<'_>]) -> CoreResult<()> {
         }
     }
     Ok(())
+}
+
+// All dense ranges, strides, counts and vertex indices have already been
+// checked. Read directly from the views, without allocating per-vertex arrays.
+fn has_surface(
+    position: &Value,
+    indices: Option<&Value>,
+    count: usize,
+    views: &[View<'_>],
+) -> CoreResult<bool> {
+    // Sparse accessors can override the base geometry. Do not interpret the
+    // base alone as a degenerate mesh, or expand an untrusted sparse count.
+    if position.get("sparse").is_some() || indices.is_some_and(|a| a.get("sparse").is_some()) {
+        return Ok(true);
+    }
+    let component = number(&position["componentType"])?;
+    let width = component_size(component as u64)?;
+    let view = lookup(views, &position["bufferView"], "POSITION view")?;
+    let start = offset(position)?;
+    let stride = view.stride.unwrap_or(width * 3);
+    let vertex = |index: usize| {
+        std::array::from_fn(|axis| {
+            let i = start + index * stride + axis * width;
+            let bytes = &view.data[i..i + width];
+            match component {
+                5126 => f32::from_le_bytes(bytes.try_into().unwrap()),
+                5120 => (bytes[0] as i8) as f32,
+                5122 => i16::from_le_bytes(bytes.try_into().unwrap()) as f32,
+                _ => unsigned(bytes) as f32,
+            }
+        })
+    };
+    let elements = if let Some(a) = indices {
+        let width = index_size(&a["componentType"])?;
+        let view = lookup(views, &a["bufferView"], "index view")?;
+        Some(view.elements(offset(a)?, count, width)?.map(unsigned))
+    } else {
+        None
+    };
+    let mut stream = elements;
+    for face in 0..count / 3 {
+        let [a, b, c] = std::array::from_fn(|axis| {
+            let index = stream
+                .as_mut()
+                .map_or(face * 3 + axis, |values| values.next().unwrap());
+            vertex(index)
+        });
+        if !super::triangle_has_zero_area(a, b, c) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_scene(doc: &Value, surfaces: &[bool]) -> CoreResult<()> {
+    let nodes = array(doc, "nodes");
+    let scenes = array(doc, "scenes");
+    for node in nodes {
+        if let Some(mesh) = node.get("mesh") {
+            lookup(surfaces, mesh, "node mesh")?;
+        }
+        for child in array(node, "children") {
+            lookup(nodes, child, "child node")?;
+        }
+    }
+    for scene in scenes {
+        for node in array(scene, "nodes") {
+            lookup(nodes, node, "scene node")?;
+        }
+    }
+    let missing = || invalid("reachable nondegenerate triangle");
+    if doc.get("scenes").is_none() && doc.get("scene").is_none() {
+        // Some local mesh writers omit the scene graph entirely.
+        return surfaces.contains(&true).then_some(()).ok_or_else(missing);
+    }
+    let scene = doc.get("scene").map_or(Ok(0), number)?;
+    let scene = scenes.get(scene).ok_or_else(|| invalid("default scene"))?;
+    let mut stack: Vec<_> = array(scene, "nodes").iter().collect();
+    let mut seen = vec![false; nodes.len()];
+    let mut visible = false;
+    while let Some(id) = stack.pop() {
+        let index = number(id)?;
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(invalid("cyclic or repeated node"));
+        }
+        let node = &nodes[index];
+        if let Some(mesh) = node.get("mesh") {
+            visible |= surfaces[number(mesh)?];
+        }
+        stack.extend(array(node, "children"));
+    }
+    visible.then_some(()).ok_or_else(missing)
 }
 
 pub(crate) fn validate_generated_glb(bytes: &[u8]) -> CoreResult<AssetDescriptor> {
@@ -282,48 +399,58 @@ pub(crate) fn validate_generated_glb(bytes: &[u8]) -> CoreResult<AssetDescriptor
         .iter()
         .map(|a| accessor(a, &views))
         .collect::<CoreResult<Vec<_>>>()?;
-    for primitive in array(doc, "meshes")
-        .iter()
-        .flat_map(|mesh| array(mesh, "primitives"))
-    {
-        let attributes = primitive["attributes"]
-            .as_object()
-            .ok_or_else(|| invalid("attributes"))?;
-        let position = attributes
-            .get("POSITION")
-            .ok_or_else(|| invalid("POSITION"))?;
-        let vertices = lookup(&accessors, position, "POSITION")?.count;
-        let format = lookup(raw, position, "POSITION")?;
-        if format["type"] != "VEC3"
-            || !matches!(format["componentType"].as_u64(), Some(5120..=5123 | 5126))
-        {
-            return Err(invalid("POSITION type"));
-        }
-        for id in attributes.values() {
-            if lookup(&accessors, id, "vertex attribute")?.count != vertices {
-                return Err(invalid("vertex attribute count"));
-            }
-        }
-        let count = if let Some(id) = primitive.get("indices") {
-            let indices = lookup(&accessors, id, "indices")?;
-            let component = &lookup(raw, id, "indices")?["componentType"];
-            let reserved = unsigned(&[255; 4][..index_size(component)?]);
-            if indices
-                .max_index
-                .is_none_or(|i| i >= vertices || i == reserved)
+    let mut surfaces = Vec::new();
+    for mesh in array(doc, "meshes") {
+        let mut surface = false;
+        for primitive in array(mesh, "primitives") {
+            let attributes = primitive["attributes"]
+                .as_object()
+                .ok_or_else(|| invalid("attributes"))?;
+            let position = attributes
+                .get("POSITION")
+                .ok_or_else(|| invalid("POSITION"))?;
+            let vertices = lookup(&accessors, position, "POSITION")?.count;
+            let format = lookup(raw, position, "POSITION")?;
+            if format["type"] != "VEC3"
+                || !matches!(format["componentType"].as_u64(), Some(5120..=5123 | 5126))
             {
-                return Err(invalid("vertex index"));
+                return Err(invalid("POSITION type"));
             }
-            indices.count
-        } else {
-            vertices
-        };
-        if primitive.get("mode").map_or(Ok(4), number)? == 4 && count % 3 != 0 {
-            return Err(invalid("triangle count"));
+            for id in attributes.values() {
+                if lookup(&accessors, id, "vertex attribute")?.count != vertices {
+                    return Err(invalid("vertex attribute count"));
+                }
+            }
+            let count = if let Some(id) = primitive.get("indices") {
+                let indices = lookup(&accessors, id, "indices")?;
+                let component = &lookup(raw, id, "indices")?["componentType"];
+                let reserved = unsigned(&[255; 4][..index_size(component)?]);
+                if indices
+                    .max_index
+                    .is_none_or(|i| i >= vertices || i == reserved)
+                {
+                    return Err(invalid("vertex index"));
+                }
+                indices.count
+            } else {
+                vertices
+            };
+            if primitive.get("mode").map_or(Ok(4), number)? == 4 {
+                if count % 3 != 0 {
+                    return Err(invalid("triangle count"));
+                }
+                let indices = primitive
+                    .get("indices")
+                    .map(|id| lookup(raw, id, "indices"))
+                    .transpose()?;
+                surface = surface || has_surface(format, indices, count, &views)?;
+            }
+            if let Some(id) = primitive.get("material") {
+                lookup(array(doc, "materials"), id, "primitive material")?;
+            }
         }
-        if let Some(id) = primitive.get("material") {
-            lookup(array(doc, "materials"), id, "primitive material")?;
-        }
+        surfaces.push(surface);
     }
+    check_scene(doc, &surfaces)?;
     Ok(descriptor)
 }
