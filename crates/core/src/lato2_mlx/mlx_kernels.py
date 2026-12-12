@@ -117,10 +117,14 @@ def _bias_gelu(hidden, bias, table):
     return mx.take(table, values.view(mx.uint16))
 
 
-def _gelu_mlp(layers, value):
+def _gelu_projection(layers, value):
     kernel, bias = weights(layers[0])
     activated = _bias_gelu(value @ kernel.T, bias, _gelu_table(layers[1].approximate))
-    return tensor(_project(layers[2], activated), torch.float32)
+    return _project(layers[2], activated)
+
+
+def _gelu_mlp(layers, value):
+    return tensor(_gelu_projection(layers, value), torch.float32)
 
 
 class FlowMLP(nn.Sequential):
@@ -328,48 +332,210 @@ class VertexAttention(nn.Module):
             return output
         return None
 
-    def forward(self, source, context=None):
+    def project(self, source, features, context=None, null=False):
+        """Run the projections and attention without leaving Metal."""
         layer = self.layer
+        n = len(features)
+        heads = layer.num_heads
+        width = layer.channels // heads
+        if context is None:
+            if self._pending_guidance is not None:
+                cached = self._take_guidance_output(source, features)
+                if cached is not None:
+                    return cached
+            packed = _project(layer.to_qkv, features).reshape(n, 3, heads, width)
+            qkv = self._self_heads(source, packed)
+        else:
+            q = _project(layer.to_q, features).reshape(n, heads, width)
+            # The all-zero branch must not evict the positive context.
+            kv = (_vertex_kv(layer, context) if null or self._kv_cache is None
+                  else self._kv_cache.keys_values(layer, context))
+            qkv = _attention_layout(q) + kv
+        attended = mx.fast.scaled_dot_product_attention(*qkv, scale=width ** -0.5)
+        output = attended[0].transpose(1, 0, 2).reshape(n, layer.channels)
+        projected = _project(layer.to_out, output)
+        if context is None and self._share_guidance:
+            self._pending_guidance = features, source.coords.clone(), layer.rope.freqs.clone(), projected
+        # With all-zero context, projected keys and values are identical.
+        # Keep one row only after checking a full-size Metal evaluation.
+        if null:
+            bits = projected.view(mx.uint16)
+            if mx.array_equal(bits, mx.broadcast_to(bits[:1], bits.shape)).item():
+                self._null_row = tensor(projected[0], torch.float32)
+                self._null_shape = (source.feats.shape, context.shape)
+        return projected
+
+    def forward(self, source, context=None):
         x = source.feats
         if (self.training or torch.is_grad_enabled() or source.shape[0] != 1
                 or x.dtype != torch.float32 or not len(x)
                 or (context is not None and (context.ndim != 3 or context.shape[0] != 1
                                             or context.dtype != torch.float32))):
-            return layer(source, context)
+            return self.layer(source, context)
 
-        heads = layer.num_heads
-        width = layer.channels // heads
-        # CFG's negative context is all zeros. Every projected key/value is
-        # identical, so the attention result is independent of the queries.
-        # Use an actual full-size evaluation to retain Metal's rounding.
         null = context is not None and context.shape[1] and not torch.count_nonzero(context)
         if null and self._null_shape == (x.shape, context.shape):
             return source.replace(self._null_row.expand_as(x).clone())
-        features = array(x)
-        if context is None:
-            if self._pending_guidance is not None:
-                cached = self._take_guidance_output(source, features)
-                if cached is not None:
-                    return source.replace(tensor(cached, x.dtype))
-            packed = _project(layer.to_qkv, features).reshape(len(x), 3, heads, width)
-            qkv = self._self_heads(source, packed)
-        else:
-            q = _project(layer.to_q, features).reshape(len(x), heads, width)
-            # The all-zero branch has its own single-row shortcut above.
-            # It must not evict the positive context between guidance steps.
-            kv = (_vertex_kv(layer, context) if null or self._kv_cache is None
-                  else self._kv_cache.keys_values(layer, context))
-            qkv = _attention_layout(q) + kv
-        attended = mx.fast.scaled_dot_product_attention(*qkv, scale=width ** -0.5)
-        output = attended[0].transpose(1, 0, 2).reshape(len(x), layer.channels)
-        projected = _project(layer.to_out, output)
-        result = tensor(projected, x.dtype)
-        if context is None and self._share_guidance:
-            self._pending_guidance = features, source.coords.clone(), layer.rope.freqs.clone(), projected
-        if null and torch.equal(result, result[:1].expand_as(result)):
-            self._null_row = result[:1].clone()
-            self._null_shape = (x.shape, context.shape)
-        return source.replace(result)
+        return source.replace(tensor(self.project(source, array(x), context, null), x.dtype))
+
+
+@lru_cache(maxsize=1)
+def _vertex_norm_kernel():
+    # Match Torch's Arm FP32 rowwise moments, not just the LayerNorm formula.
+    # Changing the reduction order can move the next projection by one half ULP.
+    return mx.fast.metal_kernel(
+        name="meshharbor_lato2_vertex_norm",
+        input_names=["features", "alpha", "beta"],
+        output_names=["result"],
+        source=r"""
+        {
+            #pragma clang fp contract(off) reassociate(off)
+            const uint t = thread_position_in_threadgroup.x;
+            const uint start = threadgroup_position_in_grid.x * 768;
+            // Twelve chunks of sixteen float4s. One thread per chunk and lane.
+            const uint offset = start + (t / 4) * 64 + (t % 4);
+            float mean = 0, m2 = 0;
+            if (t < 48) {
+                #pragma unroll
+                for (uint i = 0; i < 16; ++i) {
+                    const float x = features[offset + i * 4];
+                    const float delta = x - mean;
+                    mean = fma(delta, 1.f / float(i + 1), mean);
+                    m2 = fma(delta, x - mean, m2);
+                }
+            }
+            // Merge equal-sized Welford states: eight chunks in the first
+            // SIMD group, four in the second. Keep the four lanes separate.
+            #pragma unroll
+            for (ushort stride = 4; stride <= 16; stride *= 2) {
+                if (stride < 16 || t < 32) {
+                    const float d = simd_shuffle_xor(mean, stride) - mean;
+                    mean += d * .5f;
+                    m2 = fma(d * float(stride * 4), d * .5f, m2 + simd_shuffle_xor(m2, stride));
+                }
+            }
+            threadgroup float2 groups[8];
+            threadgroup float2 stats;
+            if (t % 32 < 4) groups[t / 32 * 4 + t % 4] = float2(mean, m2);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                // Merge 64 + 128 samples (tail first), then fold lanes serially.
+                float avg = 0, sum = 0;
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const float2 tail = groups[i + 4], head = groups[i];
+                    const float d = head.x - tail.x;
+                    const float adj = d * (2.f / 3.f);
+                    const float lane_mean = tail.x + adj;
+                    const float lane_m2 = fma(64.f * d, adj, tail.y + head.y);
+                    const float delta = lane_mean - avg;
+                    const float factor = 1.f / float(i + 1);
+                    avg = fma(factor, delta, avg);
+                    sum += fma(delta * delta * factor, float(i * 192), lane_m2);
+                }
+                const float variance = metal::precise::divide(sum, 768.f);
+                stats = float2(avg, 1.f / metal::precise::sqrt(variance + 1e-6f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint i = 0; i < 12; ++i) {
+                const uint ch = t + i * 64;
+                const float v = (features[start + ch] - stats.x) * stats.y;
+                result[start + ch] = half(v * alpha[ch] + beta[ch]);
+            }
+        }
+        """,
+    )
+
+
+def _vertex_norm(x, scale, shift):
+    result, = _vertex_norm_kernel()(
+        inputs=[x, scale, shift],
+        grid=(len(x) * 64, 1, 1), threadgroup=(64, 1, 1),
+        output_shapes=[x.shape], output_dtypes=[mx.float16],
+    )
+    return result
+
+
+@mx.compile
+def _gated_residual(x, projected, gate):
+    # Both factors came from FP16 projections; their product is exact in FP32.
+    return x + projected.astype(mx.float32) * gate
+
+
+def _vertex_cross_input(block, x):
+    return _vertex_norm(x, array(block.norm2.weight, mx.float32), array(block.norm2.bias, mx.float32))
+
+
+def _verify_vertex_transforms(block, features, mod):
+    # Exercise both kinds of affine transform and an FP32 residual on real
+    # rows without running attention twice or disturbing either CFG cache.
+    shift, scale, gate = block.adaLN_modulation(mod).chunk(6, dim=1)[:3]
+    expected = (block.norm1(features) * (1 + scale) + shift).half()
+    residual = features + expected.float() * gate
+    affine = block.norm2(residual).half()
+    try:
+        x = array(features, mx.float32)
+        h = _vertex_norm(x, array(1 + scale, mx.float32), array(shift, mx.float32))
+        y = _gated_residual(x, h, array(gate, mx.float32))
+        z = _vertex_cross_input(block, y)
+        return all(mx.array_equal(actual.view(bits), array(ref, actual.dtype).view(bits)).item()
+                   for actual, ref, bits in ((h, expected, mx.uint16), (y, residual, mx.uint32),
+                                             (z, affine, mx.uint16)))
+    except RuntimeError:
+        return False
+
+
+def _vertex_block(block, source, x, activated, context, null):
+    mod = _project(block.adaLN_modulation[1], activated).astype(mx.float32).reshape(6, 768)
+    shift, scale, gate, shift2, scale2, gate2 = (mod[i] for i in range(6))
+    h = _vertex_norm(x, 1 + scale, shift)
+    x = _gated_residual(x, block.self_attn.project(source, h), gate)
+
+    cross = block.cross_attn
+    if null and cross._null_shape == (source.feats.shape, context.shape):
+        x = x + array(cross._null_row, mx.float32)
+    else:
+        h = _vertex_cross_input(block, x)
+        x = x + cross.project(source, h, context, null).astype(mx.float32)
+
+    h = _vertex_norm(x, 1 + scale2, shift2)
+    return _gated_residual(x, _gelu_projection(block.mlp.mlp, h), gate2)
+
+
+class VertexFlowStack(nn.Module):
+    """Keep the residual stream on Metal across the pinned V-Flow blocks."""
+
+    def __init__(self, blocks):
+        super().__init__()
+        self.blocks = blocks
+        self._verified = None
+
+    def forward(self, source, mod, context):
+        features = source.feats
+        supported = (not self.training and not torch.is_grad_enabled() and self._verified is not False
+                     and source.shape == (1, 768) and features.ndim == 2 and features.shape[1] == 768
+                     and len(features) and source.layout == [slice(0, len(features))]
+                     and source.coords.shape == (len(features), 4) and mod.shape == (1, 768)
+                     and context.ndim == 3 and context.shape[0] == 1 and context.shape[1] > 0
+                     and context.shape[2] == 1024
+                     and features.dtype == mod.dtype == context.dtype == torch.float32
+                     and features.device.type == mod.device.type == context.device.type == "cpu")
+        if supported and self._verified is None:
+            self._verified = _verify_vertex_transforms(self.blocks[0], features, mod)
+        if not supported or not self._verified:
+            for block in self.blocks:
+                source = block(source, mod, context)
+            return source
+
+        x = array(features, mx.float32)
+        activated = array(F.silu(mod))
+        null = not torch.count_nonzero(context)
+        for block in self.blocks:
+            x = _vertex_block(block, source, x, activated, context, null)
+            # Bound live temporaries without copying the residual back to Torch.
+            mx.eval(x)
+        return source.replace(tensor(x, torch.float32))
 
 
 @lru_cache(maxsize=1)
@@ -512,6 +678,27 @@ class TopologyBlock(nn.Module):
         return x + gate2 * layer.mlp(h)
 
 
+def _matches_vertex_block(block):
+    if (type(block).__name__ != "ModulatedSparseTransformerCrossBlock"
+            or block.share_mod or block.use_checkpoint):
+        return False
+    mod = block.adaLN_modulation
+    norms = (block.norm1, block.norm2, block.norm3)
+    return (isinstance(mod, nn.Sequential) and len(mod) == 2
+            and isinstance(mod[0], nn.SiLU) and not mod[0].inplace
+            and isinstance(mod[1], nn.Linear) and mod[1].weight.shape == (4608, 768)
+            and all(type(norm).__name__ == "LayerNorm32" and norm.normalized_shape == (768,)
+                    and norm.eps == 1e-6 for norm in norms)
+            and not block.norm1.elementwise_affine and not block.norm3.elementwise_affine
+            and all(p is not None and p.shape == (768,) and p.dtype == torch.float32
+                    for p in (block.norm2.weight, block.norm2.bias))
+            and all(isinstance(attn, VertexAttention) and attn.layer.channels == 768
+                    and attn.layer.num_heads == 12 for attn in (block.self_attn, block.cross_attn))
+            and block.cross_attn.layer.to_kv.in_features == 1024
+            and isinstance(block.mlp.mlp, FlowMLP)
+            and block.mlp.mlp[0].in_features == block.mlp.mlp[2].out_features == 768)
+
+
 def _matches_topology_block(layer):
     return (type(layer).__name__ == "TopologySiTBlockFlashVarlen" and layer.with_cross_attn
             and layer.num_heads == 12 and layer.head_dim == 64 and layer._n_adaln_chunks == 7
@@ -553,6 +740,9 @@ def prepare_model(model):
                 block.cross_attn = VertexAttention(cross, kv_cache=cache)
         elif _matches_topology_block(block) and type(model.rope).__name__ == "RotaryPositionPhasesEmbedder":
             model.blocks[index] = TopologyBlock(block, model.rope.apply_rotary_embedding, cache)
+    if (vertex and hasattr(mx.fast, "metal_kernel") and isinstance(model.blocks, nn.ModuleList)
+            and model.blocks and all(_matches_vertex_block(block) for block in model.blocks)):
+        model.blocks = nn.ModuleList([VertexFlowStack(model.blocks)])
 
 
 def conv3d(module, value):
