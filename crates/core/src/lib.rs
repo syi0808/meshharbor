@@ -81,7 +81,7 @@ pub use retopology::{
 pub use runtime::{Pixal3dRuntimeManager, RuntimeJobKind, RuntimeSetupReport};
 pub use store::{
     Artifact, Asset, AssetKind, AssetPage, CoreError, CoreResult, Job, JobCommand, JobState,
-    JobStep, ModelIdentity, ModelVersion, ModelVersionPage, Store,
+    JobStep, ModelIdentity, ModelVersion, ModelVersionPage, Store, output_filename,
 };
 pub use voxel_remesh::{MAX_VOXEL_RESOLUTION, MIN_VOXEL_RESOLUTION};
 

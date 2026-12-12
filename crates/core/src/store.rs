@@ -218,6 +218,11 @@ pub struct ArtifactContent {
     pub bytes: Vec<u8>,
 }
 
+enum SavedName<'a> {
+    Exact(String),
+    Version { root: &'a str, suffix: &'a str },
+}
+
 pub struct Store {
     root: PathBuf,
     artifact_root: PathBuf,
@@ -381,7 +386,13 @@ impl Store {
         artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
         metadata["origin"] = Value::String("generated".into());
-        self.save_asset(file, source_asset_id, "derived", metadata, artifacts)
+        self.save_asset(
+            (SavedName::Exact(sanitize_filename(file.0)?), file.1, file.2),
+            source_asset_id,
+            "derived",
+            metadata,
+            artifacts,
+        )
     }
 
     /// Import a derived asset and its secondary artifacts in the same database transaction.
@@ -437,7 +448,11 @@ impl Store {
         }
         let descriptor = inspect_asset(name, bytes)?;
         self.save_asset(
-            (name, bytes, descriptor),
+            (
+                SavedName::Exact(sanitize_filename(name)?),
+                bytes,
+                descriptor,
+            ),
             source_asset_id,
             artifact_kind,
             extra_metadata,
@@ -445,15 +460,36 @@ impl Store {
         )
     }
 
+    pub(crate) fn save_mesh_version(
+        &self,
+        source: &Asset,
+        suffix: &str,
+        bytes: &[u8],
+        metadata: Value,
+        artifacts: &[(&str, &str, &[u8])],
+    ) -> CoreResult<Asset> {
+        let root = source
+            .model
+            .as_ref()
+            .map_or(&source.name, |model| &model.name);
+        let descriptor = inspect_asset("result.glb", bytes)?;
+        self.save_asset(
+            (SavedName::Version { root, suffix }, bytes, descriptor),
+            Some(&source.id),
+            "derived",
+            metadata,
+            artifacts,
+        )
+    }
+
     fn save_asset(
         &self,
-        (name, bytes, descriptor): (&str, &[u8], AssetDescriptor),
+        (name, bytes, descriptor): (SavedName<'_>, &[u8], AssetDescriptor),
         source_asset_id: Option<&str>,
         artifact_kind: &str,
         extra_metadata: Value,
         additional_artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
-        let safe_name = sanitize_filename(name)?;
         let mut metadata = descriptor.metadata;
         if let (Some(base), Some(extra)) = (metadata.as_object_mut(), extra_metadata.as_object()) {
             for (key, value) in extra {
@@ -480,7 +516,11 @@ impl Store {
                 (*mime_type).to_string(),
                 extra_digest,
                 extra_bytes.len() as i64,
-                extra_path.to_string_lossy().into_owned(),
+                extra_path
+                    .strip_prefix(&self.root)
+                    .expect("artifact below store")
+                    .to_string_lossy()
+                    .into_owned(),
             ));
         }
 
@@ -515,6 +555,21 @@ impl Store {
             )?),
             None => None,
         };
+        let safe_name = match name {
+            SavedName::Exact(value) => value,
+            SavedName::Version { root, suffix } => {
+                let version = model_version
+                    .ok_or_else(|| CoreError::InvalidInput("Expected a mesh version.".into()))?;
+                // Keep familiar first-edit names; subsequent edits and branches use
+                // the actual version number assigned under the write transaction.
+                let label = if version > 2 {
+                    format!("v{version}-{suffix}")
+                } else {
+                    suffix.into()
+                };
+                output_filename(root, &label, "glb")?
+            }
+        };
         transaction.execute(
             "INSERT INTO assets (id,name,kind,mime_type,sha256,byte_size,source_asset_id,metadata_json,created_at,model_id,model_version)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -542,7 +597,7 @@ impl Store {
                 asset_digest,
                 bytes.len() as i64,
                 descriptor.mime_type,
-                artifact_path.to_string_lossy(),
+                artifact_path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(),
                 created_at
             ],
         )?;
@@ -603,7 +658,7 @@ impl Store {
         conn.execute(
             "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![id, asset_id, kind, digest, bytes.len() as i64, mime_type, path.to_string_lossy(), created_at],
+            params![id, asset_id, kind, digest, bytes.len() as i64, mime_type, path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(), created_at],
         )?;
         Ok(Artifact {
             id,
@@ -992,19 +1047,16 @@ impl Store {
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
         let record = conn
             .query_row(
-                "SELECT id,kind,sha256,byte_size,mime_type,storage_path FROM artifacts WHERE id=?1",
+                "SELECT id,kind,sha256,byte_size,mime_type FROM artifacts WHERE id=?1",
                 [artifact_id],
                 |row| {
-                    Ok((
-                        Artifact {
-                            id: row.get(0)?,
-                            kind: row.get(1)?,
-                            sha256: row.get(2)?,
-                            byte_size: row.get::<_, i64>(3)? as u64,
-                            mime_type: row.get(4)?,
-                        },
-                        PathBuf::from(row.get::<_, String>(5)?),
-                    ))
+                    Ok(Artifact {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        sha256: row.get(2)?,
+                        byte_size: row.get::<_, i64>(3)? as u64,
+                        mime_type: row.get(4)?,
+                    })
                 },
             )
             .optional()?
@@ -1012,23 +1064,41 @@ impl Store {
                 CoreError::NotFound(format!("Artifact '{artifact_id}' was not found."))
             })?;
         drop(conn);
-        let bytes = read_verified_artifact(&record.1, &record.0)?;
+        let bytes = read_verified_artifact(&self.stored_path(&record.sha256)?, &record)?;
         Ok(ArtifactContent {
-            artifact: record.0,
+            artifact: record,
             bytes,
         })
     }
 
     pub fn artifact_path(&self, artifact_id: &str) -> CoreResult<PathBuf> {
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
-        conn.query_row(
-            "SELECT storage_path FROM artifacts WHERE id=?1",
-            [artifact_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(PathBuf::from)
-        .ok_or_else(|| CoreError::NotFound(format!("Artifact '{artifact_id}' was not found.")))
+        let hash = conn
+            .query_row(
+                "SELECT sha256 FROM artifacts WHERE id=?1",
+                [artifact_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("Artifact '{artifact_id}' was not found."))
+            })?;
+        self.stored_path(&hash)
+    }
+
+    // Legacy storage_path values may be absolute or relative to a different
+    // working directory. Only the content key is portable across restores.
+    fn stored_path(&self, hash: &str) -> CoreResult<PathBuf> {
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(CoreError::Conflict(
+                "Invalid stored artifact SHA-256.".into(),
+            ));
+        }
+        Ok(self.artifact_path_for_hash(hash))
     }
 
     pub fn create_job(
@@ -1661,6 +1731,24 @@ fn timestamp() -> CoreResult<String> {
         .to_string())
 }
 
+const MAX_FILENAME_BYTES: usize = 240;
+
+/// Reserve the suffix and extension first, then truncate only the UTF-8 stem.
+pub fn output_filename(name: &str, suffix: &str, extension: &str) -> CoreResult<String> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let tail = format!("-{suffix}.{extension}");
+    let mut end = stem
+        .len()
+        .min(MAX_FILENAME_BYTES.saturating_sub(tail.len()));
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    sanitize_filename(&format!("{}{tail}", &stem[..end]))
+}
+
 fn sanitize_filename(name: &str) -> CoreResult<String> {
     let base = Path::new(name)
         .file_name()
@@ -1672,7 +1760,8 @@ fn sanitize_filename(name: &str) -> CoreResult<String> {
         .collect::<String>()
         .trim()
         .to_string();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.len() > 240 {
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.len() > MAX_FILENAME_BYTES
+    {
         return Err(CoreError::InvalidInput(
             "Asset filename is empty or unsafe.".into(),
         ));
@@ -1696,6 +1785,88 @@ mod tests {
     fn temp_dir() -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("meshharbor-core-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn names_reserve_suffix_and_extension_at_utf8_boundaries() {
+        for name in ["a".repeat(236), "가".repeat(78), "😀".repeat(59)] {
+            let output = output_filename(&format!("{name}.png"), "generated", "fbx").unwrap();
+            assert!(output.len() <= MAX_FILENAME_BYTES);
+            assert!(name.starts_with(output.strip_suffix("-generated.fbx").unwrap()));
+        }
+        assert_eq!(
+            output_filename("part.one.jpg", "generated", "glb").unwrap(),
+            "part.one-generated.glb"
+        );
+    }
+
+    #[test]
+    fn repeated_edits_name_the_actual_version_without_accumulating_suffixes() {
+        let dir = temp_dir();
+        let core = crate::OperationCore::open(&dir).unwrap();
+        let bytes = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let name = format!("{}.glb", "한".repeat(78));
+        let first = core.import_asset(&name, &bytes).unwrap();
+        let mut current = first.clone();
+        for version in 2..=31 {
+            current = core
+                .process_mesh_asset(&current.id, "render.optimize", json!({}))
+                .unwrap()
+                .asset;
+            assert!(current.name.len() <= MAX_FILENAME_BYTES);
+            assert_eq!(current.model_version, Some(version));
+            assert_eq!(current.name.matches("-render-optimized").count(), 1);
+            if version > 2 {
+                assert!(
+                    current
+                        .name
+                        .ends_with(&format!("-v{version}-render-optimized.glb"))
+                );
+            }
+        }
+        assert_eq!(
+            core.store().get_asset(&first.id).unwrap().unwrap().name,
+            name
+        );
+        drop(core);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moved_store_uses_content_keys_for_legacy_primary_and_secondary_files() {
+        let dir = temp_dir();
+        let moved = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let bytes = crate::glb::test_png_with_dimensions(1, 1);
+        let asset = store.import_asset("first.png", &bytes).unwrap();
+        let extra = store
+            .add_artifact(&asset.id, "other", "text/plain", b"extra")
+            .unwrap();
+        let id = &asset.artifacts[0].id;
+        let old = store.artifact_path(id).unwrap();
+        store.connection.lock().unwrap().execute(
+            "UPDATE artifacts SET storage_path=CASE WHEN id=?1 THEN ?2 ELSE 'old/relative/file' END",
+            params![id,old.to_str().unwrap()]).unwrap();
+        drop(store);
+        fs::rename(&dir, &moved).unwrap();
+        let store = Store::open(&moved).unwrap();
+        assert!(store.artifact_path(id).unwrap().starts_with(&moved));
+        assert_eq!(store.read_artifact(id).unwrap().bytes, bytes);
+        assert_eq!(store.read_artifact(&extra.id).unwrap().bytes, b"extra");
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute("UPDATE artifacts SET sha256='.'", [])
+            .unwrap();
+        assert!(store.artifact_path(id).is_err());
+        assert!(store.read_artifact(id).is_err());
+        drop(store);
+        fs::remove_dir_all(moved).unwrap();
     }
 
     #[test]

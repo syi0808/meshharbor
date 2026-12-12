@@ -922,11 +922,7 @@ fn generate_from_images(
                 execution,
             )?,
     };
-    let output_name = source
-        .name
-        .rsplit_once('.')
-        .map(|(stem, _)| format!("{stem}-generated.glb"))
-        .unwrap_or_else(|| "generated.glb".into());
+    let output_name = crate::output_filename(&source.name, "generated", "glb")?;
     Ok((output_name, elapsed_ms))
 }
 

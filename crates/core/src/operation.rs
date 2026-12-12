@@ -173,17 +173,17 @@ impl OperationCore {
         let bytes = self.store.read_artifact(&source_artifact.id)?.bytes;
         execution.stage("process_mesh")?;
         let (output, report) = simplify_glb(&bytes, target_triangles, max_error)?;
-        let name = derived_name(&source.name);
         let report_value = serde_json::to_value(&report)?;
         execution.begin_commit()?;
-        let asset = self.store.import_derived_asset(
-            &name,
+        let asset = self.store.save_mesh_version(
+            &source,
+            "simplified",
             &output,
-            asset_id,
             json!({
                 "operation": "mesh.simplify",
                 "simplification": report_value,
             }),
+            &[],
         )?;
         Ok(SimplificationResult { asset, report })
     }
@@ -285,12 +285,11 @@ impl OperationCore {
                 execution,
             )?;
             let report_value = serde_json::to_value(&report)?;
-            let name = derived_mesh_name(&source.name, "quad-retopologized");
             execution.begin_commit()?;
-            let asset = self.store.import_derived_asset_with_artifacts(
-                &name,
+            let asset = self.store.save_mesh_version(
+                &source,
+                "quad-retopologized",
                 &preview,
-                asset_id,
                 json!({
                     "operation": operation,
                     "report": report_value.clone(),
@@ -359,16 +358,16 @@ impl OperationCore {
                 )));
             }
         };
-        let name = derived_mesh_name(&source.name, suffix);
         execution.begin_commit()?;
-        let asset = self.store.import_derived_asset(
-            &name,
+        let asset = self.store.save_mesh_version(
+            &source,
+            suffix,
             &output,
-            asset_id,
             json!({
                 "operation": operation,
                 "report": report.clone(),
             }),
+            &[],
         )?;
         Ok(MeshOperationResult { asset, report })
     }
@@ -998,20 +997,6 @@ fn validate_retopology_source_size(byte_size: u64) -> CoreResult<()> {
         ));
     }
     Ok(())
-}
-
-fn derived_mesh_name(name: &str, suffix: &str) -> String {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => format!("{stem}-{suffix}.{extension}"),
-        None => format!("{name}-{suffix}.glb"),
-    }
-}
-
-fn derived_name(name: &str) -> String {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => format!("{stem}-simplified.{extension}"),
-        None => format!("{name}-simplified.glb"),
-    }
 }
 
 #[cfg(test)]
