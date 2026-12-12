@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::{AssetDescriptor, inspect_asset};
 
 mod library;
+pub(crate) use library::trashed_model_error;
 pub use library::{LibraryAction, LibraryStatus};
 
 const MAX_STORED_ARTIFACT_BYTES: u64 = crate::MAX_ASSET_BYTES as u64;
@@ -546,7 +547,9 @@ impl Store {
         }
         let asset_digest = digest(bytes);
         let artifact_path = self.artifact_path_for_hash(&asset_digest);
-        self.write_content_addressed(&artifact_path, bytes)?;
+        // Stage large writes outside the SQLite lock, but don't expose any new
+        // content-addressed file until the library transaction accepts this version.
+        let mut staged = vec![StagedArtifact::prepare(&artifact_path, bytes)?];
 
         let mut additional_rows = Vec::with_capacity(additional_artifacts.len());
         for (kind, mime_type, extra_bytes) in additional_artifacts {
@@ -557,7 +560,7 @@ impl Store {
             }
             let extra_digest = digest(extra_bytes);
             let extra_path = self.artifact_path_for_hash(&extra_digest);
-            self.write_content_addressed(&extra_path, extra_bytes)?;
+            staged.push(StagedArtifact::prepare(&extra_path, extra_bytes)?);
             additional_rows.push((
                 format!("artifact_{}", Uuid::new_v4().simple()),
                 (*kind).to_string(),
@@ -594,6 +597,9 @@ impl Store {
         } else {
             None
         };
+        if let Some(id) = model_id.as_deref().filter(|id| *id != asset_id) {
+            library::require_active_model(&transaction, id)?;
+        }
         let model_version = match model_id.as_deref() {
             Some(id) if id == asset_id => Some(1),
             Some(id) => Some(transaction.query_row(
@@ -720,6 +726,9 @@ impl Store {
                     params![asset_id, model_id, source_asset_id],
                 )?;
             }
+        }
+        for file in staged {
+            file.publish()?;
         }
         transaction.commit()?;
         drop(conn);
@@ -1060,6 +1069,7 @@ impl Store {
     pub fn restore_model_version(&self, model_id: &str, asset_id: &str) -> CoreResult<Asset> {
         let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        library::require_active_model(&transaction, model_id)?;
         let written = transaction.execute(
             "UPDATE model_heads SET current_asset_id=?2 WHERE model_id=?1
              AND EXISTS (SELECT 1 FROM assets WHERE model_id=?1 AND id=?2)",
@@ -1637,6 +1647,27 @@ impl Store {
     }
 
     fn write_content_addressed(&self, path: &Path, bytes: &[u8]) -> CoreResult<()> {
+        StagedArtifact::prepare(path, bytes)?.publish()
+    }
+}
+
+struct StagedArtifact<'a> {
+    temporary: Option<PathBuf>,
+    destination: PathBuf,
+    bytes: &'a [u8],
+    sha256: String,
+}
+
+impl Drop for StagedArtifact<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.temporary.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl<'a> StagedArtifact<'a> {
+    fn prepare(path: &Path, bytes: &'a [u8]) -> CoreResult<Self> {
         let expected_sha256 = digest(bytes);
         if path.file_name().and_then(|name| name.to_str()) != Some(expected_sha256.as_str()) {
             return Err(CoreError::InvalidInput(
@@ -1652,8 +1683,15 @@ impl Store {
 
         let parent = path.parent().expect("artifact has parent directory");
         fs::create_dir_all(parent)?;
+        let mut staged = Self {
+            temporary: None,
+            destination: path.to_owned(),
+            bytes,
+            sha256: expected_sha256,
+        };
         if path.exists() {
-            return verify_existing_content_addressed(path, bytes, &expected_sha256);
+            verify_existing_content_addressed(path, bytes, &staged.sha256)?;
+            return Ok(staged);
         }
 
         let temporary = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
@@ -1661,27 +1699,22 @@ impl Store {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-        if let Err(error) = write_result {
-            drop(file);
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-        drop(file);
+        staged.temporary = Some(temporary);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
 
-        match fs::hard_link(&temporary, path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&temporary);
-                Ok(())
-            }
+    fn publish(self) -> CoreResult<()> {
+        let Some(temporary) = &self.temporary else {
+            return Ok(());
+        };
+        match fs::hard_link(temporary, &self.destination) {
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&temporary);
-                verify_existing_content_addressed(path, bytes, &expected_sha256)
+                verify_existing_content_addressed(&self.destination, self.bytes, &self.sha256)
             }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                Err(error.into())
-            }
+            Err(error) => Err(error.into()),
         }
     }
 }

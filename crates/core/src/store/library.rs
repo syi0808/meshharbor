@@ -64,6 +64,25 @@ pub enum LibraryAction {
     Restore,
 }
 
+pub(crate) fn trashed_model_error() -> CoreError {
+    CoreError::Conflict(
+        "This model is in Trash. Restore it in Inventory → Manage before editing.".into(),
+    )
+}
+
+// The worker may have loaded its input before another client moved it to Trash.
+// Always check the root under the same write transaction that publishes a change.
+pub(super) fn require_active_model(tx: &Transaction<'_>, root: &str) -> CoreResult<()> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM library_items WHERE root_id=?1 AND trashed=1)",
+        [root],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(trashed_model_error());
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn organize(&self, id: &str, action: LibraryAction) -> CoreResult<Asset> {
         let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
@@ -73,6 +92,9 @@ impl Store {
         let root = asset.model.as_ref().map_or(id, |model| model.id.as_str());
         match action {
             LibraryAction::Rename { name } => {
+                if asset.trashed {
+                    return Err(trashed_model_error());
+                }
                 let name = name.trim();
                 if asset.model.is_none()
                     || name.is_empty()
@@ -747,6 +769,51 @@ mod tests {
                 .unwrap()
                 .items
                 .is_empty()
+        );
+        // Even a worker holding the original non-trashed snapshot must fail at commit.
+        let output = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [2., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let extra = b"unpublished";
+        assert!(matches!(
+            store.save_mesh_version(
+                &next,
+                "cleaned",
+                &output,
+                json!({}),
+                &[("quad_topology", "model/obj", extra)]
+            ),
+            Err(CoreError::Conflict(_))
+        ));
+        for bytes in [output.as_slice(), extra.as_slice()] {
+            let path = store.artifact_path_for_hash(&digest(bytes));
+            assert!(!path.exists());
+            assert!(fs::read_dir(path.parent().unwrap()).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp-")
+            }));
+        }
+        assert!(matches!(
+            store.restore_model_version(&first.id, &first.id),
+            Err(CoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.organize(
+                &next.id,
+                LibraryAction::Rename {
+                    name: "changed".into()
+                }
+            ),
+            Err(CoreError::Conflict(_))
+        ));
+        assert_eq!(
+            store.read_artifact(&next.artifacts[0].id).unwrap().bytes,
+            mesh
         );
         let status = store.library_status(None).unwrap();
         assert_eq!(status.trash[0].versions, 2);
