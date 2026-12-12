@@ -172,22 +172,40 @@ class MlxKernels(unittest.TestCase):
             self.assertIs(result.coords, source.coords)
             self.assertTrue(torch.equal(result.feats, expected))
 
-    def test_sparse_krsc_weights_match_dense_cross_correlation(self):
+    @torch.no_grad()
+    def test_sparse_1x1_matches_spconv_238_flat_weight_view(self):
+        coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1]])
+        features = torch.tensor([[1., 0.], [2., -1.]])
+        sparse = kernels.SparseConvTensor(features, coords, (1, 1, 2), 1)
+        for channels in (2, 3):
+            for bias in (False, True):
+                with self.subTest(out_channels=channels, bias=bias):
+                    layer = kernels.SubMConv3d(2, channels, 1, bias=bias)
+                    layer.weight.flatten().copy_(torch.arange(2 * channels))
+                    # spconv 2.3.8's non-int8 fast path with FILTER_HWIO=False.
+                    expected = features @ layer.weight.view(2, channels)
+                    if bias:
+                        layer.bias.fill_(0.5)
+                        expected += layer.bias
+                    result = layer(sparse)
+                    self.assertIs(result.indices, coords)
+                    self.assertTrue(torch.equal(result.features, expected))
+
+    @torch.no_grad()
+    def test_sparse_3x3_krsc_weights_match_dense_cross_correlation(self):
         coords = torch.tensor([[0, 0, 0, 0], [1, 0, 0, 1], [0, 1, 0, 0], [1, 0, 0, 0], [0, 1, 1, 0]])
         features = torch.randn(5, 4)
         sparse = kernels.SparseConvTensor(features, coords, (2, 2, 2), 2)
         batch, depth, row, col = coords.T
         volume = torch.zeros((2, 4, 2, 2, 2))
         volume[batch, :, depth, row, col] = features
-        for size in (1, 3):
-            layer = kernels.SubMConv3d(4, 8, size)
-            with torch.no_grad():
-                layer.weight.normal_(std=0.1)
-                layer.bias.zero_()
-                result = layer(sparse)
-                dense = F.conv3d(volume, layer.weight.permute(0, 4, 1, 2, 3), padding=size // 2)
-                self.assertIs(result.indices, coords)
-                torch.testing.assert_close(result.features, dense[batch, :, depth, row, col], atol=0.002, rtol=0.01)
+        layer = kernels.SubMConv3d(4, 8, 3)
+        layer.weight.normal_(std=0.1)
+        layer.bias.zero_()
+        result = layer(sparse)
+        dense = F.conv3d(volume, layer.weight.permute(0, 4, 1, 2, 3), padding=1)
+        self.assertIs(result.indices, coords)
+        torch.testing.assert_close(result.features, dense[batch, :, depth, row, col], atol=0.002, rtol=0.01)
 
     def test_solver_conditioning_produces_bounded_voxels_and_an_image(self):
         points = torch.tensor([[-0.2, -0.2, 0.05], [0.2, -0.2, 0.05], [0.0, 0.2, 0.05]])
