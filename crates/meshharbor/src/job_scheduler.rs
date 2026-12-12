@@ -15,10 +15,23 @@ struct PendingJob {
 #[derive(Default)]
 struct Queue {
     closed: bool,
-    pending: VecDeque<PendingJob>,
+    local: VecDeque<PendingJob>,
+    cloud: VecDeque<PendingJob>,
+}
+
+impl Queue {
+    fn generation_ids(&self) -> Vec<String> {
+        self.local
+            .iter()
+            .chain(&self.cloud)
+            .filter(|item| item.generation)
+            .map(|item| item.id.clone())
+            .collect()
+    }
 }
 
 pub(crate) struct JobScheduler {
+    cloud_slot: Arc<Semaphore>,
     slot: Arc<Semaphore>,
     queue: Mutex<Queue>,
     changes: watch::Sender<()>,
@@ -28,6 +41,7 @@ pub(crate) struct JobScheduler {
 impl Default for JobScheduler {
     fn default() -> Self {
         Self {
+            cloud_slot: Arc::new(Semaphore::new(1)),
             slot: Arc::new(Semaphore::new(1)),
             queue: Mutex::new(Queue::default()),
             changes: watch::channel(()).0,
@@ -50,13 +64,19 @@ impl JobScheduler {
         if let Some(owner) = &self.owner {
             store.stop_service_jobs(owner)?;
         }
-        queue.pending.clear();
+        queue.local.clear();
+        queue.cloud.clear();
         self.changes.send_replace(());
         Ok(())
     }
 
     pub(crate) async fn drain(&self) {
-        let _permit = self.slot.acquire().await.expect("job semaphore open");
+        let _local = self.slot.acquire().await.expect("job semaphore open");
+        let _cloud = self
+            .cloud_slot
+            .acquire()
+            .await
+            .expect("cloud semaphore open");
     }
 
     pub(crate) fn submit(
@@ -71,8 +91,16 @@ impl JobScheduler {
             return Err(CoreError::Conflict("MeshHarbor is shutting down.".into()));
         }
         let owner = self.owner.as_deref();
-        if queue.pending.is_empty()
-            && let Ok(permit) = self.slot.clone().try_acquire_owned()
+        // Only server-prepared hosted jobs carry a provider. Never increase the
+        // parallelism of paid submissions when freeing up local compute.
+        let (pending, slot) =
+            if is_generation_operation(operation) && parameters["provider"].is_string() {
+                (&mut queue.cloud, &self.cloud_slot)
+            } else {
+                (&mut queue.local, &self.slot)
+            };
+        if pending.is_empty()
+            && let Ok(permit) = slot.clone().try_acquire_owned()
         {
             return Ok((
                 store.create_owned_job(operation, asset_id, parameters, true, owner)?,
@@ -80,7 +108,7 @@ impl JobScheduler {
             ));
         }
         let job = store.create_owned_job(operation, asset_id, parameters, false, owner)?;
-        queue.pending.push_back(PendingJob {
+        pending.push_back(PendingJob {
             id: job.id.clone(),
             generation: is_generation_operation(operation),
         });
@@ -112,7 +140,7 @@ impl JobScheduler {
         self.queue
             .lock()
             .expect("job queue mutex poisoned")
-            .pending
+            .local
             .push_back(PendingJob {
                 id: id.into(),
                 generation: is_generation_operation(operation),
@@ -121,34 +149,38 @@ impl JobScheduler {
     }
 
     pub(crate) fn remove(&self, id: &str) {
-        self.queue
-            .lock()
-            .expect("job queue mutex poisoned")
-            .pending
-            .retain(|item| item.id != id);
+        let mut queue = self.queue.lock().expect("job queue mutex poisoned");
+        queue.local.retain(|item| item.id != id);
+        queue.cloud.retain(|item| item.id != id);
         self.changes.send_replace(());
     }
 
     pub(crate) async fn acquire(&self, id: &str) -> Option<OwnedSemaphorePermit> {
         let mut changes = self.changes.subscribe();
         loop {
-            let position = self
-                .queue
-                .lock()
-                .expect("job queue mutex poisoned")
-                .pending
-                .iter()
-                .position(|item| item.id == id)?;
+            let (position, cloud) = {
+                let queue = self.queue.lock().expect("job queue mutex poisoned");
+                if let Some(position) = queue.local.iter().position(|item| item.id == id) {
+                    (position, false)
+                } else {
+                    (queue.cloud.iter().position(|item| item.id == id)?, true)
+                }
+            };
             if position != 0 {
                 changes.changed().await.ok()?;
                 continue;
             }
+            let slot = if cloud { &self.cloud_slot } else { &self.slot };
             let permit = tokio::select! {
                 _ = changes.changed() => continue,
-                permit = self.slot.clone().acquire_owned() => permit.ok()?,
+                permit = slot.clone().acquire_owned() => permit.ok()?,
             };
             let mut queue = self.queue.lock().expect("job queue mutex poisoned");
-            let pending = &mut queue.pending;
+            let pending = if cloud {
+                &mut queue.cloud
+            } else {
+                &mut queue.local
+            };
             if pending.front().is_some_and(|item| item.id == id) {
                 pending.pop_front();
                 self.changes.send_replace(());
@@ -162,7 +194,7 @@ impl JobScheduler {
         if queue.closed {
             return Err(TryAcquireError::Closed);
         }
-        if !queue.pending.is_empty() {
+        if !queue.local.is_empty() {
             return Err(TryAcquireError::NoPermits);
         }
         self.slot.clone().try_acquire_owned()
@@ -170,12 +202,16 @@ impl JobScheduler {
 
     pub(crate) fn generation_queue(&self) -> Vec<String> {
         let queue = self.queue.lock().expect("job queue mutex poisoned");
-        generation_ids(&queue.pending)
+        queue.generation_ids()
     }
 
     pub(crate) fn swap_generation(&self, id: &str, other: &str) -> Result<Vec<String>, CoreError> {
         let mut queue = self.queue.lock().expect("job queue mutex poisoned");
-        let pending = &mut queue.pending;
+        let pending = if queue.cloud.iter().any(|job| job.id == id) {
+            &mut queue.cloud
+        } else {
+            &mut queue.local
+        };
         let mut previous = None;
         for (index, item) in pending
             .iter()
@@ -188,7 +224,7 @@ impl JobScheduler {
             {
                 pending.swap(previous_index, index);
                 self.changes.send_replace(());
-                return Ok(generation_ids(pending));
+                return Ok(queue.generation_ids());
             }
             previous = Some((index, item.id.as_str()));
         }
@@ -198,17 +234,52 @@ impl JobScheduler {
     }
 }
 
-fn generation_ids(pending: &VecDeque<PendingJob>) -> Vec<String> {
-    pending
-        .iter()
-        .filter(|item| item.generation)
-        .map(|item| item.id.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cloud_waits_do_not_block_local_work_and_drain_waits_for_both() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let scheduler = JobScheduler::owned("test".into());
+        let submit = |parameters| {
+            scheduler
+                .submit(&store, "model.generate", None, &parameters)
+                .unwrap()
+        };
+        let cloud = serde_json::json!({"provider":"meshy"});
+        let (running, first) = submit(cloud.clone());
+        let (waiting, second) = submit(cloud);
+        assert!(first.is_some() && second.is_none());
+        let (_, local) = scheduler
+            .submit(&store, "mesh.cleanup", None, &serde_json::json!({}))
+            .unwrap();
+        assert!(local.is_some());
+        let (next, reserved) = submit(serde_json::json!({}));
+        assert!(reserved.is_none());
+        assert!(scheduler.swap_generation(&next.id, &waiting.id).is_err());
+        drop(local);
+        let local = scheduler.start(&store, &next.id, reserved).await.unwrap();
+        scheduler.stop(&store).unwrap();
+        assert_eq!(
+            store.get_job(&running.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        assert_eq!(
+            store.get_job(&waiting.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+        assert!(scheduler.start(&store, &waiting.id, second).await.is_none());
+        drop(local);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), scheduler.drain())
+                .await
+                .is_err()
+        );
+        drop(first);
+        scheduler.drain().await;
+    }
 
     #[tokio::test]
     async fn only_jobs_that_wait_for_the_slot_are_queued() {
