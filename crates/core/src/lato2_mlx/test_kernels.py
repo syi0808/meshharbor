@@ -69,6 +69,27 @@ def vertex_heads_fixture():
     return kernels.VertexAttention(layer).eval(), source
 
 
+def vertex_flow_fixture():
+    class VertexSLatFlowModel:
+        pass
+
+    model = VertexSLatFlowModel()
+    model.blocks = []
+    for _ in range(2):
+        attention, source = vertex_heads_fixture()
+        own = attention.layer
+        own.attn_mode, own.use_rope, own.qk_rms_norm = "full", True, True
+        own.num_heads, own.channels = 12, 768
+        own.to_qkv, own.to_out = nn.Linear(768, 2304), nn.Linear(768, 768)
+        cross = nn.Module()
+        cross.attn_mode, cross.qk_rms_norm = "full", False
+        cross.num_heads, cross.channels = 12, 768
+        cross.to_q, cross.to_kv, cross.to_out = nn.Linear(768, 768), nn.Linear(64, 1536), nn.Linear(768, 768)
+        model.blocks.append(SimpleNamespace(self_attn=own, cross_attn=cross, mlp=SimpleNamespace(mlp=None)))
+    kernels.prepare_model(model)
+    return model.blocks, source
+
+
 class RMSNorm(nn.Module):
     eps = 1e-5
 
@@ -297,7 +318,7 @@ class MlxKernels(unittest.TestCase):
 
     @torch.no_grad()
     def test_topology_cache_is_per_layer_and_invalidates_all_entries(self):
-        cache = kernels.TopologyKVCache()
+        cache = kernels.FlowKVCache(kernels._topology_kv)
         layers = [nn.Module(), nn.Module()]
         for layer in layers:
             layer.kv_ca = nn.Linear(768, 1536)
@@ -419,6 +440,60 @@ class MlxKernels(unittest.TestCase):
                 for a, b in zip(first, second, strict=True):
                     self.assertTrue(mx.array_equal(a, b).item())
                     self.assertTrue(mx.any(a != 0).item())
+
+    @torch.no_grad()
+    def test_guidance_reuses_only_the_first_self_attention_and_returns_fresh_storage(self):
+        blocks, source = vertex_flow_fixture()
+        first, second = [b.self_attn.eval() for b in blocks]
+        expected = kernels.VertexAttention(first.layer).eval()(source).feats
+        other = SparseInput(source.feats.clone(), source.coords.clone())
+        with patch.object(mx.fast, "scaled_dot_product_attention",
+                          wraps=mx.fast.scaled_dot_product_attention) as attention:
+            first(source).feats.zero_()
+            reused = first(other)
+            self.assertIs(reused.coords, other.coords)
+            self.assertTrue(torch.equal(reused.feats.view(torch.int32), expected.view(torch.int32)))
+            self.assertEqual(attention.call_count, 1)
+            first(other)  # The hit consumed the entry.
+            self.assertEqual(attention.call_count, 2)
+            second(source)
+            second(other)
+            self.assertEqual(attention.call_count, 4)
+
+    @torch.no_grad()
+    def test_guidance_rechecks_projection_and_rotary_inputs_after_in_place_changes(self):
+        blocks, source = vertex_flow_fixture()
+        first = blocks[0].self_attn.eval()
+        reference = kernels.VertexAttention(first.layer).eval()
+        source.feats[0, 0] = 0.0
+        first(source)
+        for value, index, replacement in ((source.feats, (0, 0), -0.0), (source.feats, (1, 2), 7.0),
+                                          (source.coords, (0, 1), 128), (first.layer.rope.freqs, 0, 0.5)):
+            value[index] = replacement
+            expected = reference(source).feats
+            with patch.object(mx.fast, "scaled_dot_product_attention",
+                              wraps=mx.fast.scaled_dot_product_attention) as attention:
+                actual = first(source)
+                self.assertEqual(attention.call_count, 1)
+            self.assertTrue(torch.equal(actual.feats.view(torch.int32), expected.view(torch.int32)))
+
+    @torch.no_grad()
+    def test_vertex_conditioning_survives_null_branch_but_not_context_edits(self):
+        blocks, source = vertex_flow_fixture()
+        cross = blocks[0].cross_attn.eval()
+        reference = kernels.VertexAttention(cross.layer).eval()
+        context = torch.randn(1, 37, 64)
+        null = torch.zeros_like(context)
+        for step, (ctx, kv_calls) in enumerate(((context, 1), (null, 1), (context.clone(), 0),
+                                                (null, 0), (context, 1), (context[:, :-1], 1))):
+            if step == 4:
+                context[0, 0].neg_()
+            source.feats.normal_()
+            expected = reference(source, ctx).feats
+            with patch.object(kernels, "_project", wraps=kernels._project) as project:
+                actual = cross(source, ctx).feats
+            self.assertEqual(sum(call.args[0] is cross.layer.to_kv for call in project.call_args_list), kv_calls)
+            self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
 
     @torch.no_grad()
     def test_vertex_attention_reuses_only_matching_null_contexts(self):
