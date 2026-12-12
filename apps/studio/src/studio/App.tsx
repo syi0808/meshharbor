@@ -1384,10 +1384,11 @@ export function App() {
                 onChange={views => setPosedDrafts(previous => ({ ...previous, [viewMode]: views }))} />}
             {generationFields.length > 0 && <section className="grid gap-3" aria-label="Model settings">
               <h3 className="font-medium">Model settings</h3>
-              <GenerationParameterFields key={generationDraftKey} parameters={generationFields} cloud={!!cloudModel} draft={generationDraft} disabled={busy || isRunning}
-                onChange={(id, value) => setGenerationDrafts(current => ({
+              <GenerationParameterFields key={generationDraftKey} parameters={generationFields} cloud={!!cloudModel}
+                mlx={selectedGenerationProfile.id === 'pixal3d-mlx'} draft={generationDraft} disabled={busy || isRunning}
+                onChange={patch => setGenerationDrafts(current => ({
                   ...current,
-                  [generationDraftKey]: { ...current[generationDraftKey], [id]: value },
+                  [generationDraftKey]: { ...current[generationDraftKey], ...patch },
                 }))} />
             </section>}
           </>}

@@ -103,7 +103,53 @@ function hasInvalidInterval(parameter: GenerationParameter, value: string, param
   return end !== undefined && Number(value) > Number(parameterValue(end, draft));
 }
 
+// Presets edit the existing controls, not the wire format. Keep unrelated
+// settings (including seed, camera, texture size and guidance) intact.
+const mlxPresets = [
+  { id: 'standard', label: 'Standard', steps: '12', precision: 'float32' },
+  { id: 'draft', label: 'Quick draft', steps: '8', precision: 'float32' },
+  { id: 'memory', label: 'Lower memory', steps: '12', precision: 'mixed' },
+];
+const stepIds = ['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps'];
+
+function MlxPreset({ parameters, draft, disabled, onChange }: {
+  parameters: GenerationParameter[]; draft: Draft; disabled: boolean; onChange: (patch: Draft) => void;
+}) {
+  const fields = new Map(parameters.map(field => [field.id, parameterValue(field, draft)]));
+  if (![...stepIds, 'ss_precision'].every(id => fields.has(id))) return null;
+  const selected = mlxPresets.find(preset => fields.get('ss_precision') === preset.precision
+    && stepIds.every(id => fields.get(id) === preset.steps));
+  return <Field>
+    <FieldLabel htmlFor="mlx-preset">Sampling preset</FieldLabel>
+    <NativeSelect id="mlx-preset" className="w-full" value={selected?.id ?? 'custom'} disabled={disabled}
+      onChange={event => {
+        const preset = mlxPresets.find(item => item.id === event.target.value);
+        if (preset) onChange({ ...Object.fromEntries(stepIds.map(id => [id, preset.steps])), ss_precision: preset.precision });
+      }}>
+      {mlxPresets.map(preset => <NativeSelectOption key={preset.id} value={preset.id}>{preset.label}</NativeSelectOption>)}
+      {!selected && <NativeSelectOption value="custom" disabled>Custom</NativeSelectOption>}
+    </NativeSelect>
+    <p className="text-muted-foreground">{selected?.id === 'draft'
+      ? '8 steps per stage. Faster previews may change geometry and textures.'
+      : selected?.id === 'memory'
+        ? '12 steps per stage with mixed structure precision. Results may vary.'
+        : selected ? '12 steps per stage with full structure precision.' : 'Using your own step counts or structure precision.'}</p>
+  </Field>;
+}
+
+function invalidMemoryBudget(parameters: GenerationParameter[], draft: Draft) {
+  const read = (id: string) => {
+    const field = parameters.find(item => item.id === id);
+    return field ? Number(parameterValue(field, draft)) : NaN;
+  };
+  // Same units as the managed MLX worker: decimal GB and binary MiB.
+  const reserved = Math.trunc(read('model_cache_gb') * 1e9)
+    + Math.trunc(read('feature_cache_mb') * 2 ** 20) + 128 * 2 ** 20;
+  return Math.trunc(read('memory_budget_gb') * 1e9) <= reserved;
+}
+
 export function generationParameters(parameters: GenerationParameter[], draft: Draft, cloud: boolean): GenerationParameters | null {
+  if (!cloud && invalidMemoryBudget(parameters, draft)) return null;
   const tuning: GenerationTuning = {};
   const core: Record<string, number> = {};
   for (const parameter of parameters) {
@@ -124,25 +170,30 @@ export function generationParameters(parameters: GenerationParameter[], draft: D
   return { ...core, ...(Object.keys(tuning).length ? { tuning } : {}) };
 }
 
-export function GenerationParameterFields({ parameters, draft, cloud, disabled, onChange }: {
+export function GenerationParameterFields({ parameters, draft, cloud, mlx, disabled, onChange }: {
   parameters: GenerationParameter[];
   draft: Draft;
   cloud: boolean;
+  mlx: boolean;
   disabled: boolean;
-  onChange: (id: string, value: string) => void;
+  onChange: (patch: Draft) => void;
 }) {
+  const invalidBudget = !cloud && invalidMemoryBudget(parameters, draft);
   const sections = new Map<string, GenerationParameter[]>();
   for (const parameter of parameters) {
     const group = parameter.section ?? 'Output';
     sections.set(group, [...(sections.get(group) ?? []), parameter]);
   }
-  return <Accordion type="multiple" defaultValue={cloud ? ['Output', 'Geometry'] : ['Output', 'Sampling']} className="min-w-0">
+  return <>
+    {mlx && <MlxPreset parameters={parameters} draft={draft} disabled={disabled} onChange={onChange} />}
+    {invalidBudget && <FieldError role="alert">Set the memory budget above the model and feature caches plus 128 MiB for the allocator.</FieldError>}
+    <Accordion type="multiple" defaultValue={cloud ? ['Output', 'Geometry'] : ['Output', 'Sampling']} className="min-w-0">
     {[...sections].map(([section, fields]) => <AccordionItem key={section} value={section}>
       <AccordionTrigger className="items-center gap-2 focus-visible:border-ring">
         <span>{section}</span>
         {fields.some(parameter => {
           const value = parameterValue(parameter, draft);
-          return parseParameter(parameter, value) === null || hasInvalidInterval(parameter, value, parameters, draft);
+          return (invalidBudget && parameter.id === 'memory_budget_gb') || parseParameter(parameter, value) === null || hasInvalidInterval(parameter, value, parameters, draft);
         }) && <Badge variant="destructive">Check values</Badge>}
       </AccordionTrigger>
       <AccordionContent className="px-1">
@@ -162,25 +213,25 @@ export function GenerationParameterFields({ parameters, draft, cloud, disabled, 
           return <Field key={parameter.id} data-invalid={invalid || invalidInterval || undefined}>
             {parameter.kind === 'boolean' ? <div className="flex items-center gap-2">
               <Checkbox id={id} checked={value === 'true'} disabled={disabled} aria-describedby={describedBy}
-                onCheckedChange={checked => onChange(parameter.id, String(checked === true))} />
+                onCheckedChange={checked => onChange({ [parameter.id]: String(checked === true) })} />
               {label}
             </div> : <>
               <div className="flex items-center gap-1">{label}</div>
               {parameter.kind === 'choice' ? <NativeSelect id={id} className="w-full" value={value}
                 disabled={disabled || parameter.default !== null && parameter.values?.length === 1}
-                aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)}>
+                aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange({ [parameter.id]: event.target.value })}>
                 {parameter.default === null && <NativeSelectOption value="">Provider default</NativeSelectOption>}
                 {parameter.values?.map(option => <NativeSelectOption key={option} value={option}>
                   {parameter.id === 'output_format' ? (option === 'gltf' ? 'glTF' : String(option).toUpperCase()) : option}
                 </NativeSelectOption>)}
               </NativeSelect> : parameter.kind === 'text' ? <Textarea id={id} value={value} disabled={disabled}
-                aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)} />
+                aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange({ [parameter.id]: event.target.value })} />
                 : <Input id={id} type="number" value={value} disabled={disabled}
                 readOnly={parameter.kind === 'fixed'} min={parameter.kind === 'fixed' ? undefined : parameter.min}
                 max={parameter.kind === 'fixed' ? undefined : parameter.max}
                 placeholder={parameter.default === null ? 'Provider default' : undefined}
                 step={parameter.kind === 'number' ? 'any' : 1}
-                aria-invalid={invalid || invalidInterval} aria-describedby={describedBy} onChange={event => onChange(parameter.id, event.target.value)} />}
+                aria-invalid={invalid || invalidInterval || (invalidBudget && parameter.id === 'memory_budget_gb')} aria-describedby={describedBy} onChange={event => onChange({ [parameter.id]: event.target.value })} />}
             </>}
             {(invalid || invalidInterval) && <FieldError id={`${id}-error`}>{invalidInterval ? 'Start must not exceed end.'
               : parameter.kind === 'text' ? `Use at most ${parameter.max_chars} characters and no NUL characters.`
@@ -194,5 +245,6 @@ export function GenerationParameterFields({ parameters, draft, cloud, disabled, 
       </FieldSet>
       </AccordionContent>
     </AccordionItem>)}
-  </Accordion>;
+    </Accordion>
+  </>;
 }
