@@ -136,6 +136,20 @@ Headless Chromium imports a generated two-material GLB via the file picker, runs
 
 The **Compression** regression verifies that the Studio result and the reimported download render the same four texture patches as the source. The download must be smaller and require `KHR_meshopt_compression`.
 
+### Local GLB regression benchmark
+
+After installing the browser test tools above, run from the repository root with local, static, indexed GLBs. Example fixtures: [Avocado](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Avocado) and [Damaged Helmet](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/DamagedHelmet) from Khronos glTF Sample Assets. The runner does not fetch or redistribute models. It creates temporary libraries, leaving the source files and normal inventory untouched.
+
+```sh
+cargo build --release --locked --bin meshharbor
+node apps/studio/e2e/benchmark-mesh.mjs /path/to/Avocado.glb /path/to/DamagedHelmet.glb
+node apps/studio/e2e/benchmark-mesh.mjs --operation mesh.cleanup /path/to/Avocado.glb
+```
+
+Each JSON line includes the input SHA-256, triangle and byte counts, operation report, wall time (CLI startup, processing, save and export, excluding import and preview) and peak CLI RSS in bytes where supported by macOS or GNU `/usr/bin/time`. Compare runs on the same machine with the same input hash. Timings are diagnostic, not pass/fail thresholds.
+
+The check compares vertex streams including UVs, embedded images, material bindings and triangle counts. It also compares a single fitted material view in Chromium/SwiftShader: a pixel counts as changed if any RGB channel differs by more than 18. A change across at least 3% of the viewport fails the smoke test. This does not certify surface accuracy, hidden faces or model inference quality.
+
 ### QuadriFlow release acceptance
 
 This test must run against a binary built with the **reviewed, signed production manifest** for the host, without `bundled-quadriflow`. It uses a fresh data directory, checks that installation is available but not yet active, then clicks **Install QuadriFlow** using the normal public release downloader. It checks native retopology on geometry-only and UV-seamed textured fixtures, the exported GLB and geometry-only quad OBJ, and a byte-identical original export. It does not substitute a runner, an unsigned package, or a local manifest.
