@@ -18,6 +18,7 @@ def load_model(cls, checkpoint, device):
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
     model = cls(**saved["config"]["args"])
     model.load_state_dict(saved["state_dict"], strict=True, assign=True)
+    mlx_kernels.prepare_flow(model)
     print(f"LATO.2 MLX loaded {Path(checkpoint).name}", flush=True)
     return model.to(device).eval(), saved["config"]
 
