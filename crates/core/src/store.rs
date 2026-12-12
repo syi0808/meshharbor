@@ -351,6 +351,7 @@ impl Store {
                 json_extract(metadata_json,'$.provider'), json_extract(metadata_json,'$.cloud_task_id')
              ) WHERE id=model_id AND json_extract(metadata_json,'$.cloud_task_id') IS NOT NULL;",
         )?;
+        library::migrate_model_views(&migration)?;
         migration.commit()?;
         Ok(Self {
             root,
@@ -387,10 +388,25 @@ impl Store {
         name: &str,
         bytes: &[u8],
         source_asset_id: Option<&str>,
+        views: Option<&crate::PosedGenerationInput>,
         mut metadata: Value,
     ) -> CoreResult<Asset> {
+        if bytes.is_empty() {
+            return Err(CoreError::InvalidInput("Asset file is empty.".into()));
+        }
         metadata["origin"] = Value::String("generated".into());
-        self.import_with_metadata(name, bytes, source_asset_id, "derived", metadata)
+        self.save_asset(
+            (
+                SavedName::Exact(sanitize_filename(name)?),
+                bytes,
+                inspect_asset(name, bytes)?,
+            ),
+            source_asset_id,
+            "derived",
+            metadata,
+            &[],
+            views,
+        )
     }
 
     pub(crate) fn import_hosted_generation(
@@ -414,6 +430,7 @@ impl Store {
             "derived",
             metadata,
             &[],
+            None,
         )
     }
 
@@ -479,6 +496,7 @@ impl Store {
             artifact_kind,
             extra_metadata,
             additional_artifacts,
+            None,
         )
     }
 
@@ -497,6 +515,7 @@ impl Store {
             "derived",
             metadata,
             artifacts,
+            None,
         )
     }
 
@@ -507,6 +526,7 @@ impl Store {
         artifact_kind: &str,
         extra_metadata: Value,
         additional_artifacts: &[(&str, &str, &[u8])],
+        views: Option<&crate::PosedGenerationInput>,
     ) -> CoreResult<Asset> {
         let mut metadata = descriptor.metadata;
         if let (Some(base), Some(extra)) = (metadata.as_object_mut(), extra_metadata.as_object()) {
@@ -669,6 +689,14 @@ impl Store {
                     created_at
                 ],
             )?;
+        }
+        if let Some(views) = views {
+            for view in &views.references {
+                transaction.execute(
+                    "INSERT INTO model_views(model_id,image_id) VALUES (?1,?2)",
+                    params![asset_id, view.asset_id],
+                )?;
+            }
         }
         if let Some(model_id) = model_id {
             if model_id == asset_id {
@@ -1178,6 +1206,28 @@ impl Store {
                 CoreError::NotFound(format!("Artifact '{artifact_id}' was not found."))
             })?;
         self.stored_path(&hash)
+    }
+
+    // A missing file is already gone. Never follow a symlink, including a
+    // dangling link, or treat permission failures as missing files.
+    fn existing_artifact_path(&self, hash: &str) -> CoreResult<Option<PathBuf>> {
+        let path = self.stored_path(hash)?;
+        for (entry, file) in [
+            (self.artifact_root.as_path(), false),
+            (path.parent().expect("hash parent"), false),
+            (&path, true),
+        ] {
+            let metadata = match fs::symlink_metadata(entry) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            };
+            if (file && !metadata.is_file()) || (!file && !metadata.is_dir()) {
+                return Err(CoreError::Conflict(
+                    "Expected a regular stored artifact.".into(),
+                ));
+            }
+        }
+        Ok(Some(path))
     }
 
     // Legacy storage_path values may be absolute or relative to a different
@@ -2009,7 +2059,13 @@ mod tests {
 
         let imported = store.import_asset("imported.glb", &bytes).unwrap();
         let generated = store
-            .import_generated_asset("generated.glb", &bytes, None, json!({"input_mode": "text"}))
+            .import_generated_asset(
+                "generated.glb",
+                &bytes,
+                None,
+                None,
+                json!({"input_mode": "text"}),
+            )
             .unwrap();
         assert!(generated.source_asset_id.is_none());
         assert!(generated.model.as_ref().unwrap().generated);

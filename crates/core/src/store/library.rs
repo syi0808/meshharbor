@@ -2,6 +2,32 @@
 use super::*;
 use schemars::JsonSchema;
 
+// Older server jobs recorded all views, but only the first was linked via
+// source_asset_id. Only recover unambiguous links to surviving images.
+pub(super) fn migrate_model_views(tx: &Transaction<'_>) -> CoreResult<()> {
+    if tx.table_exists(None, "model_views")? {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE model_views (
+            model_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+            image_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
+            PRIMARY KEY(model_id,image_id)
+         );
+         CREATE INDEX model_views_image_idx ON model_views(image_id);
+         INSERT OR IGNORE INTO model_views(model_id,image_id)
+         SELECT model.id, image.id FROM jobs j
+         JOIN assets model ON model.id=json_extract(j.result_json,'$.asset_id')
+         JOIN json_each(j.parameters_json,'$.view_input.references') ref
+         JOIN assets image ON image.id=CASE WHEN ref.type='object' THEN json_extract(ref.value,'$.asset_id') END
+         WHERE j.operation IN ('model.generate','image.generate') AND j.state='succeeded'
+           AND model.id=model.model_id AND model.source_asset_id=j.input_asset_id
+           AND json_extract(j.parameters_json,'$.view_input.references[0].asset_id')=j.input_asset_id
+           AND image.kind='image';",
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryStatus {
     pub stored_bytes: i64,
@@ -17,6 +43,12 @@ pub struct TrashEntry {
     pub name: String,
     pub kind: String,
     pub versions: i64,
+    /// One retained model that prevents permanent removal of this image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_by: Option<String>,
+    /// Only the offline CLI scans for missing files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_artifacts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -69,6 +101,16 @@ impl Store {
     }
 
     pub fn library_status(&self, cursor: Option<&str>) -> CoreResult<LibraryStatus> {
+        self.read_library_status(cursor, false)
+    }
+
+    /// The CLI needs the whole list. Use one read snapshot and aggregate the
+    /// library only once regardless of the number of trashed items.
+    pub fn library_overview(&self) -> CoreResult<LibraryStatus> {
+        self.read_library_status(None, true)
+    }
+
+    fn read_library_status(&self, cursor: Option<&str>, all: bool) -> CoreResult<LibraryStatus> {
         let conn = self.connection.lock().expect("SQLite mutex poisoned");
         let tx = conn.unchecked_transaction()?;
         // Count shared files once, and only count a file as reclaimable when
@@ -91,21 +133,52 @@ impl Store {
             .prepare(
                 "SELECT l.root_id, COALESCE(l.label,a.name), a.kind,
                     CASE WHEN a.model_id IS NULL THEN 1
-                         ELSE (SELECT COUNT(*) FROM assets WHERE model_id=l.root_id) END
+                         ELSE (SELECT COUNT(*) FROM assets WHERE model_id=l.root_id) END,
+                    CASE WHEN a.kind='image' THEN (
+                        SELECT COALESCE(label, model.name) FROM assets model
+                        LEFT JOIN library_items kept ON kept.root_id=model.id
+                        WHERE model.id IN (
+                            SELECT id FROM assets WHERE source_asset_id=a.id
+                            UNION SELECT model_id FROM model_views WHERE image_id=a.id
+                        ) AND COALESCE(kept.trashed,0)=0 ORDER BY model.id LIMIT 1
+                    ) END
                  FROM library_items l JOIN assets a ON a.id=l.root_id
-                 WHERE l.trashed=1 AND l.root_id>?1 ORDER BY l.root_id LIMIT 51",
+                 WHERE l.trashed=1 AND l.root_id>?1 ORDER BY l.root_id LIMIT ?2",
             )?
-            .query_map([cursor.unwrap_or("")], |row| {
-                Ok(TrashEntry {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: row.get(2)?,
-                    versions: row.get(3)?,
-                })
-            })?
+            .query_map(
+                params![cursor.unwrap_or(""), if all { -1 } else { 51 }],
+                |row| {
+                    Ok(TrashEntry {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        kind: row.get(2)?,
+                        versions: row.get(3)?,
+                        required_by: row.get(4)?,
+                        missing_artifacts: vec![],
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = (trash.len() > 50).then(|| trash[49].id.clone());
-        trash.truncate(50);
+        let next_cursor = (!all && trash.len() > 50).then(|| trash[49].id.clone());
+        if all {
+            let mut files = tx.prepare(
+                "SELECT l.root_id,f.id,f.sha256 FROM library_items l
+                 JOIN assets a ON COALESCE(a.model_id,a.id)=l.root_id
+                 JOIN artifacts f ON f.asset_id=a.id WHERE l.trashed=1",
+            )?;
+            let mut rows = files.query([])?;
+            while let Some(row) = rows.next()? {
+                let root: String = row.get(0)?;
+                let hash: String = row.get(2)?;
+                if self.existing_artifact_path(&hash)?.is_none()
+                    && let Ok(index) = trash.binary_search_by(|entry| entry.id.cmp(&root))
+                {
+                    trash[index].missing_artifacts.push(row.get(1)?);
+                }
+            }
+        } else {
+            trash.truncate(50);
+        }
         tx.commit()?;
         Ok(LibraryStatus {
             stored_bytes,
@@ -128,6 +201,7 @@ impl Store {
         )?;
         let blocked: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM assets WHERE source_asset_id IN removed AND id NOT IN removed)
+             OR EXISTS(SELECT 1 FROM model_views WHERE image_id IN removed AND model_id NOT IN removed)
              OR EXISTS(SELECT 1 FROM jobs WHERE state NOT IN ('failed','cancelled','succeeded'))",
             [],
             |row| row.get(0),
@@ -146,21 +220,12 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         let paths = files
             .iter()
-            .map(|hash| {
-                let path = self.stored_path(hash)?;
-                if !fs::symlink_metadata(&self.artifact_root)?.is_dir()
-                    || !fs::symlink_metadata(path.parent().expect("hash parent"))?.is_dir()
-                    || !fs::symlink_metadata(&path)?.is_file()
-                {
-                    return Err(CoreError::Conflict(
-                        "Expected a regular stored artifact.".into(),
-                    ));
-                }
-                Ok(path)
-            })
+            .filter_map(|hash| self.existing_artifact_path(hash).transpose())
             .collect::<CoreResult<Vec<_>>>()?;
+        let removed_files = paths.len() as u64;
         tx.execute_batch(
             "UPDATE jobs SET input_asset_id=NULL WHERE input_asset_id IN removed;
+            DELETE FROM model_views WHERE model_id IN removed;
             DELETE FROM library_items WHERE root_id IN removed;
             DELETE FROM model_heads WHERE model_id IN removed;
             DELETE FROM artifacts WHERE asset_id IN removed;
@@ -180,7 +245,7 @@ impl Store {
                 "Trash entries removed, but {failures} unreferenced files could not be deleted."
             )));
         }
-        Ok(files.len() as u64)
+        Ok(removed_files)
     }
 
     /// Create a portable snapshot of the SQLite inventory, history and
@@ -286,7 +351,164 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{GenerationReference, GenerationViewMode, OrbitCamera, PosedGenerationInput};
     use serde_json::json;
+
+    fn posed_input(store: &Store, mode: GenerationViewMode, count: u32) -> PosedGenerationInput {
+        let references = (1..=count)
+            .map(|width| GenerationReference {
+                asset_id: store
+                    .import_asset("view.png", &crate::glb::test_png_with_dimensions(width, 1))
+                    .unwrap()
+                    .id,
+                camera: (mode == GenerationViewMode::Custom).then_some(OrbitCamera {
+                    azimuth_degrees: width as f64 * 45.,
+                    elevation_degrees: 0.,
+                    distance: 1.,
+                    fov_degrees: 45.,
+                }),
+            })
+            .collect();
+        let views = PosedGenerationInput { mode, references };
+        views.validate().unwrap();
+        views
+    }
+
+    fn generated_model(store: &Store, views: &PosedGenerationInput) -> Asset {
+        let mesh = crate::glb::encode_position_only_glb(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            &[0, 1, 2],
+        )
+        .unwrap();
+        store
+            .import_generated_asset(
+                "posed.glb",
+                &mesh,
+                Some(&views.references[0].asset_id),
+                Some(views),
+                json!({}),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn every_view_is_protected_until_all_dependent_models_are_trashed() {
+        use GenerationViewMode::*;
+        for (mode, count) in [(Four, 4), (Six, 6), (Custom, 3)] {
+            let root = super::super::tests::temp_dir();
+            let store = Store::open(&root).unwrap();
+            let views = posed_input(&store, mode, count);
+            let first = generated_model(&store, &views);
+            let second = generated_model(&store, &views);
+            store.organize(&first.id, LibraryAction::Trash).unwrap();
+            for view in views.references.iter().rev() {
+                store
+                    .organize(&view.asset_id, LibraryAction::Trash)
+                    .unwrap();
+                assert!(matches!(
+                    store.empty_trash_exclusive(),
+                    Err(CoreError::Conflict(_))
+                ));
+            }
+            let status = store.library_overview().unwrap();
+            assert_eq!(
+                status
+                    .trash
+                    .iter()
+                    .filter(|item| item.required_by.as_deref() == Some("posed.glb"))
+                    .count(),
+                count as usize
+            );
+            store.organize(&second.id, LibraryAction::Trash).unwrap();
+            assert_eq!(store.empty_trash_exclusive().unwrap(), u64::from(count) + 1);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovers_legacy_view_links_from_completed_jobs() {
+        let root = super::super::tests::temp_dir();
+        let store = Store::open(&root).unwrap();
+        let views = posed_input(&store, GenerationViewMode::Four, 4);
+        let model = generated_model(&store, &views);
+        let job = store
+            .create_running_job(
+                "model.generate",
+                Some(&views.references[0].asset_id),
+                &json!({"view_input":views}),
+            )
+            .unwrap();
+        store
+            .finish_job(&job.id, Ok(json!({"asset_id":model.id})))
+            .unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE model_views")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        store
+            .organize(&views.references[3].asset_id, LibraryAction::Trash)
+            .unwrap();
+        assert_eq!(
+            store.library_status(None).unwrap().trash[0].required_by,
+            Some(model.name)
+        );
+        assert!(matches!(
+            store.empty_trash_exclusive(),
+            Err(CoreError::Conflict(_))
+        ));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_preview_includes_every_page_and_missing_files_do_not_block_purge() {
+        let root = super::super::tests::temp_dir();
+        let store = Store::open(&root).unwrap();
+        let png = crate::glb::test_png_with_dimensions(1, 1);
+        for _ in 0..51 {
+            let image = store.import_asset("image.png", &png).unwrap();
+            store.organize(&image.id, LibraryAction::Trash).unwrap();
+        }
+        let first = store.library_status(None).unwrap();
+        assert_eq!(first.trash.len(), 50);
+        assert_eq!(
+            store
+                .library_status(first.next_cursor.as_deref())
+                .unwrap()
+                .trash
+                .len(),
+            1
+        );
+        let image = store.get_asset(&first.trash[0].id).unwrap().unwrap();
+        let path = store.artifact_path(&image.artifacts[0].id).unwrap();
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            assert!(store.empty_trash_exclusive().is_err());
+            fs::remove_file(&path).unwrap();
+        }
+        let preview = store.library_overview().unwrap();
+        assert_eq!(preview.trash.len(), 51);
+        assert!(preview.next_cursor.is_none());
+        assert!(
+            preview
+                .trash
+                .iter()
+                .all(|item| item.missing_artifacts.len() == 1)
+        );
+        assert!(store.backup_snapshot(&root.join("backup")).is_err());
+        assert_eq!(store.empty_trash_exclusive().unwrap(), 0);
+        assert!(store.library_overview().unwrap().trash.is_empty());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn purging_requires_complete_dependencies_and_idle_jobs() {
         let root = super::super::tests::temp_dir();
@@ -300,7 +522,13 @@ mod tests {
         )
         .unwrap();
         let model = store
-            .import_generated_asset("image-generated.glb", &mesh, Some(&image.id), json!({}))
+            .import_generated_asset(
+                "image-generated.glb",
+                &mesh,
+                Some(&image.id),
+                None,
+                json!({}),
+            )
             .unwrap();
         store
             .organize(
