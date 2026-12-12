@@ -275,10 +275,10 @@ fn prepare_directories(root: &Path) -> CoreResult<PathBuf> {
 }
 
 fn read_tools(root: &Path, manifest: &str) -> Option<Tools> {
-    if !managed_file_size(root, manifest)
+    if managed_file_size(root, manifest)
         .ok()
         .flatten()
-        .is_some_and(|size| size < 8192)
+        .is_none_or(|size| size >= 8192)
     {
         return None;
     }

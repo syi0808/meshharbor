@@ -359,16 +359,15 @@ impl GenerationOptions {
     }
 
     pub fn validate_primary_image(&self, asset_id: &str) -> CoreResult<()> {
-        if let Some(input) = &self.view_input {
-            if input
+        if let Some(input) = &self.view_input
+            && input
                 .references
                 .first()
                 .is_none_or(|reference| reference.asset_id != asset_id)
-            {
-                return Err(CoreError::InvalidInput(
-                    "The first view must match the job’s primary image.".into(),
-                ));
-            }
+        {
+            return Err(CoreError::InvalidInput(
+                "The first view must match the job’s primary image.".into(),
+            ));
         }
         Ok(())
     }

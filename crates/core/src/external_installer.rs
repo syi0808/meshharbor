@@ -389,71 +389,6 @@ impl ExternalProfile {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    use crate::external_generation::PROFILES;
-
-    #[test]
-    fn pinned_downloads_cover_every_generation_file() {
-        for profile in PROFILES {
-            let mut downloaded = BTreeSet::new();
-            for snapshot in snapshots(profile.id) {
-                assert_eq!(snapshot.revision.len(), 40);
-                assert!(
-                    snapshot
-                        .revision
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit())
-                );
-                assert!(!snapshot.files.is_empty());
-                assert_eq!(snapshot.repo == DINO_REPO, snapshot.directory == "dinov3");
-                for file in snapshot.files {
-                    assert!(downloaded.insert(format!("{}/{file}", snapshot.directory)));
-                }
-            }
-            let expected = if profile.id == "triposg-mlx" {
-                TRIPOSG_CUDA_FILES
-                    .iter()
-                    .map(|file| format!("original/{file}"))
-                    .collect()
-            } else {
-                profile
-                    .required_model_files()
-                    .into_iter()
-                    .filter(|file| !(lato2::is_backend(profile.id) && file.starts_with("dinov2/")))
-                    .collect()
-            };
-            assert_eq!(downloaded, expected, "{}", profile.id);
-        }
-    }
-
-    #[test]
-    fn model_removal_keeps_environment_and_existing_operator_install() {
-        let root = env::temp_dir().join(format!("meshharbor-install-{}", uuid::Uuid::new_v4()));
-        let profile = ExternalProfile::find(TRELLIS_TEXT_MLX_ID).unwrap();
-        let legacy = root.join("runtimes/trellis-text-mlx/weights");
-        let managed = profile.managed_root(&root);
-        fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(managed.join("weights")).unwrap();
-        fs::create_dir(managed.join(".venv")).unwrap();
-        fs::create_dir_all(managed.join("home/.cache/huggingface/xet")).unwrap();
-        assert!(profile.remove_models(&root).is_err());
-        assert!(managed.join("weights").exists());
-        fs::write(managed.join(OWNER_FILE), profile.id).unwrap();
-        assert!(profile.removable_model_files(&root).unwrap());
-        profile.remove_models(&root).unwrap();
-        assert!(!managed.join("weights").exists());
-        assert!(!managed.join("home/.cache/huggingface/xet").exists());
-        assert!(managed.join(".venv").exists());
-        assert!(legacy.exists());
-        assert!(!profile.removable_model_files(&root).unwrap());
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
 pub(crate) struct Installer<'a> {
     runtime: &'a Path,
     environment: &'a ModelEnvironment,
@@ -895,5 +830,70 @@ impl<'a> Installer<'a> {
             .arg(source);
         self.execution
             .visible(command, "Managed backend import or GPU preflight failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::external_generation::PROFILES;
+
+    #[test]
+    fn pinned_downloads_cover_every_generation_file() {
+        for profile in PROFILES {
+            let mut downloaded = BTreeSet::new();
+            for snapshot in snapshots(profile.id) {
+                assert_eq!(snapshot.revision.len(), 40);
+                assert!(
+                    snapshot
+                        .revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+                );
+                assert!(!snapshot.files.is_empty());
+                assert_eq!(snapshot.repo == DINO_REPO, snapshot.directory == "dinov3");
+                for file in snapshot.files {
+                    assert!(downloaded.insert(format!("{}/{file}", snapshot.directory)));
+                }
+            }
+            let expected = if profile.id == "triposg-mlx" {
+                TRIPOSG_CUDA_FILES
+                    .iter()
+                    .map(|file| format!("original/{file}"))
+                    .collect()
+            } else {
+                profile
+                    .required_model_files()
+                    .into_iter()
+                    .filter(|file| !(lato2::is_backend(profile.id) && file.starts_with("dinov2/")))
+                    .collect()
+            };
+            assert_eq!(downloaded, expected, "{}", profile.id);
+        }
+    }
+
+    #[test]
+    fn model_removal_keeps_environment_and_existing_operator_install() {
+        let root = env::temp_dir().join(format!("meshharbor-install-{}", uuid::Uuid::new_v4()));
+        let profile = ExternalProfile::find(TRELLIS_TEXT_MLX_ID).unwrap();
+        let legacy = root.join("runtimes/trellis-text-mlx/weights");
+        let managed = profile.managed_root(&root);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(managed.join("weights")).unwrap();
+        fs::create_dir(managed.join(".venv")).unwrap();
+        fs::create_dir_all(managed.join("home/.cache/huggingface/xet")).unwrap();
+        assert!(profile.remove_models(&root).is_err());
+        assert!(managed.join("weights").exists());
+        fs::write(managed.join(OWNER_FILE), profile.id).unwrap();
+        assert!(profile.removable_model_files(&root).unwrap());
+        profile.remove_models(&root).unwrap();
+        assert!(!managed.join("weights").exists());
+        assert!(!managed.join("home/.cache/huggingface/xet").exists());
+        assert!(managed.join(".venv").exists());
+        assert!(legacy.exists());
+        assert!(!profile.removable_model_files(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 }
