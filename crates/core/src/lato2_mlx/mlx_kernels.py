@@ -178,8 +178,34 @@ def _vertex_phases(source, rope):
     return phases
 
 
-def _attention_layout(q, k, v):
-    return tuple(mx.contiguous(item.transpose(1, 0, 2)[None]) for item in (q, k, v))
+def _attention_layout(*heads):
+    return tuple(mx.contiguous(item.transpose(1, 0, 2)[None]) for item in heads)
+
+
+class FlowKVCache:
+    """One conditioning snapshot shared by the frozen blocks of one flow."""
+
+    def __init__(self, project):
+        self._project = project
+        self._snapshot = None
+        self._kv = {}
+
+    def keys_values(self, layer, context):
+        # V-Flow reuses the input, T-Flow rebuilds it. Compare FP32 bits,
+        # not object identity or storage addresses (including in-place edits).
+        bits = context.view(torch.int32)
+        if self._snapshot is None or not torch.equal(bits, self._snapshot):
+            self._snapshot = bits.clone()
+            self._kv.clear()
+        if layer not in self._kv:
+            self._kv[layer] = self._project(layer, context)
+        return self._kv[layer]
+
+
+def _vertex_kv(layer, context):
+    heads = layer.num_heads
+    kv = _project(layer.to_kv, array(context)).reshape(-1, 2, heads, layer.channels // heads)
+    return _attention_layout(kv[:, 0], kv[:, 1])
 
 
 def _supports_vertex_heads(layer, source, packed):
@@ -215,9 +241,12 @@ def _verify_heads(reference, fused, *args):
 class VertexAttention(nn.Module):
     """The pinned single-mesh V-Flow uses full attention and no padding."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, *, share_guidance=False, kv_cache=None):
         super().__init__()
         self.layer = layer
+        self._share_guidance = share_guidance
+        self._pending_guidance = None
+        self._kv_cache = kv_cache
         self._null_shape = None
         self._heads_verified = None
 
@@ -233,6 +262,17 @@ class VertexAttention(nn.Module):
         if supported:
             self._heads_verified = _verify_heads(reference, _metal_vertex_heads, layer, source, packed)
         return reference
+
+    def _take_guidance_output(self, source, features):
+        # The two CFG branches have the same input up to the first cross-
+        # attention. Consume a match once, checking the actual projection
+        # input and rotary inputs rather than relying on the order of calls.
+        previous, coords, freqs, output = self._pending_guidance
+        self._pending_guidance = None
+        if (torch.equal(coords, source.coords) and torch.equal(freqs, self.layer.rope.freqs)
+                and mx.array_equal(previous.view(mx.uint16), features.view(mx.uint16)).item()):
+            return output
+        return None
 
     def forward(self, source, context=None):
         layer = self.layer
@@ -251,16 +291,27 @@ class VertexAttention(nn.Module):
         null = context is not None and context.shape[1] and not torch.count_nonzero(context)
         if null and self._null_shape == (x.shape, context.shape):
             return source.replace(self._null_row.expand_as(x).clone())
+        features = array(x)
         if context is None:
-            packed = _project(layer.to_qkv, array(x)).reshape(len(x), 3, heads, width)
+            if self._pending_guidance is not None:
+                cached = self._take_guidance_output(source, features)
+                if cached is not None:
+                    return source.replace(tensor(cached, x.dtype))
+            packed = _project(layer.to_qkv, features).reshape(len(x), 3, heads, width)
             qkv = self._self_heads(source, packed)
         else:
-            q = _project(layer.to_q, array(x)).reshape(len(x), heads, width)
-            kv = _project(layer.to_kv, array(context)).reshape(-1, 2, heads, width)
-            qkv = _attention_layout(q, kv[:, 0], kv[:, 1])
+            q = _project(layer.to_q, features).reshape(len(x), heads, width)
+            # The all-zero branch has its own single-row shortcut above.
+            # It must not evict the positive context between guidance steps.
+            kv = (_vertex_kv(layer, context) if null or self._kv_cache is None
+                  else self._kv_cache.keys_values(layer, context))
+            qkv = _attention_layout(q) + kv
         attended = mx.fast.scaled_dot_product_attention(*qkv, scale=width ** -0.5)
         output = attended[0].transpose(1, 0, 2).reshape(len(x), layer.channels)
-        result = tensor(_project(layer.to_out, output), x.dtype)
+        projected = _project(layer.to_out, output)
+        result = tensor(projected, x.dtype)
+        if context is None and self._share_guidance:
+            self._pending_guidance = features, source.coords.clone(), layer.rope.freqs.clone(), projected
         if null and torch.equal(result, result[:1].expand_as(result)):
             self._null_row = result[:1].clone()
             self._null_shape = (x.shape, context.shape)
@@ -334,24 +385,9 @@ def _metal_topology_heads(packed, norms, phases):
     return tuple(heads[i] for i in range(parts))
 
 
-class TopologyKVCache:
-    """One conditioning snapshot shared by the frozen blocks of one T-Flow."""
-
-    def __init__(self):
-        self._snapshot = None
-        self._kv = {}
-
-    def keys_values(self, layer, context):
-        # The upstream flow rebuilds cond_emb every step. Compare contents,
-        # not object identity or storage addresses (including in-place edits).
-        bits = context.view(torch.int32)
-        if self._snapshot is None or not torch.equal(bits, self._snapshot):
-            self._snapshot = bits.clone()
-            self._kv.clear()
-        if layer not in self._kv:
-            k, v = layer.kv_ca(context).view(1, -1, 2, 12, 64).permute(2, 0, 3, 1, 4)
-            self._kv[layer] = array(layer.norm_k_ca(k)), array(v)
-        return self._kv[layer]
+def _topology_kv(layer, context):
+    k, v = layer.kv_ca(context).view(1, -1, 2, 12, 64).permute(2, 0, 3, 1, 4)
+    return array(layer.norm_k_ca(k)), array(v)
 
 
 def _topology_attention(projection, heads, valid):
@@ -448,7 +484,7 @@ def prepare_model(model):
     vertex = type(model).__name__ == "VertexSLatFlowModel"
     if not vertex and type(model).__name__ != "TopologySiTFlow":
         return
-    cache = None if vertex else TopologyKVCache()
+    cache = FlowKVCache(_vertex_kv if vertex else _topology_kv)
     for index, block in enumerate(model.blocks):
         parent = block.mlp if vertex else block
         layers = parent.mlp
@@ -457,9 +493,10 @@ def prepare_model(model):
         if vertex:
             own, cross = block.self_attn, block.cross_attn
             if own.attn_mode == "full" and own.use_rope and own.qk_rms_norm:
-                block.self_attn = VertexAttention(own)
+                share = index == 0 and type(own.rope).__name__ == "RotaryPositionEmbedder"
+                block.self_attn = VertexAttention(own, share_guidance=share)
             if cross.attn_mode == "full" and not cross.qk_rms_norm:
-                block.cross_attn = VertexAttention(cross)
+                block.cross_attn = VertexAttention(cross, kv_cache=cache)
         elif _matches_topology_block(block) and type(model.rope).__name__ == "RotaryPositionPhasesEmbedder":
             model.blocks[index] = TopologyBlock(block, model.rope.apply_rotary_embedding, cache)
 
