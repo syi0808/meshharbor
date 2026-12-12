@@ -1039,6 +1039,10 @@ fn api_router_with_statuses(
         .route("/api/v1/jobs/{job_id}/steps", get(api_job_steps))
         .route("/api/v1/jobs/{job_id}/cancel", post(api_cancel_job))
         .route("/api/v1/jobs/{job_id}/retry", post(api_retry_job))
+        .route(
+            "/api/v1/jobs/{job_id}/recover-cloud",
+            post(cloud_generation::recover),
+        )
         .route("/api/v1/artifacts/{artifact_id}", get(api_read_artifact))
         .fallback(api_studio_fallback)
         .layer(axum::Extension(

@@ -197,6 +197,8 @@ pub(crate) enum Jobs {
     Show { job_id: String },
     /// Read the persisted timeline and redacted command logs.
     Steps { job_id: String },
+    /// Download an existing hosted result without submitting a new paid task.
+    RecoverCloud { job_id: String },
     /// Start a new attempt with the recorded inputs and options.
     Retry {
         job_id: String,
@@ -758,6 +760,9 @@ impl Client {
             }
             Jobs::Show { job_id } => self.get(&["jobs", &job_id]).await,
             Jobs::Steps { job_id } => self.get(&["jobs", &job_id, "steps"]).await,
+            Jobs::RecoverCloud { job_id } => {
+                self.post(&["jobs", &job_id, "recover-cloud"], None).await
+            }
             Jobs::Retry {
                 job_id,
                 confirm_download,

@@ -302,6 +302,11 @@ fn document() -> Value {
         "/jobs/{job_id}/steps",
         "Get execution steps and command logs",
     );
+    api.post::<Job>(
+        "/jobs/{job_id}/recover-cloud",
+        "Retrieve an existing cloud result without submitting paid tasks",
+        202,
+    );
     api.post::<Job>("/jobs/{job_id}/cancel", "Request job cancellation", 200)
         .query::<CancelJobQuery>();
     api.post::<Job>(
