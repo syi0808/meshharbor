@@ -1,5 +1,5 @@
-import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, MagnifyingGlassIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assetComparisonPairForSelection,
   assetComparisonPairFromJob,
@@ -35,7 +35,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { InventorySearch } from './InventorySearch';
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
 import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from '@/components/ui/native-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -46,7 +46,6 @@ import { Spinner } from '@/components/ui/spinner';
 import { Toaster } from '@/components/ui/sonner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
-import { ModelPreview } from './ModelPreview';
 import { BlenderExport } from './BlenderExport';
 import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
@@ -55,7 +54,7 @@ import { Disclosure } from './Disclosure';
 import { createPreviewLoader } from './preview-requests';
 import { CloudNotice } from './CloudNotice';
 import { LibraryManager } from './LibraryManager';
-import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters, type AssetOriginFilter } from './inventory';
+import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
 import { JOB_PAGE_SIZE, generationJobName, jobStage, mergeJobRecords } from './job-activity';
 import { MeshStudy } from './MeshStudy';
@@ -72,6 +71,8 @@ import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
 import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, Operation, PosedViewMode, RuntimeBackendId, RuntimeInfo } from './types';
+
+const ModelPreview = lazy(async () => ({ default: (await import('./ModelPreview')).ModelPreview }));
 
 type Connection = 'disconnected' | 'connecting' | 'connected';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
@@ -1071,8 +1072,12 @@ export function App() {
     };
     setBusy(true);
     try {
-      const result = await importAssetBatch(files, async (file, kind) =>
-        kind === 'image' ? api.importImage(file) : api.importGlb(file), setImportProgress);
+      let firstUpload: File | undefined;
+      const result = await importAssetBatch(files, async (file, kind) => {
+        const asset = await (kind === 'image' ? api.importImage(file) : api.importGlb(file));
+        firstUpload ??= file;
+        return asset;
+      }, setImportProgress);
       let refreshError: string | null = null;
       let filtersToRefresh = assetFiltersRef.current;
       if (result.assets.length > 0) {
@@ -1110,6 +1115,7 @@ export function App() {
           comparisonPairRef.current = null;
           setComparisonPair(null);
           selectAssetId(result.assets[0].id);
+          if (firstUpload) loadPreview.rememberImport(result.assets[0], firstUpload);
           setReportJob(null);
         }
 
@@ -1811,63 +1817,13 @@ export function App() {
                     <Button variant="ghost" size="icon-sm" aria-label="Refresh assets" title="Refresh assets"
                       onClick={() => void refreshAssets()} disabled={connection !== 'connected'}><ArrowsClockwiseIcon aria-hidden="true" /></Button>
                   </div>
-                {showLibraryFilters && <><form role="search" aria-label="Asset inventory" onSubmit={(event) => {
-                  event.preventDefault();
-                  applyAssetBrowserFilters({ ...assetFilters, query: assetSearchInput.trim() });
-                }}>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="asset-filename"
-                      aria-label="Search assets by filename"
-                      type="search"
-                      maxLength={256}
-                      value={assetSearchInput}
-                      onChange={(event) => {
-                        assetBrowserInteractionRevision.current += 1;
-                        assetSearchInputRef.current = event.currentTarget.value;
-                        setAssetSearchInput(event.currentTarget.value);
-                      }}
-                      placeholder="Search assets"
-                    />
-                    <InputGroupAddon align="inline-end" className="py-0">
-                      <InputGroupButton type="submit" aria-label="Search" title="Search" size="icon-xs"
-                        disabled={connection !== 'connected'}><MagnifyingGlassIcon aria-hidden="true" /></InputGroupButton>
-                    </InputGroupAddon>
-                  </InputGroup>
-                </form>
-                <Disclosure className="min-w-0 text-muted-foreground" title={hasActiveAssetFilters ? 'Filters · Active' : 'Filters'}>
-                  <div className="mt-2 grid gap-2">
-                  {assetFilters.kind === 'mesh' && <Field orientation="horizontal">
-                    <Checkbox id="show-all-versions" checked={assetFilters.allVersions === true} disabled={connection !== 'connected'}
-                      onCheckedChange={checked => applyAssetBrowserFilters({ ...assetFilters, allVersions: checked === true })} />
-                    <FieldLabel htmlFor="show-all-versions">Show all mesh versions</FieldLabel>
-                  </Field>}
-                  <Field className="min-w-0">
-                    <FieldLabel htmlFor="asset-origin">Origin</FieldLabel>
-                    <NativeSelect
-                      className="w-full"
-                      id="asset-origin"
-                      aria-label="Filter assets by origin"
-                      value={assetFilters.origin}
-                      disabled={connection !== 'connected'}
-                      onChange={(event) => applyAssetBrowserFilters({
-                        ...assetFilters,
-                        query: assetSearchInput.trim(),
-                        origin: event.currentTarget.value as AssetOriginFilter,
-                      })}
-                    >
-                      <NativeSelectOption value="all">All assets</NativeSelectOption>
-                      <NativeSelectOption value="original">{assetFilters.kind === 'mesh' && !assetFilters.allVersions ? 'Imported models' : 'Originals'}</NativeSelectOption>
-                      <NativeSelectOption value="derived">{assetFilters.kind === 'mesh' && !assetFilters.allVersions ? 'Generated models' : 'Generated or derived assets'}</NativeSelectOption>
-                    </NativeSelect>
-                  </Field>
-                  {hasActiveAssetFilters && (
-                    <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={() => applyAssetBrowserFilters({ ...EMPTY_ASSET_BROWSER_FILTERS, kind: assetFilters.kind })}>
-                      Clear filters
-                    </Button>
-                  )}
-                  </div>
-                </Disclosure></>}
+                {showLibraryFilters && <InventorySearch filters={assetFilters} active={hasActiveAssetFilters}
+                  disabled={connection !== 'connected'} query={assetSearchInput} onApply={applyAssetBrowserFilters}
+                  onSearchInput={value => {
+                    assetBrowserInteractionRevision.current += 1;
+                    assetSearchInputRef.current = value;
+                    setAssetSearchInput(value);
+                  }} />}
                 <Disclosure className="min-w-0 text-muted-foreground" title="Find by ID">
                   <form className="mt-2 grid gap-2" onSubmit={event => { event.preventDefault(); void openStoredAsset(storedItemId.trim()); }}>
                     <Field>
@@ -1962,7 +1918,9 @@ export function App() {
                   aria-labelledby={selectedComparisonPair ? `preview-tab-${activeView}` : undefined}
                   tabIndex={selectedComparisonPair ? 0 : undefined}
                   className="flex min-h-0 flex-1 flex-col">
-                  <ModelPreview asset={previewAsset} comparison={previewComparison} loadModel={loadPreview} onError={reportPreviewError} theme={theme} />
+                  <Suspense fallback={<Spinner role="status" aria-label="Opening preview" className="m-auto" />}>
+                    <ModelPreview asset={previewAsset} comparison={previewComparison} loadModel={loadPreview} onError={reportPreviewError} theme={theme} />
+                  </Suspense>
                 </div>
                 {showVersionStats && <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t bg-card px-3 py-2 text-xs tabular-nums text-muted-foreground [&_strong]:font-medium [&_strong]:text-foreground" role="group" aria-label="Original to result comparison">
                   {typeof beforeTriangles === 'number' && typeof afterTriangles === 'number' && <span>Triangles <strong>{beforeTriangles.toLocaleString()} → {afterTriangles.toLocaleString()}</strong></span>}

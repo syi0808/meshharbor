@@ -126,7 +126,23 @@ test('cold thumbnail and viewport share one transfer, then WebGL rests until dis
   await chooser.setFiles({ name: 'cold.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() });
   await expect(page.locator('img[data-asset-thumbnail]')).toHaveJSProperty('naturalWidth', 320);
   await expect.poll(() => page.evaluate(() => window.viewportDraws)).toBeGreaterThan(0);
-  expect(responses).toEqual([200]);
+  expect(responses).toEqual([]); // Fresh import reuses the accepted local bytes.
+  // Simulate an existing library opened without any cached thumbnails.
+  await page.goto('about:blank');
+  const fresh = await page.context().browser().newPage();
+  try {
+    fresh.on('response', response => {
+      if (response.url().includes('/api/v1/artifacts/')) responses.push(response.status());
+    });
+    await fresh.goto(studioOrigin);
+    await expect(fresh.locator('img[data-asset-thumbnail]')).toHaveJSProperty('naturalWidth', 320);
+    await expect(fresh.getByRole('group', { name: 'Viewport controls' })).toBeVisible();
+    expect(responses).toEqual([200]);
+  } finally {
+    await fresh.close();
+  }
+  await page.goto(studioOrigin);
+  await expect.poll(() => page.evaluate(() => window.viewportDraws)).toBeGreaterThan(0);
   const stableFrame = () => page.evaluate(async () => {
     const before = window.viewportDraws;
     for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);

@@ -130,11 +130,22 @@ test('edits stay on one inventory card and restored versions survive reload', as
 
 test('Studio can still highlight and isolate parts on a legacy split asset', async ({ page, studioOrigin }) => {
   const name = 'legacy-parts.glb';
+  function markSeparated(asset) {
+    asset.metadata.operation = 'mesh.separate_parts';
+    asset.metadata.report = { output_primitives: 2, grouped_components: 0 };
+  }
+  // Inventory refresh and the import response describe the same stored model,
+  // regardless of which one completes before the viewport module loads.
+  await page.route('**/api/v1/models?*', async route => {
+    const response = await route.fetch({ headers: { ...route.request().headers(), origin: studioOrigin } });
+    const body = await response.json();
+    for (const asset of body.items) if (asset.name === name) markSeparated(asset);
+    await route.fulfill({ response, json: body });
+  });
   await page.route(`**/api/v1/assets?filename=${name}`, async route => {
     const response = await route.fetch();
     const asset = await response.json();
-    asset.metadata.operation = 'mesh.separate_parts';
-    asset.metadata.report = { output_primitives: 2, grouped_components: 0 };
+    markSeparated(asset);
     await route.fulfill({ response, json: asset });
   });
   await page.goto(studioOrigin);

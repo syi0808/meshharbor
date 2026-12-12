@@ -7,6 +7,7 @@ import { fixtureTriangles, inspectTexturedGlb, texturedGlb } from './textured-gl
 test('Studio downloads the Blender add-on and sends the selected compressed version', async ({ page, studioOrigin }) => {
   const source = texturedGlb();
   await page.goto(studioOrigin);
+  await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   await page.getByLabel('Choose GLB files').setInputFiles({
     name: 'panels.glb', mimeType: 'model/gltf-binary', buffer: source,
   });

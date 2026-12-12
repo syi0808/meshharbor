@@ -17,15 +17,18 @@ export function createPreviewLoader(
   let recent: { id: string; blob: Blob } | undefined;
   let expiry: ReturnType<typeof setTimeout>;
 
+  function remember(id: string, blob: Blob) {
+    if (id !== selected()) return;
+    recent = { id, blob };
+    clearTimeout(expiry);
+    expiry = setTimeout(() => { recent = undefined; }, 2000);
+  }
+
   function start(asset: Asset): Transfer {
     const { id } = asset;
     const controller = new AbortController();
     const promise = download(asset, controller.signal).then(blob => {
-      if (!controller.signal.aborted && id === selected()) {
-        recent = { id, blob };
-        clearTimeout(expiry);
-        expiry = setTimeout(() => { recent = undefined; }, 2000);
-      }
+      if (!controller.signal.aborted) remember(id, blob);
       return blob;
     }).finally(() => {
       if (active.get(id)?.controller === controller) active.delete(id);
@@ -35,7 +38,7 @@ export function createPreviewLoader(
     return transfer;
   }
 
-  return async (asset: Asset, signal?: AbortSignal): Promise<Blob> => {
+  const load = async (asset: Asset, signal?: AbortSignal): Promise<Blob> => {
     signal?.throwIfAborted();
     const { id } = asset;
     if (recent?.id === id) return recent.blob;
@@ -55,4 +58,14 @@ export function createPreviewLoader(
       }
     }
   };
+
+  // For a newly accepted, byte-preserving import the browser already owns
+  // the source. Use its immutable Blob view, never this path for exports.
+  return Object.assign(load, {
+    rememberImport(asset: Asset, file: File) {
+      if (asset.byte_size === file.size && !asset.source_asset_id) {
+        remember(asset.id, file.slice(0, file.size, asset.mime_type));
+      }
+    },
+  });
 }
