@@ -479,8 +479,11 @@ mod tests {
         .unwrap();
         store
             .import_generated_asset(
-                "posed.glb",
-                &mesh,
+                (
+                    "posed.glb",
+                    &mesh,
+                    crate::glb::validate_generated_glb(&mesh).unwrap(),
+                ),
                 Some(&views.references[0].asset_id),
                 Some(views),
                 json!({}),
@@ -688,8 +691,11 @@ mod tests {
         .unwrap();
         let model = store
             .import_generated_asset(
-                "image-generated.glb",
-                &mesh,
+                (
+                    "image-generated.glb",
+                    &mesh,
+                    crate::glb::validate_generated_glb(&mesh).unwrap(),
+                ),
                 Some(&image.id),
                 None,
                 json!({}),

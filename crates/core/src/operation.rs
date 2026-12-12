@@ -480,7 +480,7 @@ impl OperationCore {
         let descriptor = if name.ends_with(".fbx") {
             crate::glb::inspect_generated_fbx(bytes)?
         } else {
-            crate::generation::validate_generated_glb(bytes)?
+            crate::glb::validate_generated_glb(bytes)?
         };
         metadata["validation"] = json!(descriptor.metadata);
         execution.stage("save_model")?;
