@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import mlx.core as mx
 import numpy as np
@@ -699,6 +699,30 @@ class MlxKernels(unittest.TestCase):
                 self.assertIs(actual.coords, source.coords)
                 self.assertTrue(torch.equal(actual.feats.view(torch.int32), expected.feats.view(torch.int32)))
                 actual.feats.zero_()
+
+    @torch.no_grad()
+    @patch.object(nn.Linear, "forward", kernels.linear)
+    def test_vertex_stack_scopes_buffer_cache_to_verified_blocks(self):
+        stack, source = vertex_flow_fixture(full_blocks=True)
+        mod, context = torch.randn(1, 768), torch.randn(1, 37, 1024)
+        previous = 96 * 1024**2
+        original = mx.set_cache_limit(previous)
+        self.addCleanup(mx.set_cache_limit, original)
+        scoped = [call(512 * 1024**2), call(previous)]
+        with patch.object(mx, "set_cache_limit", wraps=mx.set_cache_limit) as limit:
+            stack(source, mod, context)
+            self.assertTrue(stack._verified)
+            self.assertEqual(limit.call_args_list, scoped)
+            limit.reset_mock()
+            with patch.object(kernels, "_vertex_block", side_effect=RuntimeError("block failed")):
+                with self.assertRaisesRegex(RuntimeError, "block failed"):
+                    stack(source, mod, context)
+            self.assertEqual(limit.call_args_list, scoped)
+            limit.reset_mock()
+            stack._verified = False
+            stack(source, mod, context)
+            limit.assert_not_called()
+        self.assertEqual(mx.set_cache_limit(previous), previous)
 
     @torch.no_grad()
     @patch.object(nn.Linear, "forward", kernels.linear)

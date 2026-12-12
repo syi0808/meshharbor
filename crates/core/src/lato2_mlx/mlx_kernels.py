@@ -567,10 +567,16 @@ class VertexFlowStack(nn.Module):
         x = array(features, mx.float32)
         activated = array(F.silu(mod))
         null = not torch.count_nonzero(context)
-        for block in self.blocks:
-            x = _vertex_block(block, source, x, activated, context, null)
-            # Bound live temporaries without copying the residual back to Torch.
-            mx.eval(x)
+        # One block at ~8k voxels uses about 460 MiB of temporary buffers.
+        # Let the next block reuse them instead of repeatedly evicting and
+        # reallocating them. MLX's free-buffer limit is worker-wide.
+        previous_limit = mx.set_cache_limit(512 * 1024 * 1024)
+        try:
+            for block in self.blocks:
+                x = _vertex_block(block, source, x, activated, context, null)
+                mx.eval(x)
+        finally:
+            mx.set_cache_limit(previous_limit)
         return source.replace(tensor(x, torch.float32))
 
 
