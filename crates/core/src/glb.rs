@@ -723,6 +723,9 @@ fn inspect_glb(bytes: &[u8]) -> Result<AssetDescriptor, CoreError> {
     let mut metadata = Map::new();
     metadata.insert("format".into(), json!("glb"));
     metadata.insert("version".into(), json!(2));
+    if compressed_geometry(&glb.document) {
+        metadata.insert("compressed".into(), json!(true));
+    }
     metadata.insert("mesh_count".into(), json!(meshes.len()));
     metadata.insert("primitive_count".into(), json!(primitive_count));
     metadata.insert("triangles".into(), json!(triangles));
@@ -2616,10 +2619,34 @@ fn append_float_vec3_accessor(
     Ok(accessor_index)
 }
 
+pub(crate) const COMPRESSED_GUIDANCE: &str =
+    "Select an earlier uncompressed version in Version history or import an uncompressed GLB.";
+
+fn compressed_geometry(document: &Value) -> bool {
+    ["extensionsUsed", "extensionsRequired"]
+        .iter()
+        .flat_map(|key| array(document, key))
+        .any(|extension| {
+            matches!(
+                extension.as_str(),
+                Some(
+                    "KHR_meshopt_compression"
+                        | "EXT_meshopt_compression"
+                        | "KHR_draco_mesh_compression"
+                )
+            )
+        })
+}
+
 fn validate_static_glb(document: &Value) -> Result<(), CoreError> {
+    if compressed_geometry(document) {
+        return Err(CoreError::OperationUnavailable(format!(
+            "Compressed GLB geometry cannot be edited. {COMPRESSED_GUIDANCE}"
+        )));
+    }
     if !array(document, "animations").is_empty() {
         return Err(CoreError::OperationUnavailable(
-            "Animated GLB assets are not supported by simplification.".into(),
+            "Animated GLB assets are not supported by this mesh operation.".into(),
         ));
     }
     if !array(document, "skins").is_empty()
@@ -2628,7 +2655,7 @@ fn validate_static_glb(document: &Value) -> Result<(), CoreError> {
             .any(|node| node.get("skin").is_some())
     {
         return Err(CoreError::OperationUnavailable(
-            "Skinned GLB assets are not supported by simplification.".into(),
+            "Skinned GLB assets are not supported by this mesh operation.".into(),
         ));
     }
     for (mesh_index, mesh) in array(document, "meshes").iter().enumerate() {
@@ -2645,15 +2672,6 @@ fn validate_static_glb(document: &Value) -> Result<(), CoreError> {
             }
         }
     }
-    if array(document, "extensionsUsed").iter().any(|extension| {
-        extension
-            .as_str()
-            .is_some_and(|s| s.contains("meshopt") || s.contains("draco"))
-    }) {
-        return Err(CoreError::OperationUnavailable(
-            "Compressed mesh extensions are not supported by simplification.".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -2661,7 +2679,7 @@ fn validate_single_embedded_buffer(document: &Value, binary_len: usize) -> Resul
     let buffers = array(document, "buffers");
     if buffers.len() != 1 || buffers[0].get("uri").is_some() {
         return Err(CoreError::OperationUnavailable(
-            "Simplification supports one embedded GLB buffer and does not resolve external URIs."
+            "Mesh processing supports one embedded GLB buffer and does not resolve external URIs."
                 .into(),
         ));
     }
@@ -3602,6 +3620,16 @@ mod tests {
         let original = grid_glb(12);
         let (compressed, report) = compress_mesh_glb(&original).unwrap();
         assert!(compressed.len() < original.len());
+        assert_eq!(
+            inspect_glb(&compressed).unwrap().metadata["compressed"],
+            true
+        );
+        assert!(
+            cleanup_glb(&compressed)
+                .unwrap_err()
+                .to_string()
+                .contains(COMPRESSED_GUIDANCE)
+        );
         assert_eq!(report.extension, "KHR_meshopt_compression");
         assert!(report.extension_required);
         assert!(report.compressed_buffer_views > 0);

@@ -106,6 +106,8 @@ Use **Retry download** in Jobs, `meshharbor engine jobs recover-cloud <job_id>`,
 
 ## Job history and execution
 
+Mesh edits require a GLB. Images and known compressed GLBs are rejected before queueing (400). Choose an earlier uncompressed version or import an uncompressed GLB.
+
 Job submissions return `202 Accepted` with `state: "running"` and `started_at` set if the engine can start them immediately. One local slot handles mesh and runtime work and local generation; an independent single slot handles hosted generation and recovery. A slow remote task does not reserve local compute. Only work that waits for the engine slot starts in `queued`.
 
 `GET /api/v1/jobs/{job_id}/steps` returns state changes and execution stages in order. Each entry contains `id`, `state`, `stage`, `at`, `message`, and `commands`. Each command entry contains its argument vector (`argv`), an explicit working directory (`cwd`) when set, timestamps, an `outcome` when available, and the available `stdout`/`stderr` tails. Logs are limited to the most recent 16 KiB per stream before redaction; `truncated` indicates earlier output was dropped. Environment variables, stdin, and sign-in traffic are not recorded. The response is not cached or embedded in the job list. Jobs predating this feature can have no recorded steps. Logs can still contain local paths and other diagnostic information; review them before sharing.

@@ -1856,11 +1856,7 @@ async fn start_simplify_job(
     target_triangles: u64,
     max_error: f32,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    if core.store().get_asset(asset_id)?.is_none() {
-        return Err(CoreError::NotFound(format!(
-            "Asset '{asset_id}' was not found."
-        )));
-    }
+    core.mesh_processing_source(asset_id, "mesh.simplify")?;
     if target_triangles == 0 || !max_error.is_finite() || !(0.0..=1.0).contains(&max_error) {
         return Err(CoreError::InvalidInput(
             "target_triangles must be positive and max_error must be between 0 and 1.".into(),
@@ -1904,15 +1900,7 @@ async fn start_mesh_operation_job(
     parameters: Value,
 ) -> Result<meshharbor_core::Job, CoreError> {
     core.check_mesh_operation(operation, &parameters)?;
-    let source = core
-        .store()
-        .get_asset(asset_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))?;
-    if source.mime_type != "model/gltf-binary" {
-        return Err(CoreError::InvalidInput(
-            "Mesh processing requires a previously imported GLB mesh asset.".into(),
-        ));
-    }
+    core.mesh_processing_source(asset_id, operation)?;
     let (job, reserved) = scheduler.submit(core.store(), operation, Some(asset_id), &parameters)?;
     let job_id = job.id.clone();
     let worker_operation = operation.to_string();
