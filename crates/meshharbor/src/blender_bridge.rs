@@ -547,7 +547,7 @@ impl StagedPreferences {
         check_blender_closed: impl FnOnce() -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let staged = self.staged_path();
-        if !read_preferences(&staged)?.is_some_and(|bytes| !bytes.is_empty()) {
+        if read_preferences(&staged)?.is_none_or(|bytes| bytes.is_empty()) {
             return Err(activation_failed());
         }
         if read_preferences(&self.destination)? != self.original {

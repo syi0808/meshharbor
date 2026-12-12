@@ -1009,10 +1009,12 @@ fn bake_with_projection(
     })
 }
 
+type ProjectionFrame = (Vec<[f32; 3]>, Vec<[f32; 3]>, f32);
+
 fn normalize_projection_frame(
     source: &ProjectionSourceMesh,
     target: &[[f32; 3]],
-) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>, f32), AtlasBakeError> {
+) -> Result<ProjectionFrame, AtlasBakeError> {
     let mut lower = [f64::INFINITY; 3];
     let mut upper = [f64::NEG_INFINITY; 3];
     let mut referenced = vec![false; source.positions.len()];
