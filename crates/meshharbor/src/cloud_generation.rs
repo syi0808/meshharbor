@@ -779,7 +779,11 @@ impl CloudClient {
         let (provider_input, name) = match input {
             GenerationInput::Text { prompt } => (
                 prompt.trim().to_owned(),
-                format!("{}-generated", model.backend),
+                meshharbor_core::output_filename(
+                    &model.backend,
+                    "generated",
+                    primary_format.extension(),
+                )?,
             ),
             GenerationInput::Image { asset_id } => {
                 store.update_running_job_stage(job_id, "prepare_references")?;
@@ -795,14 +799,16 @@ impl CloudClient {
                 check_cancellation(store, job_id)?;
                 store.update_running_job_stage(job_id, "send_cloud_reference")?;
                 let data = self.image_input(bytes, extension, &asset.mime_type).await?;
-                let stem = asset
-                    .name
-                    .rsplit_once('.')
-                    .map_or(asset.name.as_str(), |(stem, _)| stem);
-                (data, format!("{stem}-generated"))
+                (
+                    data,
+                    meshharbor_core::output_filename(
+                        &asset.name,
+                        "generated",
+                        primary_format.extension(),
+                    )?,
+                )
             }
         };
-        let name = format!("{name}.{}", primary_format.extension());
         check_cancellation(store, job_id)?;
         model.check_availability()?;
         self.check_connection(store)?;

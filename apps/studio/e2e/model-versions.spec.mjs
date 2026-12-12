@@ -80,7 +80,7 @@ test('edits stay on one inventory card and restored versions survive reload', as
   const renderRequest = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/optimize-rendering'));
   await page.getByRole('button', { name: 'Run Render optimization' }).click();
   expect((await renderRequest).postDataJSON()).toEqual({ overdraw_threshold: 1.2 });
-  const optimizedName = selected.getByTitle('panels-cleaned-render-optimized.glb', { exact: true });
+  const optimizedName = selected.getByTitle('panels-v3-render-optimized.glb', { exact: true });
   await expect(optimizedName).toBeVisible();
   await expect(card).toHaveCount(1);
 
@@ -112,7 +112,7 @@ test('edits stay on one inventory card and restored versions survive reload', as
   await inventory.getByRole('button', { name: 'Filters', exact: true }).click();
   await inventory.getByRole('checkbox', { name: 'Show all mesh versions' }).check();
   await expect(inventory.getByTitle('panels-cleaned.glb', { exact: true })).toBeVisible();
-  await expect(inventory.getByTitle('panels-cleaned-render-optimized.glb', { exact: true })).toBeVisible();
+  await expect(inventory.getByTitle('panels-v3-render-optimized.glb', { exact: true })).toBeVisible();
   await inventory.getByRole('button', { name: 'Find by ID' }).click();
   const id = inventory.getByLabel('Asset or artifact ID');
   await id.fill(sourceAsset.id);
