@@ -42,6 +42,12 @@ Generation uses the fixed reviewed 512 profile, the local pinned Pixal3D/DINOv3/
 
 The managed worker applies EXIF orientation and composites transparency over black without cropping, running a segmentation model, or changing the source file. Fully transparent references are rejected. The high-resolution token budget is inclusive: empty or over-budget grids fail rather than reducing the fixed 512 resolution. Increase the budget only if memory allows. The memory guideline must exceed the combined model cache (decimal GB), feature cache (MiB) and 128 MiB allocator cache; it is not a hard process limit.
 
+### Flow loading and structure memory
+
+The managed entrypoint loads the four pinned linear flow checkpoints with lazy MLX safetensors reads and bounded conversion batches (32 MiB of converted weights, or one larger tensor). It retains the pinned name mapping and float16 rounding before any float32 upcast. Missing parameters or shape mismatches fail validation. Convolutional decoders keep their original loader. Once the structure latent has been evaluated, the worker releases the structure flow weights before allocating the occupancy decoder. Neither change reduces the step counts or changes the sampling schedule.
+
+To check loader parity without downloading models, run the managed MLX interpreter with `-B -m unittest scripts/test_pixal3d_mlx_flow.py` from the repository root.
+
 ### Sampling presets
 
 In Studio, select **New model → Pixal3D → Sampling preset**. These shortcuts change only the four step counts and structure precision. Manual edits remain available. Seed, camera settings, output settings and guidance are preserved.
