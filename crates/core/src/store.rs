@@ -226,7 +226,7 @@ pub struct ArtifactContent {
 enum SavedName<'a> {
     Exact(String),
     Hosted { name: String, job_id: &'a str },
-    Version { root: &'a str, suffix: &'a str },
+    Version { suffix: &'a str },
 }
 
 pub struct Store {
@@ -344,9 +344,12 @@ impl Store {
         migrate_model_versions(&migration)?;
         migration.execute_batch(
             "CREATE TABLE IF NOT EXISTS library_items (
-            root_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE RESTRICT,
-            label TEXT, trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))
-        );",
+                root_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE RESTRICT,
+                label TEXT, trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))
+             );
+             CREATE INDEX IF NOT EXISTS assets_cloud_task_idx ON assets(
+                json_extract(metadata_json,'$.provider'), json_extract(metadata_json,'$.cloud_task_id')
+             ) WHERE id=model_id AND json_extract(metadata_json,'$.cloud_task_id') IS NOT NULL;",
         )?;
         migration.commit()?;
         Ok(Self {
@@ -487,13 +490,9 @@ impl Store {
         metadata: Value,
         artifacts: &[(&str, &str, &[u8])],
     ) -> CoreResult<Asset> {
-        let root = source
-            .model
-            .as_ref()
-            .map_or(&source.name, |model| &model.name);
         let descriptor = inspect_asset("result.glb", bytes)?;
         self.save_asset(
-            (SavedName::Version { root, suffix }, bytes, descriptor),
+            (SavedName::Version { suffix }, bytes, descriptor),
             Some(&source.id),
             "derived",
             metadata,
@@ -604,7 +603,7 @@ impl Store {
                 }
                 name
             }
-            SavedName::Version { root, suffix } => {
+            SavedName::Version { suffix } => {
                 let version = model_version
                     .ok_or_else(|| CoreError::InvalidInput("Expected a mesh version.".into()))?;
                 // Keep familiar first-edit names; subsequent edits and branches use
@@ -614,7 +613,14 @@ impl Store {
                 } else {
                     suffix.into()
                 };
-                output_filename(root, &label, "glb")?
+                // A library label can contain dots, and is not a filename.
+                // Derive from the original import even after a display rename.
+                let root: String = transaction.query_row(
+                    "SELECT name FROM assets WHERE id=?1",
+                    [&model_id],
+                    |row| row.get(0),
+                )?;
+                output_filename(&root, &label, "glb")?
             }
         };
         transaction.execute(

@@ -334,6 +334,8 @@ mod tests {
             b"wrong",
         )
         .unwrap();
-        assert!(run(Command::Restore { backup }, &temp.path().join("broken")).is_err());
+        let broken = temp.path().join("broken");
+        assert!(run(Command::Restore { backup }, &broken).is_err());
+        assert!(!broken.exists());
     }
 }
