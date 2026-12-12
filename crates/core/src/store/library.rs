@@ -33,6 +33,11 @@ pub struct LibraryStatus {
     pub stored_bytes: i64,
     pub trash_bytes: i64,
     pub trash_count: i64,
+    /// Files still awaiting cleanup after a previous confirmed purge.
+    pub pending_deletions: i64,
+    /// CLI-only audit. Untracked content is never implicitly selected for deletion.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub untracked_artifacts: Vec<String>,
     pub trash: Vec<TrashEntry>,
     pub next_cursor: Option<String>,
 }
@@ -129,6 +134,12 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let pending_deletions = tx.query_row(
+            "SELECT COUNT(*) FROM pending_artifact_deletions
+             WHERE sha256 NOT IN (SELECT sha256 FROM artifacts)",
+            [],
+            |r| r.get(0),
+        )?;
         let mut trash = tx
             .prepare(
                 "SELECT l.root_id, COALESCE(l.label,a.name), a.kind,
@@ -160,7 +171,9 @@ impl Store {
             )?
             .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = (!all && trash.len() > 50).then(|| trash[49].id.clone());
+        let mut untracked_artifacts = Vec::new();
         if all {
+            untracked_artifacts = self.untracked_artifacts(&tx)?;
             let mut files = tx.prepare(
                 "SELECT l.root_id,f.id,f.sha256 FROM library_items l
                  JOIN assets a ON COALESCE(a.model_id,a.id)=l.root_id
@@ -184,14 +197,55 @@ impl Store {
             stored_bytes,
             trash_bytes,
             trash_count,
+            pending_deletions,
+            untracked_artifacts,
             trash,
             next_cursor,
         })
     }
 
+    fn untracked_artifacts(&self, tx: &Transaction<'_>) -> CoreResult<Vec<String>> {
+        if !fs::symlink_metadata(&self.artifact_root)?.is_dir() {
+            return Err(CoreError::Conflict(
+                "Expected a regular artifact directory.".into(),
+            ));
+        }
+        let known = tx
+            .prepare("SELECT sha256 FROM artifacts UNION ALL SELECT sha256 FROM pending_artifact_deletions")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let mut untracked = Vec::new();
+        for shard in fs::read_dir(&self.artifact_root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() || shard.file_name().len() != 2 {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                let Ok(hash) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !known.contains(&hash)
+                    && entry.file_type()?.is_file()
+                    && self
+                        .stored_path(&hash)
+                        .is_ok_and(|path| path == entry.path())
+                {
+                    untracked.push(hash);
+                }
+            }
+        }
+        untracked.sort_unstable();
+        Ok(untracked)
+    }
+
     /// Called only by the offline CLI with the exclusive service lock. Deleting
     /// files while another importer is deduplicating them would be unsafe.
     pub fn empty_trash_exclusive(&self) -> CoreResult<u64> {
+        self.purge_with(|path| fs::remove_file(path))
+    }
+
+    fn purge_with(&self, remove: impl Fn(&Path) -> std::io::Result<()>) -> CoreResult<u64> {
         let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -211,18 +265,23 @@ impl Store {
                 "Keep reference images used by other assets and finish or recover unfinished jobs before emptying Trash.".into(),
             ));
         }
+        // Record the intent in the same commit that removes the last reference.
+        // A failed or interrupted purge can be retried, but a subsequent import
+        // may have adopted the same file in the meantime.
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO pending_artifact_deletions SELECT sha256 FROM artifacts WHERE asset_id IN removed;
+             DELETE FROM pending_artifact_deletions WHERE sha256 IN (
+                 SELECT sha256 FROM artifacts WHERE asset_id NOT IN removed
+             );",
+        )?;
         let files = tx
-            .prepare(
-                "SELECT sha256 FROM artifacts WHERE asset_id IN removed
-            EXCEPT SELECT sha256 FROM artifacts WHERE asset_id NOT IN removed",
-            )?
+            .prepare("SELECT sha256 FROM pending_artifact_deletions")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let paths = files
             .iter()
-            .filter_map(|hash| self.existing_artifact_path(hash).transpose())
+            .map(|hash| self.existing_artifact_path(hash))
             .collect::<CoreResult<Vec<_>>>()?;
-        let removed_files = paths.len() as u64;
         tx.execute_batch(
             "UPDATE jobs SET input_asset_id=NULL WHERE input_asset_id IN removed;
             DELETE FROM model_views WHERE model_id IN removed;
@@ -234,15 +293,26 @@ impl Store {
             DROP TABLE removed;",
         )?;
         tx.commit()?;
-        let mut failures = 0;
-        for path in paths {
-            if fs::remove_file(path).is_err() {
-                failures += 1;
+        let mut failures = Vec::new();
+        let mut removed_files = 0;
+        for (hash, path) in files.iter().zip(paths) {
+            let Some(path) = path else { continue };
+            match remove(&path) {
+                Ok(()) => removed_files += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => failures.push(hash),
             }
         }
-        if failures > 0 {
+        // Missing files are already gone, including after a crash before this
+        // acknowledgement. The exclusive service lock spans both commits.
+        conn.execute(
+            "DELETE FROM pending_artifact_deletions WHERE sha256 NOT IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(&failures)?],
+        )?;
+        if !failures.is_empty() {
             return Err(CoreError::Conflict(format!(
-                "Trash entries removed, but {failures} unreferenced files could not be deleted."
+                "Trash entries removed, but {} unreferenced files could not be deleted. Fix file access and retry library empty-trash --confirm.",
+                failures.len()
             )));
         }
         Ok(removed_files)
@@ -314,7 +384,12 @@ impl Store {
         conn.execute("VACUUM INTO ?1", [db_name])?;
         drop(conn);
         let snapshot =
-            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // The private copy never includes unreferenced files. Do not carry a
+        // source directory's deletion requests into a different library.
+        if snapshot.table_exists(None, "pending_artifact_deletions")? {
+            snapshot.execute("DELETE FROM pending_artifact_deletions", [])?;
+        }
         let integrity: String =
             snapshot.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
         if integrity != "ok" || snapshot.prepare("PRAGMA foreign_key_check")?.exists([])? {
@@ -461,6 +536,74 @@ mod tests {
             store.empty_trash_exclusive(),
             Err(CoreError::Conflict(_))
         ));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_deletions_survive_reopen_but_never_delete_reused_or_untracked_files() {
+        let root = super::super::tests::temp_dir();
+        let store = Store::open(&root).unwrap();
+        let png = |width| crate::glb::test_png_with_dimensions(width, 1);
+        let mut paths = Vec::new();
+        for width in 1..=4 {
+            let asset = store.import_asset("view.png", &png(width)).unwrap();
+            paths.push(store.stored_path(&asset.sha256).unwrap());
+            store.organize(&asset.id, LibraryAction::Trash).unwrap();
+        }
+        let result = store.purge_with(|path| {
+            if path == paths[0] {
+                fs::remove_file(path)
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        });
+        assert!(matches!(result, Err(CoreError::Conflict(_))));
+        assert!(!paths[0].exists());
+        drop(store);
+
+        let store = Store::open(&root).unwrap();
+        let status = store.library_overview().unwrap();
+        assert_eq!((status.trash_count, status.pending_deletions), (0, 3));
+        assert!(status.untracked_artifacts.is_empty());
+        let backup = root.join("snapshot");
+        store.backup_snapshot(&backup).unwrap();
+        let restored = root.join("restored");
+        Store::restore_snapshot(&backup, &restored).unwrap();
+        assert_eq!(
+            Store::open(restored)
+                .unwrap()
+                .library_overview()
+                .unwrap()
+                .pending_deletions,
+            0
+        );
+
+        // Completed unlink before a crash, plus a re-import before retry.
+        fs::remove_file(&paths[1]).unwrap();
+        let reused = store.import_asset("keep.png", &png(3)).unwrap();
+        let orphan = digest(&png(5));
+        let untracked = store.stored_path(&orphan).unwrap();
+        store.write_content_addressed(&untracked, &png(5)).unwrap();
+        let preview = store.library_overview().unwrap();
+        assert_eq!(preview.pending_deletions, 2);
+        assert_eq!(preview.untracked_artifacts, [orphan]);
+        assert!(
+            store
+                .library_status(None)
+                .unwrap()
+                .untracked_artifacts
+                .is_empty()
+        );
+        assert_eq!(store.empty_trash_exclusive().unwrap(), 1);
+        assert!(!paths[3].exists());
+        assert!(untracked.exists());
+        assert_eq!(
+            store.read_artifact(&reused.artifacts[0].id).unwrap().bytes,
+            png(3)
+        );
+        assert_eq!(store.library_overview().unwrap().pending_deletions, 0);
+        assert_eq!(store.empty_trash_exclusive().unwrap(), 0);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

@@ -358,7 +358,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS assets_cloud_task_idx ON assets(
                 json_extract(metadata_json,'$.provider'), json_extract(metadata_json,'$.cloud_task_id')
-             ) WHERE id=model_id AND json_extract(metadata_json,'$.cloud_task_id') IS NOT NULL;",
+             ) WHERE id=model_id AND json_extract(metadata_json,'$.cloud_task_id') IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS pending_artifact_deletions (sha256 TEXT PRIMARY KEY);",
         )?;
         library::migrate_model_views(&migration)?;
         migration.commit()?;
