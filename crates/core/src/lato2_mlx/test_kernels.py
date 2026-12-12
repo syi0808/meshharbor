@@ -17,9 +17,56 @@ class SparseInput:
         self.feats = features
         self.coords = coords
         self.shape = (1, features.shape[-1])
+        self.cache = {}
 
     def replace(self, features):
         return SparseInput(features, self.coords)
+
+    def get_spatial_cache(self, key):
+        return self.cache.get(key)
+
+    def register_spatial_cache(self, key, value):
+        self.cache[key] = value
+
+
+class RotaryPositionEmbedder:
+    """Reference for the pinned V-Flow's three spatial axes and 64-wide heads."""
+    freq_dim = 10
+
+    def __init__(self):
+        self.freqs = 1.0 / (10000 ** (torch.arange(10) / 10))
+
+    def _get_phases(self, indices):
+        angles = torch.outer(indices, self.freqs)
+        return torch.polar(torch.ones_like(angles), angles)
+
+    def __call__(self, q, k, coords):
+        phase = self._get_phases(coords.flatten()).reshape(len(q), 1, 30)
+
+        def rotate(x):
+            pairs = torch.view_as_complex(x[..., :60].reshape(len(x), 12, 30, 2))
+            return torch.cat((torch.view_as_real(pairs * phase).flatten(-2), x[..., 60:]), dim=-1)
+
+        return rotate(q), rotate(k)
+
+
+class SparseMultiHeadRMSNorm:
+    scale = 8.0
+
+    def __init__(self):
+        self.gamma = torch.randn(12, 64)
+
+    def __call__(self, x):
+        return F.normalize(x, dim=-1) * self.gamma * self.scale
+
+
+def vertex_heads_fixture():
+    layer = SimpleNamespace(
+        rope=RotaryPositionEmbedder(), q_rms_norm=SparseMultiHeadRMSNorm(), k_rms_norm=SparseMultiHeadRMSNorm(),
+    )
+    source = SparseInput(torch.randn(173, 768), torch.randint(64, (173, 4), dtype=torch.int32))
+    source.coords[:, 0] = 0
+    return kernels.VertexAttention(layer).eval(), source
 
 
 @unittest.skipUnless(mx.metal.is_available(), "requires Apple Silicon and Metal")
@@ -192,6 +239,49 @@ class MlxKernels(unittest.TestCase):
             result = optimized(source, ctx)
             self.assertIs(result.coords, source.coords)
             self.assertTrue(torch.equal(result.feats, expected))
+
+    @torch.no_grad()
+    def test_metal_vertex_heads_preserve_half_bits_and_refresh_spatial_phases(self):
+        attention, source = vertex_heads_fixture()
+        layer = attention.layer
+        for step in range(4):
+            if step == 2:
+                source.coords[0, 1] += 1
+            if step == 3:
+                layer.rope.freqs[0] *= 0.5
+            packed = torch.randn(173, 3, 12, 64).half()
+            packed[-1, :, 0] = 0
+            q, k, v = packed.float().unbind(1)
+            q, k = layer.rope(q, k, source.coords[:, 1:])
+            expected = (layer.q_rms_norm(q), layer.k_rms_norm(k), v)
+            with patch.object(layer.rope, "_get_phases", wraps=layer.rope._get_phases) as phases:
+                heads = attention._self_heads(source, kernels.array(packed))
+                # First call also runs the reference; the next reuses the cached
+                # phases, then only changes to coordinates or frequencies rebuild them.
+                self.assertEqual(phases.call_count, [2, 0, 1, 1][step])
+            self.assertTrue(attention._heads_verified)
+            for result, ref in zip(heads, expected, strict=True):
+                ref = ref.transpose(0, 1)[None].half().contiguous()
+                self.assertTrue(torch.equal(kernels.tensor(result, torch.float16).view(torch.int16),
+                                            ref.view(torch.int16)))
+
+    @torch.no_grad()
+    def test_vertex_heads_disable_unavailable_or_inexact_kernel(self):
+        for fail in (True, False):
+            attention, source = vertex_heads_fixture()
+            packed = kernels.array(torch.randn(173, 3, 12, 64))
+            with patch.object(kernels, "_metal_vertex_heads") as fused:
+                if fail:
+                    fused.side_effect = RuntimeError("kernel unavailable")
+                else:
+                    fused.return_value = [mx.zeros((1, 12, 173, 64), mx.float16)] * 3
+                first = attention._self_heads(source, packed)
+                second = attention._self_heads(source, packed)
+                self.assertFalse(attention._heads_verified)
+                fused.assert_called_once()
+                for a, b in zip(first, second, strict=True):
+                    self.assertTrue(mx.array_equal(a, b).item())
+                    self.assertTrue(mx.any(a != 0).item())
 
     @torch.no_grad()
     def test_vertex_attention_reuses_only_matching_null_contexts(self):
