@@ -35,6 +35,74 @@ def import_mesh(source):
     return result
 
 
+def split_channel(image, channel, factor, destination):
+    """Write a data texture (no color management), without loading external files."""
+    import numpy as np
+
+    width, height = image.size
+    pixels = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    rgba = pixels.reshape((-1, 4))
+    rgba[:, :3] = rgba[:, channel:channel + 1] * factor
+    rgba[:, 3] = 1
+    output = bpy.data.images.new(destination.name, width, height, is_data=True)
+    output.pixels.foreach_set(pixels)
+    output.file_format = "PNG"
+    output.filepath_raw = str(destination)
+    output.save()
+    output.pack()
+    return output
+
+
+def unpack_pbr_maps(directory):
+    # Blender's OBJ and FBX writers expect a direct texture. glTF instead
+    # imports packed B/G channels via Separate Color and optional Multiply.
+    # Both writers can discard factors for linked inputs, so bake them into
+    # the map. Leave unsupported graphs and oversized images to Blender.
+    channels = {}
+    remaining = 32 * 1024 * 1024
+    for material in bpy.data.materials:
+        tree = material.node_tree
+        if not tree:
+            continue
+        for shader in [node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"]:
+            for name in ("Metallic", "Roughness"):
+                socket = shader.inputs[name]
+                if not socket.is_linked:
+                    continue
+                link = socket.links[0]
+                factor = 1.0
+                if link.from_node.type == "MATH" and link.from_node.operation == "MULTIPLY":
+                    inputs = link.from_node.inputs
+                    if not inputs[0].is_linked or inputs[1].is_linked:
+                        continue
+                    factor = inputs[1].default_value
+                    link = inputs[0].links[0]
+                split = link.from_node
+                if split.type != "SEPARATE_COLOR" or split.mode != "RGB" or not split.inputs[0].is_linked:
+                    continue
+                source = split.inputs[0].links[0].from_node
+                channel = {"Green": 1, "Blue": 2}.get(link.from_socket.name)
+                if source.type != "TEX_IMAGE" or channel is None or not source.image or not source.image.packed_file:
+                    continue
+                image = source.image
+                key = (image, channel, factor)
+                if key not in channels:
+                    count = image.size[0] * image.size[1]
+                    if not count or count > min(remaining, 4096**2) or image.channels != 4:
+                        continue
+                    remaining -= count
+                    channels[key] = split_channel(image, channel, factor, directory / f"pbr-{len(channels)}.png")
+                texture = tree.nodes.new("ShaderNodeTexImage")
+                texture.image = channels[key]
+                texture.extension = source.extension
+                texture.interpolation = source.interpolation
+                if source.inputs["Vector"].is_linked:
+                    tree.links.new(source.inputs["Vector"].links[0].from_socket, texture.inputs["Vector"])
+                socket.default_value = 1.0
+                tree.links.new(texture.outputs["Color"], socket)
+
+
 def export_obj(target):
     textures = target.parent / "textures"
     for index, image in enumerate(bpy.data.images):
@@ -119,6 +187,8 @@ def convert(source, target):
         raise RuntimeError("The input did not load as a mesh")
 
     file_type = target.suffix
+    if source.suffix == ".glb" and file_type in (".obj", ".fbx"):
+        unpack_pbr_maps(target.parent)
     options = {"filepath": str(target)}
     if file_type == ".obj":
         export_obj(target)

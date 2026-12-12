@@ -135,3 +135,7 @@ The REST server checks saved Hugging Face credentials and gated DINOv3 file acce
 - `POST /api/v1/connections/huggingface/{scope}/check` rechecks the saved account without a request body. `POST /api/v1/connections/huggingface/{scope}/model-access` rechecks gated access. Installs still validate gated access when needed.
 - `POST /api/v1/connections/huggingface/{scope}/sessions` starts device sign-in. `GET` and `DELETE` on its `/{session}` subpath read or cancel the session. The owner enters the one-time code in their browser; no raw credential is returned.
 - `DELETE /api/v1/connections/huggingface/{scope}` with `{"confirmed":true}` clears local credentials without revoking the remote token. `POST` to that path remains reserved for same-origin Studio token entry.
+
+### Material preservation
+
+Prefer the original GLB or its self-contained glTF export. Local OBJ and FBX conversion can bake the common glTF packed metallic/roughness channels and scalar factors into separate grayscale maps (up to 4096² pixels per map and 32 Mi pixels total). Other graphs, larger maps, USDZ shading and downstream support for FBX or MTL PBR extensions are viewer- and converter-dependent. A successful download does not guarantee that every material property survives.

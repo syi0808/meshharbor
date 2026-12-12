@@ -39,3 +39,7 @@ For changes to rendering, the Studio/API boundary, or packaging, see the [browse
 Include the MeshHarbor revision, OS, CPU, GPU/VRAM and system RAM, backend/settings, a shareable input or its provenance, cold and warm timings, peak RAM/VRAM if measured, and an observation about output quality. Distinguish a setup or preflight pass from a completed generation. Sanitize logs and screenshots before attaching them.
 
 The PR lint job uses Rust 1.93.1 and `cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings`. Use the same feature selection for the optional remesher tests. `--all-features` also links the native solver; use the manual **Experimental retopology worker** workflow or supply the [pinned sources and headers](docs/retopology-candidate.md#linked-development-build) locally.
+
+### Optional material round-trip check
+
+After installing Studio dependencies, run `node apps/studio/e2e/blender-roundtrip.mjs` with Blender and Python 3 on PATH (or set `BLENDER` and `PYTHON` to the executables). The check uses the real conversion script with a two-material GLB. It follows OBJ MTL references in the ZIP and re-imports the FBX, comparing base colors and effective metallic/roughness values pixel by pixel. Tested with Blender 5.1.2. This is not a guarantee of matching shading in every viewer.
