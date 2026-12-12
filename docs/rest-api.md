@@ -134,6 +134,8 @@ The REST server owns the queue for Studio, connected CLI, and MCP. On graceful s
 
 ## Hugging Face status
 
+At startup, health, inventory and CPU processing are available while Python and uv are being detected. While `GET /api/v1/runtime` reports `environment.detecting: true`, tool fields are provisional; poll again before interpreting missing tools. Local generation and runtime mutations wait for discovery. Each tool probe has a five-second timeout, not a timeout on model installation.
+
 The REST server checks saved Hugging Face credentials and gated DINOv3 file access asynchronously at startup and periodically thereafter. `GET /api/v1/runtime` returns the latest `model_backends[].huggingface.account` and `model_access` states for the Pixal3D profiles without contacting Hugging Face on each read. Invalid credentials and an unavailable check are distinct from verified access. Use the `mlx` or `cuda` account scope; the credentials apply to managed models using that accelerator.
 
 - `POST /api/v1/connections/huggingface/{scope}/check` rechecks the saved account without a request body. `POST /api/v1/connections/huggingface/{scope}/model-access` rechecks gated access. Installs still validate gated access when needed.

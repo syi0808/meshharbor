@@ -1139,6 +1139,50 @@ fn startup_checks_saved_huggingface_status_without_a_client_write() {
     }
 }
 
+#[test]
+fn stalled_tool_does_not_block_library_and_discovery_times_out() {
+    let tree = TempTree::new("stalled-discovery");
+    let uv = tree.0.join("uv");
+    fs::write(&uv, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+    fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut server = ChildGuard(
+        meshharbor()
+            .arg("--data-dir")
+            .arg(tree.0.join("store"))
+            .args(["serve", "--listen", &address.to_string()])
+            .env("MESHHARBOR_API_TOKEN", "fixture-auth")
+            .env("MESHHARBOR_UV", uv)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(wait_for_health(&address, &mut server.0).0, 200);
+    let get = |route| {
+        let (status, body) = http_request(
+            address,
+            "GET",
+            route,
+            &[("Authorization", "Bearer fixture-auth")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    get("/api/v1/models");
+    get("/api/v1/operations");
+    assert_eq!(get("/api/v1/runtime")["environment"]["detecting"], true);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while get("/api/v1/runtime")["environment"]["detecting"] != false {
+        assert!(Instant::now() < deadline, "tool discovery did not settle");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 struct McpClient {
     child: Child,
     stdin: std::process::ChildStdin,
