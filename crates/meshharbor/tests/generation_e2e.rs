@@ -27,6 +27,7 @@ const IMAGE_PNG: &[u8] = &[
 ];
 
 const PIXAL_CHECKPOINTS: &[&str] = &[
+    "../pipeline.json",
     "ss_flow_img_dit_1_3B_64_bf16.safetensors",
     "ss_dec_conv3d_16l8_fp16.safetensors",
     "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
@@ -56,7 +57,8 @@ impl Drop for TempTree {
 struct MockRuntime {
     _tree: TempTree,
     runtime_root: PathBuf,
-    source_root: PathBuf,
+    /// The home directory of the worker, which can read files from it.
+    home: PathBuf,
     python: PathBuf,
     weights: PathBuf,
     generated_glb: Vec<u8>,
@@ -66,34 +68,29 @@ impl MockRuntime {
     fn new(label: &str) -> Self {
         let tree = TempTree::new(label);
         let runtime_root = tree.0.join("runtime");
-        let source_root = tree.0.join("mock-source");
+        let home = runtime_root.join("home");
         let python = tree.0.join("fake-python");
         let weights = tree.0.join("mock-weights");
         let generated_glb = minimal_triangle_glb();
 
-        fs::create_dir_all(source_root.join("pixalmlx")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&weights).unwrap();
-        fs::write(
-            source_root.join("generate_pixal3d.py"),
-            include_str!("../../../runtimes/pixal3d/mlx/upstream/generate_pixal3d.py"),
-        )
-        .unwrap();
-        fs::write(source_root.join("fixture.glb"), &generated_glb).unwrap();
-        fs::write(weights.join("naf_release.safetensors"), b"mock checkpoint").unwrap();
+        fs::write(home.join("fixture.glb"), &generated_glb).unwrap();
+        fs::write(weights.join("naf_release.pth"), b"mock checkpoint").unwrap();
 
-        // The production launcher clears the Python environment and uses the
-        // source root as cwd. A shell executable is sufficient because the
-        // only behavior under test is the CLI contract and GLB validation.
+        // The engine clears the environment of its workers and starts them in
+        // the directory of the job. A shell script is enough, because the only
+        // behavior under test is the CLI contract and GLB validation.
         fs::write(
             &python,
             r#"#!/bin/sh
 set -eu
-input= output= resolution= texture_size= target_faces=
+[ -s "$5" ]
+input= output= texture_size= target_faces=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --image) shift; input=$1 ;;
     --output) shift; output=$1 ;;
-    --resolution) shift; resolution=$1 ;;
     --texture-size) shift; texture_size=$1 ;;
     --target-faces) shift; target_faces=$1 ;;
   esac
@@ -101,15 +98,14 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$input" ] && [ -s "$input" ]
 [ -n "$output" ]
-[ "$resolution" = 512 ]
 [ "$texture_size" = 512 ] || [ "$texture_size" = 1024 ] || [ "$texture_size" = 2048 ]
 [ "$target_faces" -ge 4 ]
 [ "$HF_HUB_OFFLINE" = 1 ] && [ "$TRANSFORMERS_OFFLINE" = 1 ]
 [ -z "${HF_TOKEN-}" ]
-if [ -f fixture.mask ]; then cp fixture.mask "${output%/*}/structure.next"; fi
-printf '%s\n' '=== Stage 3: Decode Shape ==='
-while [ -f hold-generation ]; do sleep 0.1; done
-cp "fixture.glb" "$output"
+if [ -f "$HOME/fixture.mask" ]; then cp "$HOME/fixture.mask" "${output%/*}/structure.next"; fi
+printf '%s\n' '=== shape_decode ==='
+while [ -f "$HOME/hold-generation" ]; do sleep 0.1; done
+cp "$HOME/fixture.glb" "$output"
 "#,
         )
         .unwrap();
@@ -117,7 +113,7 @@ cp "fixture.glb" "$output"
         permissions.set_mode(0o755);
         fs::set_permissions(&python, permissions).unwrap();
 
-        let hub = runtime_root.join("home/.cache/huggingface/hub");
+        let hub = home.join(".cache/huggingface/hub");
         let pixal = hub.join(
             "models--TencentARC--Pixal3D/snapshots/0b31f9160aa400719af409098bff7936a932f726/ckpts",
         );
@@ -129,16 +125,14 @@ cp "fixture.glb" "$output"
             "models--facebook--dinov3-vitl16-pretrain-lvd1689m/snapshots/ea8dc2863c51be0a264bab82070e3e8836b02d51",
         );
         fs::create_dir_all(&dino).unwrap();
-        fs::write(
-            dino.join("mock.safetensors"),
-            b"test placeholder; never loaded",
-        )
-        .unwrap();
+        for file in ["config.json", "model.safetensors"] {
+            fs::write(dino.join(file), b"test placeholder; never loaded").unwrap();
+        }
 
         Self {
             _tree: tree,
             runtime_root,
-            source_root,
+            home,
             python,
             weights,
             generated_glb,
@@ -148,7 +142,6 @@ cp "fixture.glb" "$output"
     fn configure(&self, command: &mut Command) {
         command
             .env("MESHHARBOR_PIXAL3D_MLX_HOME", &self.runtime_root)
-            .env("MESHHARBOR_PIXAL3D_MLX_ROOT", &self.source_root)
             .env("MESHHARBOR_PIXAL3D_MLX_PYTHON", &self.python)
             .env("MESHHARBOR_PIXAL3D_WEIGHTS_DIR", &self.weights)
             .env("HF_TOKEN", "test-token-must-not-reach-worker");
@@ -164,265 +157,6 @@ fn run_cli(runtime: &MockRuntime, data_dir: &Path, args: &[&str]) -> std::proces
     command.arg("--data-dir").arg(data_dir).args(args);
     runtime.configure(&mut command);
     command.output().expect("launch meshharbor CLI")
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-#[test]
-fn external_triposg_requires_activation_and_runs_an_offline_worker() {
-    let tree = TempTree::new("external-triposg");
-    let data_dir = tree.0.join("store");
-    let image = tree.0.join("input.png");
-    fs::write(&image, IMAGE_PNG).unwrap();
-    let execute = |args: &[&str]| {
-        meshharbor()
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .env("HF_TOKEN", "must-not-reach-the-worker")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let imported = execute(&["local", "import", image.to_str().unwrap()]);
-    assert!(imported.status.success());
-    let source: Value = serde_json::from_slice(&imported.stdout).unwrap();
-    let (backend_id, revision, entry, files): (&str, &str, &str, &[&str]) =
-        if cfg!(target_os = "macos") {
-            (
-                "triposg-mlx",
-                "c4c04b4cbbdf563fa3ae931f9a584bb7f0b240d5",
-                "src/mlx_agent/resources/ports/mlx-3d/triposg/pipeline.py",
-                &[
-                    "config.json",
-                    "image_encoder_dinov2.safetensors",
-                    "transformer.safetensors",
-                    "vae.safetensors",
-                ],
-            )
-        } else {
-            (
-                "triposg-cuda",
-                "fc5c40990181e2a756c4e0b1c2f4d6b5202faf8c",
-                "triposg/pipelines/pipeline_triposg.py",
-                &[
-                    "model_index.json",
-                    "feature_extractor_dinov2/preprocessor_config.json",
-                    "image_encoder_dinov2/config.json",
-                    "image_encoder_dinov2/model.safetensors",
-                    "scheduler/scheduler_config.json",
-                    "transformer/config.json",
-                    "transformer/diffusion_pytorch_model.safetensors",
-                    "vae/config.json",
-                    "vae/diffusion_pytorch_model.safetensors",
-                ],
-            )
-        };
-    let root = data_dir.join("runtimes").join(backend_id);
-    let generation = [
-        "local",
-        "generate",
-        source["id"].as_str().unwrap(),
-        "--backend-id",
-        backend_id,
-    ];
-    let declined = execute(&generation);
-    assert!(!declined.status.success());
-    assert!(String::from_utf8_lossy(&declined.stderr).contains("Settings → Models"));
-    assert!(!root.exists());
-
-    let write = |path: &Path, bytes: &[u8]| {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    };
-    write(&root.join("source").join(entry), b"stub module");
-    let glb = minimal_triangle_glb();
-    write(&root.join("source/fixture.glb"), &glb);
-    for file in files {
-        write(&root.join("weights/model").join(file), b"stub checkpoint");
-    }
-    let worker = root.join(".venv/bin/python");
-    write(
-        &worker,
-        br#"#!/bin/sh
-set -eu
-[ "$1 $2 $3" = '-I -B -u' ]
-[ -s "$4" ]
-case "$5" in triposg-mlx|triposg-cuda) ;; *) exit 1 ;; esac
-[ -d "$6" ] && [ -d "$7/model" ] && [ -s "$8" ]
-[ "$HF_HUB_OFFLINE" = 1 ] && [ "$TRANSFORMERS_OFFLINE" = 1 ]
-[ -z "${HF_TOKEN-}" ]
-[ "${10} ${11} ${12} ${13}" = '42 512 1024 100000' ]
-cp "$6/fixture.glb" "$9"
-"#,
-    );
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-    for (pin, authorized) in [("wrong", true), (revision, false), (revision, true)] {
-        write(
-            &root.join("activate.json"),
-            &serde_json::to_vec(&json!({"source_revision":pin,"authorized_local_use":authorized}))
-                .unwrap(),
-        );
-        let result = execute(&generation);
-        if pin != revision || !authorized {
-            assert!(!result.status.success());
-            continue;
-        }
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let output: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(output["backend_id"], backend_id);
-        assert_eq!(output["asset"]["kind"], "mesh");
-        assert!(output.get("texture_size").is_none());
-    }
-
-    let doctor: Value = serde_json::from_slice(&execute(&["local", "doctor"]).stdout).unwrap();
-    let backends = doctor["model_backends"].as_array().unwrap();
-    for id in [
-        "trellis2-mlx",
-        "trellis2-cuda",
-        "triposg-mlx",
-        "triposg-cuda",
-    ] {
-        let backend = backends.iter().find(|backend| backend["id"] == id).unwrap();
-        assert_eq!(backend["generation"]["view_modes"], json!(["single"]));
-        assert_eq!(backend["managed_install"], true);
-        assert_eq!(backend["downloads_enabled"], backend["installable"]);
-        assert!(backend["model_paths"].is_array());
-        assert_eq!(backend["ready"], id == backend_id);
-    }
-    assert!(
-        fs::read_dir(data_dir.join("staging"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
-}
-
-#[test]
-fn trellis_text_cli_uses_prompt_stdin_and_path_checked_runtime() {
-    let tree = TempTree::new("trellis-text-generation");
-    let data_dir = tree.0.join("store");
-    let output_path = tree.0.join("output.glb");
-    let prompt = "Private draft: 도자기 컵";
-    let run = || {
-        meshharbor()
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .env("HF_TOKEN", "must-not-reach-the-worker")
-            .args(["local", "generate", "--prompt", prompt, "--output"])
-            .arg(&output_path)
-            .output()
-            .unwrap()
-    };
-    let declined = run();
-    assert!(!declined.status.success());
-    assert!(!output_path.exists());
-    let (backend, source_revision, entry, extractor) =
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            (
-                "trellis-text-mlx",
-                "a26b42aee4e31999dbb4429226b66d896d49e1d8",
-                "source/src/mlx_diffuser/models/trellis_slat.py",
-                "source/flexicubes/tables.py",
-            )
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            (
-                "trellis-text-cuda",
-                "193e0502b5cb3eb5997ec457d5340e95d09b158e",
-                "source/trellis/pipelines/trellis_text_to_3d.py",
-                "source/trellis/representations/mesh/flexicubes/flexicubes.py",
-            )
-        } else {
-            assert!(
-                String::from_utf8_lossy(&declined.stderr).contains("not supported on this host")
-            );
-            return;
-        };
-    assert!(String::from_utf8_lossy(&declined.stderr).contains("Settings → Models"));
-
-    let root = data_dir.join("runtimes").join(backend);
-    let write = |relative: &str, bytes: &[u8]| {
-        let file = root.join(relative);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, bytes).unwrap();
-    };
-    write(
-        "activate.json",
-        &serde_json::to_vec(
-            &json!({"source_revision": source_revision, "authorized_local_use": true}),
-        )
-        .unwrap(),
-    );
-    for relative in [
-        entry,
-        extractor,
-        "weights/model/pipeline.json",
-        "weights/clip/config.json",
-        "weights/clip/model.safetensors",
-        "weights/clip/merges.txt",
-        "weights/clip/special_tokens_map.json",
-        "weights/clip/tokenizer.json",
-        "weights/clip/tokenizer_config.json",
-        "weights/clip/vocab.json",
-    ] {
-        write(relative, b"fixture");
-    }
-    for stem in [
-        "model/ckpts/ss_flow_txt_dit_L_16l8_fp16",
-        "model/ckpts/slat_flow_txt_dit_L_64l8p2_fp16",
-        "decoders/ckpts/ss_dec_conv3d_16l8_fp16",
-        "decoders/ckpts/slat_dec_mesh_swin8_B_64l8m256c_fp16",
-    ] {
-        for extension in ["json", "safetensors"] {
-            write(&format!("weights/{stem}.{extension}"), b"fixture");
-        }
-    }
-    let glb = minimal_triangle_glb();
-    write("source/fixture.glb", &glb);
-    write(
-        ".venv/bin/python",
-        r#"#!/bin/sh
-set -eu
-[ "$# $1 $2 $3 $8 ${10} ${11}" = '11 -I -B -u - 42 100000' ]
-case "$5" in
-  trellis-text-mlx)
-    [ -s mesh_decoder.py ]
-    [ -s surface.py ]
-    ;;
-  trellis-text-cuda) ;;
-  *) exit 1 ;;
-esac
-[ "$HF_HUB_OFFLINE" = 1 ]
-[ "$TRANSFORMERS_OFFLINE" = 1 ]
-[ -z "${HF_TOKEN-}" ]
-[ "$(cat)" = 'Private draft: 도자기 컵' ]
-cp "$6/fixture.glb" "$9"
-"#
-        .as_bytes(),
-    );
-    fs::set_permissions(
-        root.join(".venv/bin/python"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let generated = run();
-    assert!(
-        generated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&generated.stderr)
-    );
-    assert!(!String::from_utf8_lossy(&generated.stdout).contains(prompt));
-    let result: Value = serde_json::from_slice(&generated.stdout).unwrap();
-    assert_eq!(result["backend_id"], backend);
-    assert!(result.get("resolution").is_none());
-    assert!(result.get("texture_size").is_none());
-    assert_eq!(result["asset"]["model"]["generated"], true);
-    assert_eq!(fs::read(output_path).unwrap(), glb);
 }
 
 #[test]
@@ -471,7 +205,7 @@ fn cli_import_generate_and_export_uses_mock_runtime_without_models() {
     // A second worker result still advertises two triangles but relies on
     // a sibling file that will not survive the job's staging directory.
     fs::write(
-        runtime.source_root.join("fixture.glb"),
+        runtime.home.join("fixture.glb"),
         triangle_glb_with_buffer_uri(Some("model.bin")),
     )
     .unwrap();
@@ -556,12 +290,12 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let source: Value = serde_json::from_slice(&body).unwrap();
     let source_id = source["id"].as_str().unwrap();
-    let hold_generation = runtime.source_root.join("hold-generation");
+    let hold_generation = runtime.home.join("hold-generation");
     fs::write(&hold_generation, []).unwrap();
 
     // Model-free worker: exercise the engine handoff; the Python tests cover
     // the mask layout and dependency checksum itself.
-    let mask = runtime.source_root.join("fixture.mask");
+    let mask = runtime.home.join("fixture.mask");
     fs::write(&mask, [1; 4128]).unwrap();
     let job_body = json!({
         "input": { "kind": "image", "asset_id": source_id },
@@ -659,7 +393,7 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         worker_step["commands"][0]["stdout"]
             .as_str()
             .unwrap()
-            .contains("=== Stage 3: Decode Shape ===")
+            .contains("=== shape_decode ===")
     );
     assert_eq!(steps.last().unwrap()["state"], "succeeded");
     let generated_asset_id = completed["result"]["asset_id"].as_str().unwrap();
@@ -731,7 +465,7 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
             .path();
         dir.join("structure.previous")
     };
-    let hold_generation = runtime.source_root.join("hold-generation");
+    let hold_generation = runtime.home.join("hold-generation");
     fs::write(&hold_generation, []).unwrap();
     let submit_once = |body: &[u8]| {
         let headers = [
@@ -929,6 +663,35 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
         "cancelled"
     );
     assert_eq!(engine_cli(&["generation", "queue"]), json!([queued_id]));
+
+    let variants = mcp.tool(
+        "generate_model_variants",
+        json!({"input":job_body["input"], "parameters":job_body["parameters"], "count": 2}),
+    );
+    let variants = variants.as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    assert!(variants[0]["parameters"]["batch_id"].is_string());
+    assert_eq!(
+        variants[0]["parameters"]["batch_id"],
+        variants[1]["parameters"]["batch_id"]
+    );
+    let seed = |job: &Value| job["parameters"]["seed"].as_u64().unwrap();
+    assert_eq!(seed(&variants[1]), seed(&variants[0]) + 100);
+    for job in variants {
+        engine_cli(&["jobs", "cancel", job["id"].as_str().unwrap()]);
+    }
+    let retried = engine_cli(&["jobs", "retry", variants[1]["id"].as_str().unwrap()]);
+    assert_eq!(retried["parameters"], variants[1]["parameters"]);
+    let from_cli = engine_cli(&[
+        "generation",
+        "image",
+        source_id,
+        "--parameters",
+        &job_body["parameters"].to_string(),
+        "--variants",
+        "2",
+    ]);
+    assert_eq!(from_cli.as_array().unwrap().len(), 2);
     assert!(
         Command::new("/bin/kill")
             .args(["-TERM", &server.0.id().to_string()])
@@ -1108,49 +871,117 @@ fn mcp_import_generation_and_export_run_on_the_selected_server() {
     server.terminate();
 }
 
+fn write_script(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A uv that finds a Python and makes environments from placeholder scripts.
+fn fake_uv(directory: &Path) -> PathBuf {
+    let python = directory.join("python3.13");
+    write_script(
+        &python,
+        &format!(
+            r#"case "$4" in
+    account) echo connected ;;
+    model) echo verified ;;
+    *) echo 'cpython 3.13 {} {} True' ;;
+esac
+"#,
+            std::env::consts::ARCH,
+            size_of::<usize>()
+        ),
+    );
+    let uv = directory.join("uv");
+    write_script(
+        &uv,
+        &format!(
+            r#"case "$*" in
+    --version) echo 'uv 1.0.0' ;;
+    *--managed-python*) exit 1 ;;
+    'python find '*) echo '{python}' ;;
+    'venv '*)
+        for environment; do :; done
+        mkdir -p "$environment/bin"
+        cp '{python}' "$environment/bin/python"
+        cp '{python}' "$environment/bin/hf"
+        ;;
+esac
+"#,
+            python = python.display()
+        ),
+    );
+    uv
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn startup_checks_saved_huggingface_status_without_a_client_write() {
+fn setup_prepares_the_tools_and_startup_checks_the_saved_account() {
     let runtime = MockRuntime::new("startup-huggingface");
     let data_dir = runtime._tree.0.join("store");
+    let uv = fake_uv(&runtime._tree.0);
+    let start = || {
+        start_rest(&data_dir, "fixture-auth", |command| {
+            runtime.configure(command);
+            command.env("MESHHARBOR_UV", &uv);
+        })
+    };
+    let ask = |address, method, path, body: &[u8]| -> Value {
+        let headers = [
+            ("Authorization", "Bearer fixture-auth"),
+            ("Content-Type", "application/json"),
+        ];
+        let (status, body) = http_request(address, method, path, &headers, body).unwrap();
+        assert!(status < 300, "{status}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    };
+    let wait_for = |address, accept: &dyn Fn(&Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = ask(address, "GET", "/api/v1/runtime", b"");
+            if accept(&status) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "unexpected status: {status}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let (mut server, address) = start();
+    wait_for(address, &|status| {
+        status["environment"]["detecting"] == false
+            && status["environment"]["python_found"] == true
+            && status["environment"]["ready"] == false
+    });
+    let job = ask(
+        address,
+        "POST",
+        "/api/v1/runtime/environment/setup",
+        br#"{"confirmed":true}"#,
+    );
+    let path = format!(
+        "/api/v1/jobs/{}?wait_seconds=20",
+        job["id"].as_str().unwrap()
+    );
+    let job = ask(address, "GET", &path, b"");
+    assert_eq!(job["state"], "succeeded", "{job}");
+    wait_for(address, &|status| status["environment"]["ready"] == true);
+    server.terminate();
+
     fs::write(
-        runtime.runtime_root.join("home/.cache/huggingface/token"),
+        runtime.home.join(".cache/huggingface/token"),
         b"fixture-token",
     )
     .unwrap();
-    fs::write(&runtime.python, "#!/bin/sh\ncase \"$4\" in\n account) printf 'connected\\n';;\n model) printf 'verified\\n';;\n *) exit 99;;\nesac\n").unwrap();
-    let (_server, address) = start_rest(&data_dir, "fixture-auth", |command| {
-        runtime.configure(command)
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (status, body) = http_request(
-            address,
-            "GET",
-            "/api/v1/runtime",
-            &[("Authorization", "Bearer fixture-auth")],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(status, 200);
-        let runtime: Value = serde_json::from_slice(&body).unwrap();
-        let backend = runtime["model_backends"]
-            .as_array()
-            .unwrap()
+    let (_server, address) = start();
+    wait_for(address, &|status| {
+        let backends = status["model_backends"].as_array().unwrap();
+        let account = &backends
             .iter()
             .find(|backend| backend["id"] == "pixal3d-mlx")
-            .unwrap();
-        if backend["huggingface"]["model_access"] == "verified" {
-            assert_eq!(backend["huggingface"]["account"], "connected");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "unexpected status: {}",
-            backend["huggingface"]
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+            .unwrap()["huggingface"];
+        account["model_access"] == "verified" && account["account"] == "connected"
+    });
 }
 
 #[test]

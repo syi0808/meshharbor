@@ -1,6 +1,9 @@
 use std::ffi::{CStr, c_char};
 
-use super::{AtlasInput, AtlasResult, AtlasSettings, MAX_ATLAS_TEXELS, unwrap_and_bake_internal};
+use super::{
+    AtlasInput, AtlasResult, AtlasSettings, MAX_ATLAS_TEXELS, SurfaceIndex,
+    unwrap_and_bake_internal,
+};
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -380,4 +383,34 @@ fn surface_projection_searches_every_bvh_node() {
         assert_eq!(hit.triangle, face as u32);
         assert!(hit.distance < 1e-5);
     }
+}
+
+#[test]
+fn a_surface_index_finds_the_nearest_face_and_leaves_out_empty_ones() {
+    // A flat face at z = 0, one facing down at z = 1, and one without an area.
+    let positions = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [0.2, 0.2, 0.4],
+    ];
+    let indices = [0, 1, 2, 3, 5, 4, 6, 6, 6];
+    let surface = SurfaceIndex::new(&positions, &indices).unwrap();
+    let up = [0.0, 0.0, 1.0];
+    let (distance, cosine) = surface.nearest([0.2, 0.2, 0.4], up);
+    assert!((distance - 0.4).abs() < 1e-6 && cosine == 1.0);
+    let (distance, cosine) = surface.nearest([0.2, 0.2, 0.9], up);
+    assert!((distance - 0.1).abs() < 1e-6 && cosine == -1.0);
+    // Nothing limits the distance, and an edge or a corner may be nearest.
+    let (distance, _) = surface.nearest([1003.0, 4.0, 0.0], up);
+    assert!((distance - 1002.008).abs() < 1e-3);
+
+    assert!(SurfaceIndex::new(&positions, &[6, 6, 6]).is_err());
+    assert!(SurfaceIndex::new(&positions, &[]).is_err());
+    assert!(SurfaceIndex::new(&positions, &[0, 1]).is_err());
+    assert!(SurfaceIndex::new(&positions, &[0, 1, 7]).is_err());
+    assert!(SurfaceIndex::new(&[[f32::NAN; 3]; 3], &[0, 1, 2]).is_err());
 }

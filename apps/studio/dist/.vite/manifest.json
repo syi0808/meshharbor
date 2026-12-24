@@ -1,6 +1,6 @@
 {
-  "_preview-model-BsoqTDxV.js": {
-    "file": "assets/preview-model-BsoqTDxV.js",
+  "_preview-model-BoO-lHB0.js": {
+    "file": "assets/preview-model-BoO-lHB0.js",
     "name": "preview-model",
     "isDynamicEntry": true,
     "imports": [
@@ -12,7 +12,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-CJriwPRo.js",
+    "file": "assets/index-CwxUoCmg.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -21,7 +21,7 @@
       "src/studio/asset-thumbnails.ts"
     ],
     "css": [
-      "assets/index-eyPfV7tB.css"
+      "assets/index-xVhjssw3.css"
     ],
     "assets": [
       "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2",
@@ -110,47 +110,47 @@
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/libs/basis/basis_transcoder.wasm"
   },
   "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js": {
-    "file": "assets/FBXLoader-BPsM5qT9.js",
+    "file": "assets/FBXLoader-6C7oioj4.js",
     "name": "FBXLoader",
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-BsoqTDxV.js",
+      "_preview-model-BoO-lHB0.js",
       "index.html"
     ]
   },
   "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js": {
-    "file": "assets/KTX2Loader-Cb_3tO4k.js",
+    "file": "assets/KTX2Loader-wtagfI64.js",
     "name": "KTX2Loader",
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-BsoqTDxV.js",
+      "_preview-model-BoO-lHB0.js",
       "index.html"
     ]
   },
   "src/studio/ModelPreview.tsx": {
-    "file": "assets/ModelPreview-BuLLHYax.js",
+    "file": "assets/ModelPreview-C_Rl_p3f.js",
     "name": "ModelPreview",
     "src": "src/studio/ModelPreview.tsx",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_preview-model-BsoqTDxV.js"
+      "_preview-model-BoO-lHB0.js"
     ]
   },
   "src/studio/asset-thumbnails.ts": {
-    "file": "assets/asset-thumbnails-B6744cRM.js",
+    "file": "assets/asset-thumbnails-Dsx7wXTs.js",
     "name": "asset-thumbnails",
     "src": "src/studio/asset-thumbnails.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-BsoqTDxV.js",
+      "_preview-model-BoO-lHB0.js",
       "index.html"
     ]
   },
   "src/studio/ktx2-textures.ts": {
-    "file": "assets/ktx2-textures-0XFhOXiU.js",
+    "file": "assets/ktx2-textures-DPpdfRMs.js",
     "name": "ktx2-textures",
     "src": "src/studio/ktx2-textures.ts",
     "isDynamicEntry": true,
@@ -158,7 +158,7 @@
       "index.html"
     ],
     "dynamicImports": [
-      "_preview-model-BsoqTDxV.js",
+      "_preview-model-BoO-lHB0.js",
       "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js"
     ],
     "assets": [

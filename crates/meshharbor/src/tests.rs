@@ -10,8 +10,8 @@ use crate::{
     output_files::*, runtime_api::*, server::*, studio::*,
 };
 use meshharbor_core::{
-    CoreError, MODEL_GENERATION_OPERATION, MeshOperation, OperationCore, RuntimeDoctor,
-    RuntimeJobKind,
+    CoreError, MODEL_GENERATION_OPERATION, MeshOperation, ModelCategory, OperationCore,
+    OptionalPackage, RuntimeDoctor, RuntimeJobKind,
 };
 
 pub(super) fn minimal_png() -> Vec<u8> {
@@ -466,7 +466,6 @@ async fn generation_queue_api_swaps_only_live_waiting_generation_jobs() {
 #[test]
 fn connected_cli_exposes_features_not_generic_job_submission() {
     for args in [
-        vec!["meshharbor", "engine", "runtime", "quadriflow"],
         vec![
             "meshharbor",
             "engine",
@@ -974,7 +973,7 @@ async fn startup_records_tool_detection_without_queuing_a_download() {
         RuntimeDiscovery::start(service.state.core.clone(), HuggingFaceStatuses::default());
     discovery.wait().await;
     assert!(!discovery.pending());
-    assert!(root.join("model-environment/tools-v2.json").is_file());
+    assert!(root.join("model-environment/tools-v3.json").is_file());
     assert!(!root.join("model-environment/huggingface").exists());
     assert!(service.state.core.store().list_jobs(20).unwrap().is_empty());
     drop(service);
@@ -1007,7 +1006,7 @@ async fn startup_recovers_dead_owners_without_disturbing_a_live_service() {
     let interrupted = core
         .store()
         .create_owned_job(
-            RuntimeJobKind::InstallCatalogModel("pixal3d-mlx").operation(),
+            RuntimeJobKind::InstallModel("pixal3d-mlx").operation(),
             None,
             &json!({}),
             true,
@@ -1160,12 +1159,23 @@ async fn catalog_installs_require_authorization_and_confirmation() {
 async fn removed_submit_routes_and_unapproved_download_retry_cannot_queue_jobs() {
     let root = tempfile::tempdir().unwrap();
     let core = OperationCore::open(root.path()).unwrap();
+    let backend = if cfg!(target_os = "macos") {
+        "pixal3d-mlx"
+    } else {
+        "pixal3d-cuda"
+    };
+    let retry_without_confirmation =
+        match core.package_install_job(backend, OptionalPackage::Camera) {
+            Ok(_) => StatusCode::BAD_REQUEST,
+            // Another reason that comes first: this computer cannot run it.
+            Err(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        };
     let saved = core
         .store()
         .create_running_job(
-            RuntimeJobKind::CudaInstallMultiview.operation(),
+            RuntimeJobKind::InstallPackage(backend, OptionalPackage::Camera).operation(),
             None,
-            &json!({}),
+            &json!({"backend_id": backend}),
         )
         .unwrap();
     core.store()
@@ -1202,7 +1212,7 @@ async fn removed_submit_routes_and_unapproved_download_retry_cannot_queue_jobs()
         (
             format!("/api/v1/jobs/{}/retry", saved.id),
             json!({}),
-            StatusCode::BAD_REQUEST,
+            retry_without_confirmation,
         ),
     ] {
         let response = app
@@ -1307,21 +1317,27 @@ async fn repart_views_need_authorization_a_suitable_model_and_an_installed_backe
         },
         "private-test-token".into(),
     );
-    let ask = async |method: Method, asset: &str, view: &str, authorized: bool| {
+    let send = async |method: Method, path: String, body: Body, authorized: bool| {
         let mut request = axum::http::Request::builder()
             .method(method)
-            .uri(format!("/api/v1/assets/{asset}/repart-views{view}"))
+            .uri(format!("/api/v1/assets/{path}"))
+            .header(header::CONTENT_TYPE, "application/json")
             .header(header::HOST, "127.0.0.1:7432");
         if authorized {
             request = request.header(header::AUTHORIZATION, "Bearer private-test-token");
         }
         let response = app
             .clone()
-            .oneshot(request.body(Body::empty()).unwrap())
+            .oneshot(request.body(body).unwrap())
             .await
             .unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    };
+    let ask = async |method: Method, asset: &str, view: &str, authorized: bool| {
+        let path = format!("{asset}/repart-views{view}");
+        let (status, body) = send(method, path, Body::empty(), authorized).await;
         let body: Value = serde_json::from_slice(&body).unwrap();
         (status, body)
     };
@@ -1340,6 +1356,27 @@ async fn repart_views_need_authorization_a_suitable_model_and_an_installed_backe
     let (status, body) = ask(Method::POST, &mesh.id, "", true).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body["error"].as_str().unwrap().contains("GeoSAM2"));
+
+    let preview = async |asset: &str, selection: Value, authorized: bool| {
+        let path = format!("{asset}/repart/preview");
+        send(
+            Method::POST,
+            path,
+            Body::from(selection.to_string()),
+            authorized,
+        )
+        .await
+    };
+    let selection = json!({"view": 0, "include": [[512, 400]]});
+    let (status, _) = preview(&mesh.id, selection.clone(), false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = preview(&image.id, selection.clone(), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = preview(&mesh.id, json!({"view": 0, "include": []}), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = preview(&mesh.id, selection, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(String::from_utf8_lossy(&body).contains("GeoSAM2"));
     assert!(core.store().list_jobs(20).unwrap().is_empty());
     drop(app);
     drop(core);
@@ -1354,27 +1391,23 @@ fn repart_is_offered_only_with_an_installed_backend() {
     let repart = doctor
         .model_catalog
         .iter()
-        .find(|model| model["id"] == "geosam2")
+        .find(|model| model.id == "geosam2")
         .unwrap();
-    assert_eq!(repart["category"], "repart");
-    assert_eq!(
-        repart["backend_ids"],
-        json!(["geosam2-mlx", "geosam2-cuda"])
-    );
+    assert_eq!(repart.category, ModelCategory::Repart);
+    assert_eq!(repart.backend_ids, ["geosam2-mlx", "geosam2-cuda"]);
     for backend in doctor
         .model_backends
         .iter()
-        .filter(|backend| backend["id"].as_str().unwrap().starts_with("geosam2-"))
+        .filter(|backend| repart.backend_ids.contains(&backend.id))
     {
-        assert_eq!(backend["ready"], false);
+        assert!(!backend.ready);
         assert!(!doctor.operations.contains(&"mesh.repart".into()));
-        assert!(backend.get("generation").is_none());
-        let id = backend["id"].as_str().unwrap();
-        let job = core.catalog_install_job(id, false);
-        if backend["installable"] == true {
+        assert!(backend.generation.is_none());
+        let job = core.catalog_install_job(&backend.id, false);
+        if backend.installable {
             let job = job.unwrap();
             assert_eq!(job.operation(), "runtime.models.install");
-            assert_eq!(job.backend_id(), id);
+            assert_eq!(job.backend_id(), backend.id);
         } else {
             assert!(matches!(job, Err(CoreError::OperationUnavailable(_))));
         }
@@ -1464,10 +1497,10 @@ async fn settings_removal_is_confirmed_scoped_and_runtime_locked() {
     let mlx_status = info
         .model_backends
         .iter()
-        .find(|backend| backend["id"] == "pixal3d-mlx")
+        .find(|backend| backend.id == "pixal3d-mlx")
         .unwrap();
-    assert_eq!(mlx_status["local_files"]["remove_models_available"], false);
-    assert_eq!(mlx_status["local_files"]["token_saved"], true);
+    assert!(!mlx_status.local_files.remove_models_available);
+    assert!(mlx_status.local_files.token_saved);
     assert!(
         ![&partial, &dino, &xet, &naf]
             .into_iter()
@@ -1492,14 +1525,104 @@ async fn settings_removal_is_confirmed_scoped_and_runtime_locked() {
 }
 
 #[tokio::test]
-async fn preflight_works_without_a_backend_and_does_not_create_jobs() {
+async fn background_removal_runs_as_a_job_beside_a_generation() {
+    let root = std::env::temp_dir().join(format!("meshharbor-matte-{}", uuid::Uuid::new_v4()));
+    let core = OperationCore::open(&root).unwrap();
+    let import = |name, bytes: &[u8]| core.import_asset(name, bytes).unwrap().id;
+    let ball = import(
+        "ball.png",
+        include_bytes!("../../core/tests/fixtures/red_ball.png"),
+    );
+    let empty = import("empty.png", &minimal_png());
+    let mesh = import("model.glb", &minimal_triangle_glb());
+    let scheduler = Arc::new(JobScheduler::default());
+    let app = api_router(
+        AppState {
+            core: core.clone(),
+            scheduler: scheduler.clone(),
+        },
+        "private-test-token".into(),
+    );
+    let post = async |path: String, body: Value| {
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/{path}"))
+            .header(header::HOST, "localhost:7432")
+            .header(header::AUTHORIZATION, "Bearer private-test-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    };
+    let finished = async |job: Value| {
+        for _ in 0..1200 {
+            let job = core.store().get_job(job["id"].as_str().unwrap());
+            let job = job.unwrap().unwrap();
+            if job.state.is_terminal() {
+                return job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("The job did not finish.");
+    };
+    let (_, generation) = scheduler
+        .submit(core.store(), MODEL_GENERATION_OPERATION, None, &json!({}))
+        .unwrap();
+    assert!(generation.is_some());
+
+    let (status, job) = post(format!("assets/{ball}/matte"), json!({"crop": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(job["operation"], "image.matte");
+    assert_eq!(job["input_asset_id"], ball);
+    assert_eq!(job["parameters"], json!({"crop": true}));
+    let job = finished(job).await;
+    let result = job.result.unwrap();
+    assert_eq!(result["report"]["already_transparent"], false);
+    assert!(result["report"]["cropped_to"]["width"].as_u64().unwrap() < 80);
+    let cutout = result["asset_id"].as_str().unwrap();
+    let saved = core.store().get_asset(cutout).unwrap().unwrap();
+    assert_eq!(saved.source_asset_id, Some(ball));
+
+    let (_, job) = post(format!("assets/{cutout}/matte"), json!({})).await;
+    let result = finished(job).await.result.unwrap();
+    assert_eq!(result["report"]["already_transparent"], true);
+    assert_eq!(result["asset_id"], cutout);
+
+    let (_, job) = post(format!("assets/{empty}/matte"), json!({"crop": true})).await;
+    let failed = finished(job).await;
+    assert_eq!(failed.state, meshharbor_core::JobState::Failed);
+    let message = failed.error.unwrap()["message"].to_string();
+    assert!(message.contains("No subject was found"), "{message}");
+    let (status, retried) = post(format!("jobs/{}/retry", failed.id), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(retried["parameters"], json!({"crop": true}));
+    finished(retried).await;
+
+    for (asset, body, expected) in [
+        ("asset_missing", json!({}), StatusCode::NOT_FOUND),
+        (&mesh, json!({}), StatusCode::BAD_REQUEST),
+        (&empty, json!({"size": 1}), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, _) = post(format!("assets/{asset}/matte"), body).await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(core.store().list_assets(10).unwrap().len(), 4);
+    drop(generation);
+    drop((app, core));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn preflight_does_not_create_jobs() {
     let root = std::env::temp_dir().join(format!("meshharbor-preflight-{}", uuid::Uuid::new_v4()));
     let core = OperationCore::open(&root).unwrap();
     let asset = core
         .import_asset("open-triangle.glb", &minimal_triangle_glb())
         .unwrap();
     let scheduler = Arc::new(JobScheduler::default());
-    assert!(!core.quadriflow_backend_status().available);
     let app = api_router(
         AppState {
             core: core.clone(),
@@ -1550,7 +1673,6 @@ async fn preflight_works_without_a_backend_and_does_not_create_jobs() {
         .preflight_retopology_asset(&asset.id, retopology_options(Some(12)))
         .unwrap_err();
     assert_eq!(error["error"], expected.to_string());
-    assert!(!expected.to_string().contains("sidecar"));
 
     let permit = scheduler.try_acquire_owned().unwrap();
     let busy = app.oneshot(request(&endpoint, "{}", true)).await.unwrap();
@@ -1561,6 +1683,69 @@ async fn preflight_works_without_a_backend_and_does_not_create_jobs() {
     assert_eq!(existing.len(), 1);
     assert_eq!(existing[0].sha256, asset.sha256);
     drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn two_models_are_compared_without_a_job() {
+    let root = std::env::temp_dir().join(format!("meshharbor-compare-{}", uuid::Uuid::new_v4()));
+    let core = OperationCore::open(&root).unwrap();
+    let import = |name, subdivided| {
+        core.import_asset(name, &planar_patch_glb(subdivided))
+            .unwrap()
+            .id
+    };
+    let (model, reference) = (import("model.glb", false), import("reference.glb", true));
+    let app = api_router(
+        AppState {
+            core: core.clone(),
+            scheduler: Arc::new(JobScheduler::default()),
+        },
+        "private-test-token".into(),
+    );
+    let compare = async |body: Value| {
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/assets/{model}/compare"))
+            .header(header::HOST, "localhost:7432")
+            .header(header::AUTHORIZATION, "Bearer private-test-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    };
+    let (status, report) = compare(json!({"reference_asset_id": reference})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["asset_id"], model);
+    assert_eq!(report["reference_asset_id"], reference);
+    assert_eq!(report["samples"], 100_000);
+    assert_eq!(report["model"]["triangles"], 2);
+    assert_eq!(report["reference"]["triangles"], 4);
+    assert_eq!(report["f_score"]["score"], 1.0);
+    assert!(report["hausdorff"]["max"]["relative"].as_f64().unwrap() < 1e-6);
+    assert!(core.store().list_jobs(10).unwrap().is_empty());
+
+    for (body, expected) in [
+        (
+            json!({"reference_asset_id": "asset_missing"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"reference_asset_id": reference, "samples": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"reference_asset_id": reference, "align": true}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(compare(body).await.0, expected);
+    }
+    drop((app, core));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1616,70 +1801,6 @@ async fn rest_api_allows_health_and_same_origin_dashboard_but_rejects_unproven_r
         .await
         .unwrap();
     assert_eq!(dashboard.status(), StatusCode::OK);
-
-    let backend_status = app
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/api/v1/runtime/quadriflow")
-                .header(header::HOST, "localhost:7432")
-                .header(header::ORIGIN, "http://localhost:7432")
-                .header("x-meshharbor-dashboard", "local-ui-v1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(backend_status.status(), StatusCode::OK);
-    let backend_body = backend_status
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    let backend_json: Value = serde_json::from_slice(&backend_body).unwrap();
-    assert_eq!(backend_json["backend_id"], "quadriflow");
-    assert_eq!(backend_json["available"], false);
-    let unauthenticated_install = app
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/api/v1/runtime/quadriflow/install")
-                .header(header::HOST, "localhost:7432")
-                .header(header::ORIGIN, "http://localhost:7432")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unauthenticated_install.status(), StatusCode::UNAUTHORIZED);
-    if backend_json["install_available"] == false {
-        let backend_install = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/runtime/quadriflow/install")
-                    .header(header::HOST, "localhost:7432")
-                    .header(header::ORIGIN, "http://localhost:7432")
-                    .header("x-meshharbor-dashboard", "local-ui-v1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(backend_install.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let error_body = backend_install
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        let error_json: Value = serde_json::from_slice(&error_body).unwrap();
-        assert!(error_json["error"].as_str().unwrap().contains("QuadriFlow"));
-    }
-    assert!(!root.join("backends").exists());
 
     let missing_marker = app
         .clone()
@@ -2399,19 +2520,17 @@ fn cli_generate_requires_exactly_one_input() {
 }
 
 #[tokio::test]
-async fn model_generation_rejects_unsupported_text_without_queuing_and_preserves_image_requests() {
+async fn model_generation_checks_everything_known_before_it_queues_a_job() {
     let root = std::env::temp_dir().join(format!(
         "meshharbor-model-generate-api-{}",
         uuid::Uuid::new_v4()
     ));
     let core = OperationCore::open(&root).unwrap();
     let source = core.import_asset("source.png", &minimal_png()).unwrap();
-    let scheduler = Arc::new(JobScheduler::default());
-    let permit = scheduler.try_acquire_owned().unwrap();
     let app = api_router(
         AppState {
             core: core.clone(),
-            scheduler: scheduler.clone(),
+            scheduler: Arc::default(),
         },
         "token".into(),
     );
@@ -2454,39 +2573,48 @@ async fn model_generation_rejects_unsupported_text_without_queuing_and_preserves
     let error = String::from_utf8_lossy(&error);
     assert!(error.contains("does not support text-to-3D"));
     assert!(!error.contains("a private draft"));
-    let response = submit(
-        json!({"kind":"text","prompt":"a private draft"}),
-        "trellis-text-cuda",
-    )
-    .await
-    .unwrap();
+    let response = submit(json!({"kind":"text","prompt":"a private draft"}), "auto")
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let error = response.into_body().collect().await.unwrap().to_bytes();
     let error = String::from_utf8_lossy(&error);
-    assert!(error.contains("trellis-text-cuda is not ready"));
+    assert!(error.contains("trellis-text-") || error.contains("not supported on this host"));
     assert!(!error.contains("a private draft"));
     assert!(core.store().list_jobs(10).unwrap().is_empty());
     assert_eq!(core.store().list_assets(10).unwrap().len(), 1);
 
-    let mut jobs = Vec::new();
-    for _ in 0..2 {
-        let input = json!({"kind":"image","asset_id":source.id});
-        let response = submit(input, "pixal3d-mlx").await.unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let job: meshharbor_core::Job =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(job.operation, MODEL_GENERATION_OPERATION);
-        assert_eq!(job.input_asset_id.as_deref(), Some(source.id.as_str()));
-        assert_eq!(job.parameters["input_mode"], "image");
-        jobs.push(job.id);
+    // Several models from one request: only for local backends, and 2 to 8.
+    let variants = |backend_id: &str, count: u64| {
+        app.clone().oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/generation/variants")
+                .header(header::HOST, "localhost:7432")
+                .header(header::AUTHORIZATION, "Bearer token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "input": {"kind": "image", "asset_id": source.id},
+                        "parameters": {"backend_id": backend_id},
+                        "count": count,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    for (backend_id, count) in [("auto", 1), ("auto", 9), ("tripo-h31", 2)] {
+        let response = variants(backend_id, count).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    assert_eq!(scheduler.generation_queue(), jobs);
-    for job in jobs {
-        core.store().request_job_cancellation(&job, true).unwrap();
-        scheduler.remove(&job);
-    }
-    drop(permit);
+    assert!(core.store().list_jobs(10).unwrap().is_empty());
+
+    // Nothing is installed here, which the request says instead of a failed job.
+    let input = json!({"kind":"image","asset_id":source.id});
+    let response = submit(input, "auto").await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(core.store().list_jobs(10).unwrap().is_empty());
     drop(app);
     drop(core);
     std::fs::remove_dir_all(root).unwrap();

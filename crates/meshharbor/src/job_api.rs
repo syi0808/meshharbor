@@ -11,8 +11,9 @@ use axum::{
     },
 };
 use meshharbor_core::{
-    CoreError, GenerationInput, GenerationOptions, MODEL_GENERATION_OPERATION, MeshOperation,
-    OperationCore, REPART_VIEWS_OPERATION, RuntimeJobKind,
+    CoreError, GenerationInput, GenerationOptions, IMAGE_MATTE_OPERATION,
+    MODEL_GENERATION_OPERATION, MeshOperation, OperationCore, OptionalPackage,
+    REPART_VIEWS_OPERATION, RuntimeJobKind,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,6 +27,7 @@ use tokio::{
 use crate::{
     actions, cloud_catalog,
     job_scheduler::{JobScheduler, Submission, SubmissionKey},
+    matte_api::start_matte_job,
     repart_api::start_repart_views_job,
     runtime_api::{acquire_generation_runtime_lock, acquire_runtime_write_lock},
     server::{ApiError, AppState, RuntimeDiscovery, blocking},
@@ -47,11 +49,59 @@ pub(crate) async fn api_generate_model(
             state.scheduler,
             body.input,
             body.parameters,
+            None,
             submission,
         )
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// Wide enough that no two models share noise: a backend can use the seeds
+/// right after the given one, for its later stages or for another attempt.
+const VARIANT_SEED_STEP: u64 = 100;
+
+pub(crate) async fn api_generate_variants(
+    State(state): State<AppState>,
+    Extension(discovery): Extension<RuntimeDiscovery>,
+    headers: HeaderMap,
+    Json(body): Json<actions::GenerateVariants>,
+) -> Result<(StatusCode, Json<Vec<meshharbor_core::Job>>), ApiError> {
+    let submission = SubmissionKey::from_headers(&headers, &body)?;
+    discovery.wait().await;
+    let jobs = blocking(move || {
+        if !actions::VARIANTS.contains(&body.count) {
+            return Err(CoreError::InvalidInput(format!(
+                "count must be from {} to {}.",
+                actions::VARIANTS.start(),
+                actions::VARIANTS.end()
+            )));
+        }
+        if cloud_catalog::Model::for_backend(&body.parameters.backend_id).is_some() {
+            return Err(CoreError::InvalidInput(
+                "Only a local model can generate variants. Every cloud model is paid for and started on its own.".into(),
+            ));
+        }
+        let options = (0..body.count)
+            .map(|index| GenerationOptions {
+                seed: body
+                    .parameters
+                    .seed
+                    .saturating_add(index * VARIANT_SEED_STEP),
+                ..body.parameters.clone()
+            })
+            .collect();
+        start_generation_jobs(
+            state.core,
+            state.scheduler,
+            body.input,
+            options,
+            Some(uuid::Uuid::new_v4().to_string()),
+            submission,
+        )
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(jobs)))
 }
 
 pub(crate) async fn api_retry_job(
@@ -97,15 +147,20 @@ fn retry_job(
     saved: meshharbor_core::Job,
     confirm_download: bool,
 ) -> Result<meshharbor_core::Job, CoreError> {
+    let backend = || {
+        saved.parameters["backend_id"]
+            .as_str()
+            .ok_or_else(|| CoreError::Conflict("This record has no saved runtime backend.".into()))
+    };
+    let package = OptionalPackage::ALL
+        .into_iter()
+        .find(|package| package.operation() == saved.operation);
     let kind = match saved.operation.as_str() {
         "runtime.environment.setup" => Some(RuntimeJobKind::EnvironmentSetup),
-        "runtime.pixal3d.cuda_install_multiview" => Some(RuntimeJobKind::CudaInstallMultiview),
-        "runtime.models.install" => {
-            let backend = saved.parameters["backend_id"].as_str().ok_or_else(|| {
-                CoreError::Conflict("This record has no saved runtime backend.".into())
-            })?;
-            Some(state.core.catalog_install_job(backend, true)?)
-        }
+        "runtime.models.install" => Some(state.core.catalog_install_job(backend()?, true)?),
+        _ if package.is_some() => package
+            .map(|package| state.core.package_install_job(backend()?, package))
+            .transpose()?,
         "runtime.geosam2.install_backend" | "runtime.geosam2.download_weights" => {
             return Err(CoreError::Conflict(
                 "GeoSAM2 is now installed in one job. Use Install model in Settings → Models."
@@ -131,8 +186,10 @@ fn retry_job(
             .input_asset_id
             .ok_or_else(|| CoreError::Conflict("This record has no saved input asset.".into()))?;
         let mut parameters = saved.parameters;
+        let mut batch_id = None;
         if let Some(parameters) = parameters.as_object_mut() {
             parameters.remove("input_mode");
+            batch_id = parameters.remove("batch_id");
         }
         if saved.operation == MODEL_GENERATION_OPERATION {
             let options = serde_json::from_value(parameters).map_err(CoreError::from)?;
@@ -141,6 +198,7 @@ fn retry_job(
                 state.scheduler,
                 GenerationInput::Image { asset_id },
                 options,
+                batch_id.and_then(|id| id.as_str().map(str::to_owned)),
                 None,
             )?
         } else if let Some(operation) = MeshOperation::from_id(&saved.operation) {
@@ -153,6 +211,9 @@ fn retry_job(
             )?
         } else if saved.operation == REPART_VIEWS_OPERATION {
             start_repart_views_job(state.core, state.scheduler, asset_id)?
+        } else if saved.operation == IMAGE_MATTE_OPERATION {
+            let options = serde_json::from_value(parameters)?;
+            start_matte_job(state.core, state.scheduler, asset_id, options)?
         } else {
             return Err(CoreError::OperationUnavailable(
                 "This recorded operation is no longer available for retry.".into(),
@@ -365,7 +426,7 @@ pub(crate) fn finish_job(
 
 // A successful local asset worker already committed its job and result with
 // the asset. Only errors (including panics) need a separate terminal write.
-fn finish_asset_worker(
+pub(crate) fn finish_asset_worker(
     core: &OperationCore,
     job_id: &str,
     result: Result<Result<(), CoreError>, task::JoinError>,
@@ -419,12 +480,29 @@ fn start_generation_job(
     scheduler: Arc<JobScheduler>,
     input: GenerationInput,
     options: GenerationOptions,
+    batch_id: Option<String>,
     submission: Option<SubmissionKey>,
 ) -> Result<meshharbor_core::Job, CoreError> {
+    start_generation_jobs(core, scheduler, input, vec![options], batch_id, submission)
+        .map(|mut jobs| jobs.remove(0))
+}
+
+type CloudGeneration = Option<(
+    &'static cloud_catalog::Model,
+    crate::cloud_generation::CloudClient,
+)>;
+
+/// Check the options and describe them for the job's record.
+fn prepare_generation(
+    core: &OperationCore,
+    input: &GenerationInput,
+    options: &GenerationOptions,
+    batch_id: Option<&str>,
+) -> Result<(CloudGeneration, Value), CoreError> {
     let cloud = cloud_catalog::Model::for_backend(&options.backend_id)
         .map(|model| {
             model
-                .prepare(&core, &input, &options)
+                .prepare(core, input, options)
                 .map(|client| (model, client))
         })
         .transpose()?;
@@ -436,28 +514,69 @@ fn start_generation_job(
         }
         parameters
     } else {
-        core.check_model_generation(&input, &options)?;
-        serde_json::to_value(&options)?
+        core.check_model_generation(input, options)?;
+        options.used_parameters(input)?
     };
-    if meshharbor_core::is_lato2_backend(&options.backend_id)
-        && let Some(parameters) = parameters.as_object_mut()
-    {
-        for field in ["target_faces", "resolution", "texture_size"] {
-            parameters.remove(field);
-        }
-    }
     parameters["input_mode"] = json!(input.mode());
-    let (job, reserved) = match scheduler.submit_generation(
+    if let Some(batch_id) = batch_id {
+        parameters["batch_id"] = json!(batch_id);
+    }
+    Ok((cloud, parameters))
+}
+
+/// Start one job for each set of options. `batch_id` marks jobs whose results
+/// are variants of each other.
+fn start_generation_jobs(
+    core: OperationCore,
+    scheduler: Arc<JobScheduler>,
+    input: GenerationInput,
+    options: Vec<GenerationOptions>,
+    batch_id: Option<String>,
+    submission: Option<SubmissionKey>,
+) -> Result<Vec<meshharbor_core::Job>, CoreError> {
+    let (clouds, parameters): (Vec<_>, Vec<_>) = options
+        .iter()
+        .map(|options| prepare_generation(&core, &input, options, batch_id.as_deref()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    let started = match scheduler.submit_generation(
         core.store(),
         input.asset_id(),
         &parameters,
         submission,
     )? {
-        Submission::Started(job, reserved) => (job, reserved),
-        // The first request already started a worker for this job.
-        Submission::Repeated(job) => return Ok(job),
+        Submission::Started(started) => started,
+        // The first request already started the workers of these jobs.
+        Submission::Repeated(jobs) => return Ok(jobs),
     };
-    let job_id = job.id.clone();
+    Ok(started
+        .into_iter()
+        .zip(clouds.into_iter().zip(options))
+        .map(|((job, reserved), (cloud, options))| {
+            spawn_generation(
+                core.clone(),
+                scheduler.clone(),
+                job.id.clone(),
+                reserved,
+                input.clone(),
+                options,
+                cloud,
+            );
+            job
+        })
+        .collect())
+}
+
+fn spawn_generation(
+    core: OperationCore,
+    scheduler: Arc<JobScheduler>,
+    job_id: String,
+    reserved: Option<crate::job_scheduler::Permit>,
+    input: GenerationInput,
+    options: GenerationOptions,
+    cloud: CloudGeneration,
+) {
     tokio::spawn(async move {
         let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
             return;
@@ -488,7 +607,6 @@ fn start_generation_job(
         finish_asset_worker(&core, &job_id, result);
         drop(permit);
     });
-    Ok(job)
 }
 
 pub(crate) fn start_runtime_job(

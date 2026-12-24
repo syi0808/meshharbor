@@ -8,46 +8,34 @@ use tokio::process::Command as AsyncCommand;
 use uuid::Uuid;
 
 use crate::{
-    CoreError, CoreResult, Pixal3dCudaRuntimeManager, Pixal3dProfile, Pixal3dRuntimeManager,
+    Accelerator, CoreError, CoreResult,
     command_env::{isolated_command, network_variables},
     model_environment::ModelEnvironment,
 };
 
-const TOOL_DIR: &str = "hf-browser-cli-1.20.1";
 pub(crate) const PACKAGE: &str = "huggingface-hub==1.20.1";
 
 pub struct HuggingFaceBrowserTool {
-    profile: Pixal3dProfile,
+    account: Accelerator,
     data_root: PathBuf,
     cli: PathBuf,
     home: PathBuf,
 }
 
 impl HuggingFaceBrowserTool {
-    pub fn new(profile: Pixal3dProfile, data_root: &Path) -> CoreResult<Self> {
+    pub fn new(account: Accelerator, data_root: &Path) -> CoreResult<Self> {
         let data_root = fs::canonicalize(data_root)?;
-        profile.ensure_managed_credentials(&data_root).map_err(|_| {
+        account.ensure_managed_credentials(&data_root).map_err(|_| {
             CoreError::OperationUnavailable(
                 "Browser sign-in requires the default managed Hugging Face storage without linked paths. Use an access token instead.".into(),
             )
         })?;
         let cli = ModelEnvironment::require(&data_root)?.hf_cli();
-        let home = match profile {
-            Pixal3dProfile::Mlx if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
-                Pixal3dRuntimeManager::new(&data_root).home_path()
-            }
-            Pixal3dProfile::Cuda => {
-                let manager = Pixal3dCudaRuntimeManager::new(&data_root);
-                if !manager.host_supported() {
-                    return Err(unsupported());
-                }
-                manager.home_path()
-            }
-            _ => return Err(unsupported()),
-        };
+        account.require_host()?;
+        let home = account.account_home(&data_root);
         fs::create_dir_all(&home)?;
         Ok(Self {
-            profile,
+            account,
             data_root,
             cli,
             home,
@@ -55,7 +43,7 @@ impl HuggingFaceBrowserTool {
     }
 
     pub fn stage(&self) -> CoreResult<BrowserCredentials> {
-        self.profile.ensure_managed_credentials(&self.data_root)?;
+        self.account.ensure_managed_credentials(&self.data_root)?;
         let live = self.home.join(".cache/huggingface");
         let staged = live.join(format!(".browser-login-{}", Uuid::new_v4()));
         fs::create_dir_all(&live)?;
@@ -94,7 +82,7 @@ impl HuggingFaceBrowserTool {
     }
 
     pub fn commit(&self, credentials: BrowserCredentials) -> CoreResult<()> {
-        self.profile.ensure_managed_credentials(&self.data_root)?;
+        self.account.ensure_managed_credentials(&self.data_root)?;
         credentials.commit()
     }
 }
@@ -129,21 +117,6 @@ impl Drop for BrowserCredentials {
     }
 }
 
-pub(crate) fn access_python(runtime_root: &Path) -> Option<PathBuf> {
-    let directory = runtime_root.join(TOOL_DIR);
-    let python = directory.join("bin/python");
-    (directory.join(".installed").is_file() && python.is_file()).then_some(python)
-}
-
-pub(crate) fn installed_browser_cli(runtime_root: &Path) -> Option<PathBuf> {
-    let executable = browser_cli_path(runtime_root);
-    (access_python(runtime_root).is_some() && executable.is_file()).then_some(executable)
-}
-
-fn browser_cli_path(runtime_root: &Path) -> PathBuf {
-    runtime_root.join(TOOL_DIR).join("bin/hf")
-}
-
 pub(crate) fn clear_staged_credentials(hf_home: &Path) -> CoreResult<()> {
     let entries = match fs::read_dir(hf_home) {
         Ok(entries) => entries,
@@ -164,30 +137,9 @@ pub(crate) fn clear_staged_credentials(hf_home: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn unsupported() -> CoreError {
-    CoreError::OperationUnavailable(
-        "Browser sign-in is available for the supported MLX and CUDA runtimes.".into(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn downloads_only_reuse_a_completed_browser_tool_installation() {
-        let runtime_root =
-            std::env::temp_dir().join(format!("meshharbor-browser-tool-{}", Uuid::new_v4()));
-        let executable = browser_cli_path(&runtime_root);
-        let directory = runtime_root.join(TOOL_DIR);
-        fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        fs::write(&executable, b"hf fixture").unwrap();
-        fs::write(directory.join("bin/python"), b"python fixture").unwrap();
-        assert_eq!(installed_browser_cli(&runtime_root), None);
-        fs::write(directory.join(".installed"), b"1.20.1").unwrap();
-        assert_eq!(installed_browser_cli(&runtime_root), Some(executable));
-        fs::remove_dir_all(runtime_root).unwrap();
-    }
 
     #[test]
     fn staged_credentials_do_not_replace_the_active_token_until_commit() {

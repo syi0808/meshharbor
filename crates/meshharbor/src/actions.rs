@@ -1,4 +1,4 @@
-use meshharbor_core::{GenerationInput, GenerationOptions, Pixal3dProfile};
+use meshharbor_core::{Accelerator, GenerationInput, GenerationOptions, OptionalPackage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +8,20 @@ pub(crate) struct GenerateModel {
     pub input: GenerationInput,
     #[serde(default)]
     pub parameters: GenerationOptions,
+}
+
+/// How many models one request can ask for.
+pub(crate) const VARIANTS: std::ops::RangeInclusive<u64> = 2..=8;
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GenerateVariants {
+    pub input: GenerationInput,
+    /// `seed` is that of the first model. The others follow in steps of 100.
+    #[serde(default)]
+    pub parameters: GenerationOptions,
+    #[schemars(range(min = 2, max = 8))]
+    pub count: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema, clap::Args)]
@@ -155,6 +169,18 @@ pub(crate) struct RepartMesh {
 
 pub(crate) type Click = [f32; 2];
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompareMeshes {
+    /// The model or version to measure against. Relative distances are shares of its size.
+    #[arg(long)]
+    pub reference_asset_id: String,
+    /// Points sampled on each surface (1,000 to 1,000,000). Defaults to 100,000.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+}
+
 fn parse_click(value: &str) -> Result<Click, String> {
     value
         .split_once(',')
@@ -169,9 +195,23 @@ pub(crate) struct CompressMesh {}
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimePackage {
+    /// The environment and every model file that the backend needs.
     #[default]
     Base,
+    /// Weights for several posed views.
     Multiview,
+    /// The model that estimates the camera of an image.
+    Camera,
+}
+
+impl RuntimePackage {
+    pub(crate) fn optional(self) -> Option<OptionalPackage> {
+        match self {
+            Self::Base => None,
+            Self::Multiview => Some(OptionalPackage::Multiview),
+            Self::Camera => Some(OptionalPackage::Camera),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -207,7 +247,7 @@ impl AccountScope {
     }
 }
 
-impl From<AccountScope> for Pixal3dProfile {
+impl From<AccountScope> for Accelerator {
     fn from(scope: AccountScope) -> Self {
         match scope {
             AccountScope::Mlx => Self::Mlx,

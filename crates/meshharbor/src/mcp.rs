@@ -75,6 +75,23 @@ impl McpServer {
     }
 
     #[tool(
+        description = "Generate 2 to 8 models from one stored image or text with different seeds, to compare them and keep the best. Returns one job ID each. Only for local backends; the jobs run one after another."
+    )]
+    async fn generate_model_variants(
+        &self,
+        params: Parameters<actions::GenerateVariants>,
+    ) -> CallToolResult {
+        engine_tool_result(
+            async {
+                engine_client::Client::configured()?
+                    .generate_variants(params.0)
+                    .await
+            }
+            .await,
+        )
+    }
+
+    #[tool(
         description = "Install and enable the Blender add-on on this machine after explicit owner approval. Blender must be closed."
     )]
     async fn install_blender_addon(
@@ -98,7 +115,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "List or show stored versions, or export one exact artifact to a new absolute path inside MESHHARBOR_EXPORT_DIR."
+        description = "List or show stored versions, or export one exact artifact to a new absolute path inside MESHHARBOR_EXPORT_DIR. matte queues a job that saves a copy of an image with a transparent background, for a cleaner model generation."
     )]
     async fn engine_assets(
         &self,
@@ -130,7 +147,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Edit a saved mesh version: prepare it for the web or a game engine in one job, or simplify, clean up, remesh, unwrap UVs, optimize textures or rendering, compress, run retopology, or preflight QuadriFlow. To separate a part, queue repart_views, save a view that shows the part inside MESHHARBOR_EXPORT_DIR with repart_view, look at it, and call repart with pixels on the part."
+        description = "Edit a saved mesh version: prepare it for the web or a game engine in one job, or simplify, clean up, remesh, unwrap UVs, optimize textures or rendering, compress, run retopology, or preflight QuadriFlow. compare measures how far a version is from another one, such as its source. To separate a part, queue repart_views, save a view that shows the part inside MESHHARBOR_EXPORT_DIR with repart_view, look at it, and call repart with pixels on the part."
     )]
     async fn engine_mesh(
         &self,

@@ -98,9 +98,18 @@ integrations in their respective apps if needed. For Docker, stop the
 container and remove the image and the `meshharbor-data` volume separately
 if you also want to delete its data.
 
+## Background removal
+
+```sh
+meshharbor engine assets matte "$IMAGE_ID"
+meshharbor engine assets matte "$IMAGE_ID" --crop
+```
+
+This queues a job that saves a [copy of the image with a transparent background](rest-api.md#remove-the-background-of-an-image). `--crop` also trims it to the subject. The job's result has the new asset's ID, to export or to generate from. Without a server, use `meshharbor local matte "$IMAGE_ID" --output ./cutout.png`.
+
 ## Mesh processing
 
-All editing commands target a stored mesh asset ID and return a job record. Preflight returns a report immediately and does not start a job.
+All editing commands target a stored mesh asset ID and return a job record. `preflight` and `compare` return a report directly and do not start a job.
 
 ```sh
 meshharbor engine mesh simplify "$ASSET_ID" --target-triangles 4000 --max-error 0.02
@@ -116,11 +125,12 @@ meshharbor engine mesh repart-views "$ASSET_ID"
 meshharbor engine mesh repart-view "$ASSET_ID" 0 ./view-0.webp
 meshharbor engine mesh repart "$ASSET_ID" --view 0 --include 512,400 --exclude 512,900
 meshharbor engine mesh preflight "$ASSET_ID"
+meshharbor engine mesh compare "$ASSET_ID" --reference-asset-id "$SOURCE_ID"
 meshharbor engine mesh retopology "$ASSET_ID" --target-quads 1000
 meshharbor engine mesh retopology-lato2 "$ASSET_ID" --backend-id lato2-mlx --target-triangles 4000 --seed 42
 ```
 
-`meshharbor engine jobs wait "$JOB_ID"` returns when the job has finished and fails if it did not succeed; add `--timeout-seconds 600` to stop waiting earlier without stopping the job. Its output, like that of `engine jobs show`, has the result's asset ID. Use it with `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. To separate a part, wait for the `repart-views` job, save a view, and pass pixels of that picture to `repart`; this needs Blender and an installed [GeoSAM2](../runtimes/geosam2/README.md). See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
+`meshharbor engine jobs wait "$JOB_ID"` returns when the job has finished and fails if it did not succeed; add `--timeout-seconds 600` to stop waiting earlier without stopping the job. Its output, like that of `engine jobs show`, has the result's asset ID. Use it with `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. To separate a part, wait for the `repart-views` job, save a view, and pass pixels of that picture to `repart`; this needs Blender and an installed [GeoSAM2](../runtimes/geosam2/README.md). `compare` measures the [distance between two surfaces](rest-api.md#compare-two-models), for example of a simplified version and its source; without a server, use `meshharbor local compare` with the same arguments. See [mesh editing limits](rest-api.md#mesh-editing) and [quad retopology](retopology-candidate.md).
 
 ## Send to Blender
 
@@ -141,12 +151,13 @@ Use `engine runtime status` to choose a ready profile. See the [REST generation 
 ```sh
 meshharbor engine assets import ./reference.png
 meshharbor engine generation image "$IMAGE_ASSET_ID" --backend pixal3d-mlx
+meshharbor engine generation image "$IMAGE_ASSET_ID" --variants 4
 meshharbor engine generation text 'A ceramic cup' --backend trellis-text-mlx
 meshharbor engine generation queue
 meshharbor engine generation swap "$JOB_ID" "$OTHER_JOB_ID"
 ```
 
-Pass `--parameters '{"tuning":{"structure_steps":16}}'` for catalog settings supported by the selected backend. A configured CUDA profile accepts `view_input` in the same parameters object.
+`--variants` generates 2 to 8 models with different seeds and prints one job for each. Pass `--parameters '{"tuning":{"ss_steps":16}}'` for catalog settings supported by the selected backend. The Pixal3D CUDA backend with its multiview package accepts `view_input` in the same parameters object.
 
 ## Offline commands
 
@@ -156,7 +167,7 @@ The explicit `meshharbor local` group works directly against `--data-dir` withou
 
 - Import and inspection accept GLBs up to 512 MiB and PNG/JPEG images up to 16 MiB and 16 megapixels. Import also converts FBX, OBJ, STL, and zipped OBJ files up to 512 MiB to GLB, which needs [Blender 4.2 or later](rest-api.md#importing-other-model-formats). Import checks image structure and dimensions but does not decode pixels. Generation verifies stored image sizes and hashes before starting a worker. External image URIs in GLBs are not fetched.
 - Create parent directories before exporting. `--output` and `--quad-output` reject existing files and symlinks. A failed write may leave a partial new file; inspect or remove it before retrying.
-- [QuadriFlow retopology](retopology-candidate.md) is unavailable in this build. When an approved sidecar is available, its preview GLB and editable quad OBJ must use distinct paths (case-only aliases are rejected on Windows).
+- The preview GLB and the editable quad OBJ of [QuadriFlow retopology](retopology-candidate.md) must use distinct paths (case-only aliases are rejected on Windows).
 
 ## Local data and recovery
 

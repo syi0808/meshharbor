@@ -10,16 +10,6 @@ repository.workspace = true
 name = "meshharbor"
 path = "src/main.rs"
 
-[[bin]]
-name = "meshharbor-retopo-worker"
-path = "src/bin/retopology_worker.rs"
-required-features = ["experimental-retopology-worker"]
-
-[features]
-default = []
-bundled-quadriflow = ["dep:meshharbor-quadriflow-sys", "meshharbor-quadriflow-sys/native"]
-experimental-retopology-worker = ["dep:remesh"]
-
 [dependencies]
 axum.workspace = true
 base64 = "0.23"
@@ -27,9 +17,8 @@ clap.workspace = true
 futures-util = { version = "0.3.31", default-features = false }
 http-body-util.workspace = true
 meshharbor-core = { path = "../core" }
-meshharbor-quadriflow-sys = { path = "../quadriflow-sys", optional = true }
+meshharbor-quadriflow-sys = { path = "../quadriflow-sys" }
 rmcp.workspace = true
-remesh = { workspace = true, optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "rustls"] }
 schemars = { workspace = true, features = ["uuid1"] }
 serde.workspace = true

@@ -1,0 +1,4945 @@
+{
+  "components": {
+    "responses": {
+      "ApiError": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiErrorBody"
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Request denied, invalid, unavailable, or failed."
+      }
+    },
+    "schemas": {
+      "Accelerator": {
+        "enum": [
+          "mlx",
+          "cuda"
+        ],
+        "type": "string"
+      },
+      "AccessState": {
+        "enum": [
+          "checking",
+          "not_connected",
+          "access_denied",
+          "verified",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "AccountState": {
+        "enum": [
+          "checking",
+          "not_connected",
+          "invalid_token",
+          "connected",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "ApiErrorBody": {
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Artifact": {
+        "properties": {
+          "byte_size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "sha256",
+          "byte_size",
+          "mime_type"
+        ],
+        "type": "object"
+      },
+      "Asset": {
+        "properties": {
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/Artifact"
+            },
+            "type": "array"
+          },
+          "byte_size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AssetKind"
+          },
+          "metadata": true,
+          "mime_type": {
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "source_asset_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trashed": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "mime_type",
+          "sha256",
+          "byte_size",
+          "source_asset_id",
+          "metadata",
+          "created_at",
+          "artifacts",
+          "trashed"
+        ],
+        "type": "object"
+      },
+      "AssetKind": {
+        "enum": [
+          "image",
+          "mesh"
+        ],
+        "type": "string"
+      },
+      "AssetPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Asset"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "BackendState": {
+        "oneOf": [
+          {
+            "enum": [
+              "ready",
+              "model_files_required"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unsupported_host",
+            "description": "This computer does not have the accelerator.",
+            "type": "string"
+          },
+          {
+            "const": "environment_required",
+            "description": "The environment is missing, incomplete, or from another version.",
+            "type": "string"
+          }
+        ]
+      },
+      "BackendStatus": {
+        "description": "A backend as reported to clients. Readiness means that everything it needs is\nin place. It does not say how good its results are, or that they fit in memory.",
+        "properties": {
+          "accelerator": {
+            "$ref": "#/components/schemas/Accelerator"
+          },
+          "environment_ready": {
+            "type": "boolean"
+          },
+          "gated_model_access_required": {
+            "description": "Whether its account must have been granted access to DINOv3.",
+            "type": "boolean"
+          },
+          "generation": {
+            "description": "How to generate with it, for a backend that generates models."
+          },
+          "huggingface": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HuggingFaceStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The account of its accelerator. Only the server checks this."
+          },
+          "id": {
+            "type": "string"
+          },
+          "installable": {
+            "description": "Whether it can be installed on this computer.",
+            "type": "boolean"
+          },
+          "installed_packages": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/OptionalPackage"
+            },
+            "type": "array"
+          },
+          "license_notice": {
+            "type": "string"
+          },
+          "local_files": {
+            "$ref": "#/components/schemas/LocalFiles"
+          },
+          "mesh_to_mesh_ready": {
+            "default": false,
+            "description": "Whether it can also rebuild the topology of an existing model.",
+            "type": "boolean"
+          },
+          "missing": {
+            "description": "What is missing or wrong, in words.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "model_cache": {
+            "$ref": "#/components/schemas/ModelCache"
+          },
+          "model_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "models_downloaded": {
+            "type": "boolean"
+          },
+          "optional_packages": {
+            "default": [],
+            "description": "Extra model files that can be added.",
+            "items": {
+              "$ref": "#/components/schemas/OptionalPackage"
+            },
+            "type": "array"
+          },
+          "python": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "runtime_root": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BackendState"
+          }
+        },
+        "required": [
+          "id",
+          "accelerator",
+          "status",
+          "ready",
+          "installable",
+          "environment_ready",
+          "models_downloaded",
+          "missing",
+          "mesh_to_mesh_ready",
+          "optional_packages",
+          "installed_packages",
+          "runtime_root",
+          "python",
+          "model_paths",
+          "model_cache",
+          "local_files",
+          "gated_model_access_required",
+          "license_notice"
+        ],
+        "type": "object"
+      },
+      "CleanupMesh": {
+        "additionalProperties": false,
+        "properties": {
+          "for_retopology": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "CloudModel": {
+        "properties": {
+          "backend_id": {
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "input_modes": {
+            "items": {
+              "$ref": "#/components/schemas/GenerationInputMode"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": "string"
+          },
+          "output_formats": {
+            "items": {
+              "$ref": "#/components/schemas/ModelFormat"
+            },
+            "type": "array"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Parameter"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "prompt_max_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/Provider"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "backend_id",
+          "model",
+          "title",
+          "input_modes",
+          "prompt_max_chars",
+          "output_formats",
+          "parameters",
+          "connected"
+        ],
+        "type": "object"
+      },
+      "CompareMeshes": {
+        "additionalProperties": false,
+        "properties": {
+          "reference_asset_id": {
+            "description": "The model or version to measure against. Relative distances are shares of its size.",
+            "type": "string"
+          },
+          "samples": {
+            "description": "Points sampled on each surface (1,000 to 1,000,000). Defaults to 100,000.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference_asset_id"
+        ],
+        "type": "object"
+      },
+      "CompressMesh": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "Connect": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api_key"
+        ],
+        "type": "object"
+      },
+      "DirectedDistance": {
+        "properties": {
+          "max": {
+            "$ref": "#/components/schemas/Distance"
+          },
+          "mean": {
+            "$ref": "#/components/schemas/Distance"
+          },
+          "p95": {
+            "$ref": "#/components/schemas/Distance"
+          }
+        },
+        "required": [
+          "mean",
+          "p95",
+          "max"
+        ],
+        "type": "object"
+      },
+      "Distance": {
+        "properties": {
+          "relative": {
+            "description": "As a share of the diagonal of the reference's bounding box.",
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "description": "In model units.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "value",
+          "relative"
+        ],
+        "type": "object"
+      },
+      "EmptiedTrash": {
+        "properties": {
+          "removed_files": {
+            "description": "Deleted files. Those shared with other assets are kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "removed_files"
+        ],
+        "type": "object"
+      },
+      "EmptyTrash": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "description": "True only after the owner agreed to delete these items permanently.",
+            "type": "boolean"
+          },
+          "trash_count": {
+            "description": "The `trash_count` the owner was shown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "confirmed",
+          "trash_count"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSetupConfirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "ExportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/ModelFormat"
+          }
+        },
+        "required": [
+          "format"
+        ],
+        "type": "object"
+      },
+      "FScore": {
+        "description": "Share of the surfaces that match within a distance.",
+        "properties": {
+          "precision": {
+            "description": "Share of the model that is near the reference.",
+            "format": "double",
+            "type": "number"
+          },
+          "recall": {
+            "description": "Share of the reference that is near the model.",
+            "format": "double",
+            "type": "number"
+          },
+          "score": {
+            "description": "Harmonic mean of precision and recall, from 0 to 1.",
+            "format": "double",
+            "type": "number"
+          },
+          "threshold": {
+            "$ref": "#/components/schemas/Distance"
+          }
+        },
+        "required": [
+          "score",
+          "precision",
+          "recall",
+          "threshold"
+        ],
+        "type": "object"
+      },
+      "GenerateModel": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/GenerationInput"
+          },
+          "parameters": {
+            "$ref": "#/components/schemas/GenerationOptions",
+            "default": {
+              "backend_id": "auto",
+              "resolution": 512,
+              "seed": 42,
+              "target_faces": 100000,
+              "texture_size": 1024
+            }
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "type": "object"
+      },
+      "GenerateVariants": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "maximum": 8,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "input": {
+            "$ref": "#/components/schemas/GenerationInput"
+          },
+          "parameters": {
+            "$ref": "#/components/schemas/GenerationOptions",
+            "default": {
+              "backend_id": "auto",
+              "resolution": 512,
+              "seed": 42,
+              "target_faces": 100000,
+              "texture_size": 1024
+            },
+            "description": "`seed` is that of the first model. The others follow in steps of 100."
+          }
+        },
+        "required": [
+          "input",
+          "count"
+        ],
+        "type": "object"
+      },
+      "GenerationInput": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "asset_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "image",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "asset_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "text",
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "prompt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "GenerationInputMode": {
+        "enum": [
+          "image",
+          "text"
+        ],
+        "type": "string"
+      },
+      "GenerationOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "backend_id": {
+            "default": "auto",
+            "description": "Backend selector from the runtime catalog, or `auto` for this computer's\nPixal3D backend.",
+            "type": "string"
+          },
+          "resolution": {
+            "default": 512,
+            "description": "The initial profiles use a fixed geometry resolution of 512.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed": {
+            "default": 42,
+            "description": "Reproducible sampler seed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_faces": {
+            "default": 100000,
+            "description": "Soft triangle target. The model may return more faces.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_vertices": {
+            "description": "Approximate vertex target for profiles that generate a new topology.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "texture_size": {
+            "default": 1024,
+            "description": "Output PBR texture resolution.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tuning": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "view_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PosedGenerationInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GenerationQueueSwap": {
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "swap_with": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "swap_with"
+        ],
+        "type": "object"
+      },
+      "GenerationReference": {
+        "additionalProperties": false,
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrbitCamera"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      },
+      "GenerationViewMode": {
+        "enum": [
+          "single",
+          "four",
+          "six",
+          "custom"
+        ],
+        "type": "string"
+      },
+      "Hausdorff": {
+        "properties": {
+          "max": {
+            "$ref": "#/components/schemas/Distance"
+          },
+          "p95": {
+            "$ref": "#/components/schemas/Distance",
+            "description": "95% of the samples are closer. Unlike the maximum, a few stray triangles do\nnot decide it."
+          }
+        },
+        "required": [
+          "max",
+          "p95"
+        ],
+        "type": "object"
+      },
+      "HuggingFaceAccess": {
+        "enum": [
+          "not_connected",
+          "access_denied",
+          "verified"
+        ],
+        "type": "string"
+      },
+      "HuggingFaceConnection": {
+        "enum": [
+          "not_connected",
+          "invalid_token",
+          "connected"
+        ],
+        "type": "string"
+      },
+      "HuggingFaceConnectionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "HuggingFaceStatus": {
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/AccountState"
+          },
+          "model_access": {
+            "$ref": "#/components/schemas/AccessState"
+          }
+        },
+        "required": [
+          "account",
+          "model_access"
+        ],
+        "type": "object"
+      },
+      "InstallBackend": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_gated_access": {
+            "default": false,
+            "type": "boolean"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "package": {
+            "$ref": "#/components/schemas/RuntimePackage",
+            "default": "base"
+          }
+        },
+        "required": [
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "InstallResult": {
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
+      "Job": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "error": true,
+          "id": {
+            "type": "string"
+          },
+          "input_asset_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_asset_name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": "string"
+          },
+          "parameters": true,
+          "progress": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remaining_ms": {
+            "default": null,
+            "description": "How long a running job still needs, judged by the last similar job.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "result": true,
+          "stage": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StageProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "How far the current stage is, if it reports that."
+          },
+          "started_at": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "operation",
+          "state",
+          "input_asset_id",
+          "input_asset_name",
+          "parameters",
+          "progress",
+          "result",
+          "error",
+          "created_at",
+          "updated_at",
+          "started_at",
+          "stage",
+          "stage_progress",
+          "remaining_ms"
+        ],
+        "type": "object"
+      },
+      "JobCommand": {
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "argv",
+          "cwd",
+          "started_at",
+          "ended_at",
+          "outcome",
+          "stdout",
+          "stderr",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "JobState": {
+        "enum": [
+          "queued",
+          "running",
+          "validating",
+          "succeeded",
+          "failed",
+          "cancelling",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "JobStep": {
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "commands": {
+            "items": {
+              "$ref": "#/components/schemas/JobCommand"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "stage",
+          "at",
+          "message",
+          "commands"
+        ],
+        "type": "object"
+      },
+      "Kind": {
+        "enum": [
+          "boolean",
+          "choice",
+          "integer",
+          "text"
+        ],
+        "type": "string"
+      },
+      "LibraryAction": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "rename",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "trash",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "restore",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "LibraryStatus": {
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_deletions": {
+            "description": "Files still awaiting cleanup after a previous confirmed purge.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "stored_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "trash": {
+            "items": {
+              "$ref": "#/components/schemas/TrashEntry"
+            },
+            "type": "array"
+          },
+          "trash_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "trash_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "untracked_artifacts": {
+            "description": "CLI-only audit. Untracked content is never implicitly selected for deletion.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "stored_bytes",
+          "trash_bytes",
+          "trash_count",
+          "pending_deletions",
+          "trash",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "LocalFiles": {
+        "properties": {
+          "credentials_managed": {
+            "type": "boolean"
+          },
+          "disconnect_available": {
+            "type": "boolean"
+          },
+          "model_files_managed": {
+            "type": "boolean"
+          },
+          "remove_models_available": {
+            "type": "boolean"
+          },
+          "token_saved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "token_saved",
+          "disconnect_available",
+          "remove_models_available",
+          "credentials_managed",
+          "model_files_managed"
+        ],
+        "type": "object"
+      },
+      "LoginView": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "preparing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "expires_in": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "const": "awaiting_authorization",
+                "type": "string"
+              },
+              "user_code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "user_code",
+              "expires_in"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "signed_in",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "cancelled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "expired",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "MatteOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "crop": {
+            "default": false,
+            "description": "Trim the picture to the subject, with a small margin.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "MeshComparison": {
+        "description": "How far a model is from a reference model.",
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "chamfer": {
+            "$ref": "#/components/schemas/Distance",
+            "description": "Symmetric Chamfer distance: the average of the two mean distances."
+          },
+          "f_score": {
+            "$ref": "#/components/schemas/FScore"
+          },
+          "flipped_normals": {
+            "description": "Share of matching points where the surfaces face opposite sides.",
+            "format": "double",
+            "type": "number"
+          },
+          "hausdorff": {
+            "$ref": "#/components/schemas/Hausdorff",
+            "description": "Symmetric Hausdorff distance: the larger of the two directions."
+          },
+          "model": {
+            "$ref": "#/components/schemas/SurfaceSize"
+          },
+          "model_to_reference": {
+            "$ref": "#/components/schemas/DirectedDistance",
+            "description": "From the model to the nearest point of the reference. Large where the model\nhas something extra."
+          },
+          "normal_agreement": {
+            "description": "How parallel the surfaces are at matching points, from 0 to 1, whichever\nside they face.",
+            "format": "double",
+            "type": "number"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/SurfaceSize"
+          },
+          "reference_asset_id": {
+            "type": "string"
+          },
+          "reference_to_model": {
+            "$ref": "#/components/schemas/DirectedDistance",
+            "description": "From the reference to the nearest point of the model. Large where the model\nlacks something."
+          },
+          "samples": {
+            "description": "Sampled points on each surface.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "asset_id",
+          "reference_asset_id",
+          "samples",
+          "model",
+          "reference",
+          "chamfer",
+          "hausdorff",
+          "model_to_reference",
+          "reference_to_model",
+          "f_score",
+          "normal_agreement",
+          "flipped_normals"
+        ],
+        "type": "object"
+      },
+      "ModelCache": {
+        "properties": {
+          "local_checkpoints": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reusable_checkpoints": {
+            "description": "In the shared Hugging Face cache, from where they can be linked.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_checkpoints": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "local_checkpoints",
+          "reusable_checkpoints",
+          "total_checkpoints"
+        ],
+        "type": "object"
+      },
+      "ModelCatalogEntry": {
+        "description": "A model as offered in Studio, with a backend for each accelerator.",
+        "properties": {
+          "backend_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "category": {
+            "$ref": "#/components/schemas/ModelCategory"
+          },
+          "id": {
+            "type": "string"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it generates, for a model that generates models."
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "category",
+          "backend_ids"
+        ],
+        "type": "object"
+      },
+      "ModelCategory": {
+        "enum": [
+          "generation",
+          "repart"
+        ],
+        "type": "string"
+      },
+      "ModelEnvironmentStatus": {
+        "properties": {
+          "detecting": {
+            "default": false,
+            "description": "The service is still probing local tools; other fields reflect the last saved selection.",
+            "type": "boolean"
+          },
+          "python_found": {
+            "type": "boolean"
+          },
+          "python_version": {
+            "description": "The Python version that every model backend uses.",
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "uv_found": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "detecting",
+          "ready",
+          "python_version",
+          "python_found",
+          "uv_found"
+        ],
+        "type": "object"
+      },
+      "ModelFormat": {
+        "enum": [
+          "glb",
+          "gltf",
+          "fbx",
+          "obj",
+          "stl",
+          "usdz",
+          "3mf"
+        ],
+        "type": "string"
+      },
+      "ModelIdentity": {
+        "properties": {
+          "current_asset_id": {
+            "type": "string"
+          },
+          "generated": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "generated",
+          "current_asset_id"
+        ],
+        "type": "object"
+      },
+      "ModelOutput": {
+        "enum": [
+          "textured_glb",
+          "geometry_glb"
+        ],
+        "type": "string"
+      },
+      "ModelVersion": {
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "asset_id",
+          "number",
+          "parent_number",
+          "operation",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ModelVersionPage": {
+        "properties": {
+          "current_asset_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ModelVersion"
+            },
+            "type": "array"
+          },
+          "next_before": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "current_asset_id",
+          "next_before"
+        ],
+        "type": "object"
+      },
+      "OperationDescriptor": {
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "implemented": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "category",
+          "summary",
+          "implemented"
+        ],
+        "type": "object"
+      },
+      "OptimizeRendering": {
+        "additionalProperties": false,
+        "properties": {
+          "overdraw_threshold": {
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OptimizeTextures": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TextureFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Output format (default webp)."
+          },
+          "max_size": {
+            "description": "Longest side in pixels (16 to 8192, default 2048). Smaller textures keep their size.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quality": {
+            "description": "Encoder quality from 1 to 100 (default 85).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OptionalPackage": {
+        "description": "Model files that only some uses of a backend need.",
+        "oneOf": [
+          {
+            "const": "multiview",
+            "description": "Weights for several posed views.",
+            "type": "string"
+          },
+          {
+            "const": "camera",
+            "description": "MoGe-2, which estimates the field of view of an image.",
+            "type": "string"
+          }
+        ]
+      },
+      "OrbitCamera": {
+        "additionalProperties": false,
+        "properties": {
+          "azimuth_degrees": {
+            "format": "double",
+            "type": "number"
+          },
+          "distance": {
+            "format": "double",
+            "type": "number"
+          },
+          "elevation_degrees": {
+            "format": "double",
+            "type": "number"
+          },
+          "fov_degrees": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "azimuth_degrees",
+          "elevation_degrees",
+          "distance",
+          "fov_degrees"
+        ],
+        "type": "object"
+      },
+      "Parameter": {
+        "properties": {
+          "default": {
+            "default": null
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "max": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requires": {
+            "additionalProperties": {
+              "items": true,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "section": {
+            "type": "string"
+          },
+          "values": {
+            "items": true,
+            "type": "array"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/Variant"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "section",
+          "kind",
+          "default"
+        ],
+        "type": "object"
+      },
+      "PosedGenerationInput": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/GenerationViewMode"
+          },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/GenerationReference"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "mode",
+          "references"
+        ],
+        "type": "object"
+      },
+      "PrepareMesh": {
+        "additionalProperties": false,
+        "properties": {
+          "lods": {
+            "description": "Levels of detail to save besides the model (0 to 4), each with half the triangles.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_error": {
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "preset": {
+            "$ref": "#/components/schemas/PreparePreset"
+          },
+          "target_triangles": {
+            "description": "Hard triangle limit. The preset's own limit gives way to the error tolerance instead.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "texture_format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TextureFormat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "texture_size": {
+            "description": "Longest texture side in pixels (16 to 8192, default 2048).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "preset"
+        ],
+        "type": "object"
+      },
+      "PreparePreset": {
+        "oneOf": [
+          {
+            "const": "web",
+            "description": "One compressed GLB with WebP textures and up to 100,000 triangles.",
+            "type": "string"
+          },
+          {
+            "const": "game",
+            "description": "An uncompressed GLB with up to 50,000 triangles and three levels of detail.",
+            "type": "string"
+          }
+        ]
+      },
+      "Provider": {
+        "enum": [
+          "tripo",
+          "meshy"
+        ],
+        "type": "string"
+      },
+      "QuadRetopologyOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "target_quads": {
+            "default": null,
+            "description": "Approximate requested output quad count, or None for QuadriFlow's automatic density.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "QuadRetopologyPreflight": {
+        "description": "Eligibility of the source mesh alone. This is not backend readiness,\na guarantee of solver success, or a texture quality forecast.",
+        "properties": {
+          "appearance_projection_required": {
+            "type": "boolean"
+          },
+          "coincident_boundary_vertices_joined": {
+            "type": "boolean"
+          },
+          "input_triangles": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "input_vertices": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requested_quads": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "solver_vertices": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_vertices",
+          "input_triangles",
+          "solver_vertices",
+          "requested_quads",
+          "coincident_boundary_vertices_joined",
+          "appearance_projection_required"
+        ],
+        "type": "object"
+      },
+      "RepartMesh": {
+        "additionalProperties": false,
+        "properties": {
+          "backend_id": {
+            "description": "auto, geosam2-mlx, or geosam2-cuda.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclude": {
+            "description": "A pixel X,Y that is not on the part. A selection has up to 16 clicks in all.",
+            "items": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "include": {
+            "description": "A pixel X,Y on the part, from the upper-left corner of the 1024 pixel view.",
+            "items": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "view": {
+            "description": "The rendered view (0 to 11) that the clicks refer to.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "include"
+        ],
+        "type": "object"
+      },
+      "RepartViews": {
+        "properties": {
+          "count": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ready": {
+            "description": "Whether the views are rendered. Queue a job to render them otherwise.",
+            "type": "boolean"
+          },
+          "size": {
+            "description": "The width and height of every view in pixels.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ready",
+          "count",
+          "size"
+        ],
+        "type": "object"
+      },
+      "RestoreModelVersion": {
+        "additionalProperties": false,
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      },
+      "RetopologizeLato2": {
+        "additionalProperties": false,
+        "properties": {
+          "atlas_resolution": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "backend_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seed": {
+            "description": "LATO.2 sampling seed. Defaults to 42; change it to try a different mesh.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target_triangles": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RetryJob": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_download": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "RuntimePackage": {
+        "oneOf": [
+          {
+            "const": "base",
+            "description": "The environment and every model file that the backend needs.",
+            "type": "string"
+          },
+          {
+            "const": "multiview",
+            "description": "Weights for several posed views.",
+            "type": "string"
+          },
+          {
+            "const": "camera",
+            "description": "The model that estimates the camera of an image.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuntimeRemovalConfirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "RuntimeReport": {
+        "properties": {
+          "cloud_models": {
+            "items": {
+              "$ref": "#/components/schemas/CloudModel"
+            },
+            "type": "array"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/ModelEnvironmentStatus"
+          },
+          "model_backends": {
+            "items": {
+              "$ref": "#/components/schemas/BackendStatus"
+            },
+            "type": "array"
+          },
+          "model_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/ModelCatalogEntry"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "platform",
+          "environment",
+          "operations",
+          "model_backends",
+          "model_catalog",
+          "notes",
+          "cloud_models"
+        ],
+        "type": "object"
+      },
+      "SendRequest": {
+        "properties": {
+          "asset_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "type": "object"
+      },
+      "SendStatus": {
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/Stage"
+          }
+        },
+        "required": [
+          "id",
+          "stage",
+          "error"
+        ],
+        "type": "object"
+      },
+      "SimplifyMesh": {
+        "additionalProperties": false,
+        "properties": {
+          "max_error": {
+            "default": 0.019999999552965164,
+            "format": "float",
+            "type": "number"
+          },
+          "target_triangles": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target_triangles"
+        ],
+        "type": "object"
+      },
+      "Stage": {
+        "enum": [
+          "waiting",
+          "importing",
+          "succeeded",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "StageProgress": {
+        "properties": {
+          "done": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "done",
+          "total"
+        ],
+        "type": "object"
+      },
+      "SurfaceSize": {
+        "properties": {
+          "area": {
+            "description": "In square model units.",
+            "format": "double",
+            "type": "number"
+          },
+          "diagonal": {
+            "description": "Of the bounding box, in model units.",
+            "format": "double",
+            "type": "number"
+          },
+          "max": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "min": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "triangles": {
+            "description": "Triangles in the scene. A mesh shown by several nodes counts each time.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "triangles",
+          "area",
+          "min",
+          "max",
+          "diagonal"
+        ],
+        "type": "object"
+      },
+      "TextureFormat": {
+        "oneOf": [
+          {
+            "const": "original",
+            "description": "Keep PNG as PNG and JPEG as JPEG.",
+            "type": "string"
+          },
+          {
+            "const": "webp",
+            "description": "Smaller files that browsers and Blender read.",
+            "type": "string"
+          },
+          {
+            "const": "ktx2",
+            "description": "GPU-compressed textures that need KHR_texture_basisu support.",
+            "type": "string"
+          }
+        ]
+      },
+      "TrashEntry": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "missing_artifacts": {
+            "description": "Only the offline CLI scans for missing files.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "required_by": {
+            "description": "One retained model that prevents permanent removal of this image.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "versions": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "versions"
+        ],
+        "type": "object"
+      },
+      "UnwrapUv": {
+        "additionalProperties": false,
+        "properties": {
+          "padding": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "resolution": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Variant": {
+        "properties": {
+          "default": true,
+          "max": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "values": {
+            "items": true,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "when": {
+            "additionalProperties": {
+              "items": true,
+              "type": "array"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "when"
+        ],
+        "type": "object"
+      },
+      "VoxelRemesh": {
+        "additionalProperties": false,
+        "properties": {
+          "resolution": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "description": "Use MESHHARBOR_API_TOKEN or the temporary token printed by the running server.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "studioDashboard": {
+        "description": "The built-in Studio sends this marker with browser-enforced same-origin provenance.",
+        "in": "header",
+        "name": "X-MeshHarbor-Dashboard",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Single-user loopback API. Use the server's API token for bearer authentication. Studio-only operations use the dashboard marker and browser same-origin checks. A server started with --require-auth needs the token for every operation except health, including Studio's. The native Blender companion protocol is internal.",
+    "title": "MeshHarbor REST API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/artifacts/{artifact_id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "artifact_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {},
+              "image/jpeg": {},
+              "image/png": {},
+              "model/gltf-binary": {},
+              "model/obj": {}
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Download stored artifact bytes (content type varies)",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/assets": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "derived",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AssetKind"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Page through imported assets and mesh versions",
+        "tags": [
+          "Assets and models"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {},
+            "application/vnd.autodesk.fbx": {},
+            "application/zip": {},
+            "image/jpeg": {},
+            "image/png": {},
+            "model/gltf-binary": {},
+            "model/obj": {},
+            "model/stl": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Import raw PNG, JPEG, or GLB bytes, or convert FBX, OBJ, STL, or a zipped OBJ to GLB with Blender",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get an asset",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/cleanup": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanupMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue mesh cleanup",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/compare": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompareMeshes"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshComparison"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Measure how far a model is from a reference model",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/compress": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompressMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue mesh compression",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/exports": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.autodesk.fbx": {},
+              "application/zip": {},
+              "model/3mf": {},
+              "model/gltf+json": {},
+              "model/gltf-binary": {},
+              "model/obj": {},
+              "model/stl": {},
+              "model/vnd.usdz+zip": {}
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Download a stored model version in a chosen format, converting it locally if needed",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/matte": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatteOptions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue the removal of an image's background",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/optimize-rendering": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OptimizeRendering"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue render-order optimization",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/optimize-textures": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OptimizeTextures"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue texture resizing and conversion",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/prepare": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepareMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue every delivery edit for the web or a game engine as one job",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/repart": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepartMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue the separation of a part selected in the rendered views",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/repart-views": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepartViews"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check whether the views for selecting a part are rendered",
+        "tags": [
+          "Mesh editing"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue the rendering of the views for selecting a part",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/repart-views/{view}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "view",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/webp": {}
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get one rendered view",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/repart/preview": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepartMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {}
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Show the pixels of a view that clicks select, in white on a transparent picture",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/retopology": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuadRetopologyOptions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue QuadriFlow retopology",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/retopology-lato2": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetopologizeLato2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue LATO.2 retopology",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/retopology-preflight": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuadRetopologyOptions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuadRetopologyPreflight"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check mesh eligibility for QuadriFlow",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/simplify": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimplifyMesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue mesh simplification",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/unwrap-uv": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnwrapUv"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue UV atlas rebake",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/assets/{asset_id}/voxel-remesh": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoxelRemesh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue voxel remeshing",
+        "tags": [
+          "Mesh editing"
+        ]
+      }
+    },
+    "/api/v1/blender": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "connected": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "connected"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check if Blender is connected",
+        "tags": [
+          "Blender"
+        ]
+      }
+    },
+    "/api/v1/blender/addon": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Download the Blender add-on",
+        "tags": [
+          "Blender"
+        ]
+      }
+    },
+    "/api/v1/blender/install": {
+      "post": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "studioDashboard": []
+          }
+        ],
+        "summary": "Install and enable the Blender add-on (Studio only)",
+        "tags": [
+          "Blender"
+        ]
+      }
+    },
+    "/api/v1/blender/send": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendStatus"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Send a model version to Blender",
+        "tags": [
+          "Blender"
+        ]
+      }
+    },
+    "/api/v1/blender/send/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check a Blender transfer",
+        "tags": [
+          "Blender"
+        ]
+      }
+    },
+    "/api/v1/connections/cloud/{provider}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "enum": [
+                "tripo",
+                "meshy"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudModel"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "studioDashboard": []
+          }
+        ],
+        "summary": "Disconnect a cloud provider (Studio only)",
+        "tags": [
+          "Connections"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "enum": [
+                "tripo",
+                "meshy"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Connect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudModel"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "studioDashboard": []
+          }
+        ],
+        "summary": "Verify and save a cloud provider API key (Studio only)",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/connections/huggingface/{scope}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRemovalConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Remove saved local Hugging Face credentials",
+        "tags": [
+          "Connections"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HuggingFaceConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuggingFaceConnection"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [
+          {
+            "studioDashboard": []
+          }
+        ],
+        "summary": "Check or save a Hugging Face token (Studio only)",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/connections/huggingface/{scope}/check": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuggingFaceConnection"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check saved Hugging Face credentials",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/connections/huggingface/{scope}/model-access": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuggingFaceAccess"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check gated model access",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/connections/huggingface/{scope}/sessions": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Start Hugging Face device sign-in",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/connections/huggingface/{scope}/sessions/{session}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Cancel the sign-in session",
+        "tags": [
+          "Connections"
+        ]
+      },
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mlx",
+                "cuda"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Check the sign-in session",
+        "tags": [
+          "Connections"
+        ]
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Stream a `jobs` event whenever jobs, their logs, or the generation queue may have changed",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/generation": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Repeating a request with the same key and body returns the first job instead of starting another. Reusing a key for a different body returns 409.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "input": {
+                  "asset_id": "asset_example",
+                  "kind": "image"
+                },
+                "parameters": {
+                  "backend_id": "auto"
+                }
+              },
+              "schema": {
+                "$ref": "#/components/schemas/GenerateModel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Generate a new 3D model",
+        "tags": [
+          "Generation"
+        ]
+      }
+    },
+    "/api/v1/generation/queue": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List IDs in the generation queue",
+        "tags": [
+          "Generation"
+        ]
+      },
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerationQueueSwap"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Swap adjacent queued generation jobs",
+        "tags": [
+          "Generation"
+        ]
+      }
+    },
+    "/api/v1/generation/variants": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Repeating a request with the same key and body returns the first job instead of starting another. Reusing a key for a different body returns 409.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateVariants"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Job"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Generate several models from one input with different seeds",
+        "tags": [
+          "Generation"
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "auth_required": {
+                      "description": "Whether Studio must send the API token too.",
+                      "type": "boolean"
+                    },
+                    "service": {
+                      "const": "meshharbor"
+                    },
+                    "status": {
+                      "const": "ok"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "service",
+                    "auth_required"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "security": [],
+        "summary": "Check server health",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/jobs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_active",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Job"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List persisted jobs",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/{job_id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "wait_seconds",
+            "required": false,
+            "schema": {
+              "description": "Answer once the job has finished, or after this many seconds (at most 30).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get a job, optionally after waiting for it to finish",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/{job_id}/cancel": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "queued_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Request job cancellation",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/{job_id}/recover-cloud": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Retrieve an existing cloud result without submitting paid tasks",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/{job_id}/retry": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryJob"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Retry the same saved job, with explicit confirmation for downloads",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/jobs/{job_id}/steps": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/JobStep"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get execution steps and command logs",
+        "tags": [
+          "Jobs"
+        ]
+      }
+    },
+    "/api/v1/library": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get stored file usage and page through Trash",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/library/empty-trash": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyTrash"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmptiedTrash"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Permanently delete the items in Trash, with explicit confirmation",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/library/{asset_id}": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Rename a model, move an item to Trash or restore it",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/models": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "generated",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Page through the current version of each 3D model",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/models/{model_id}/current": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreModelVersion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Asset"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Restore a model version",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/models/{model_id}/versions": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelVersionPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Page through model versions",
+        "tags": [
+          "Assets and models"
+        ]
+      }
+    },
+    "/api/v1/operations": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/OperationDescriptor"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List available operations",
+        "tags": [
+          "Server"
+        ]
+      }
+    },
+    "/api/v1/runtime": {
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Get runtime and model readiness",
+        "tags": [
+          "Runtime"
+        ]
+      }
+    },
+    "/api/v1/runtime/environment/setup": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnvironmentSetupConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue shared tool setup",
+        "tags": [
+          "Runtime"
+        ]
+      }
+    },
+    "/api/v1/runtime/{backend}/install": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backend",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallBackend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Queue model installation",
+        "tags": [
+          "Runtime"
+        ]
+      }
+    },
+    "/api/v1/runtime/{backend}/jobs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backend",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Job"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "List recent runtime jobs",
+        "tags": [
+          "Runtime"
+        ]
+      }
+    },
+    "/api/v1/runtime/{backend}/model-files": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backend",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRemovalConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        },
+        "summary": "Remove managed model files",
+        "tags": [
+          "Runtime"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "studioDashboard": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "/"
+    }
+  ]
+}

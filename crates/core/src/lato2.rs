@@ -1,10 +1,9 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use meshharbor_atlas_baker::{
@@ -16,8 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
-    command_env::{inherited, isolated_command, path_with},
-    external_generation::ExternalProfile,
+    backend::{Accelerator, Family, ManagedRuntime, worker::run_worker},
     glb::encode_triangle_geometry_glb,
     job_execution::{JobExecution, redact},
     operation::map_atlas_bake_error,
@@ -25,69 +23,18 @@ use crate::{
 };
 
 pub const LATO2_OPERATION: &str = "mesh.retopology_lato2";
-pub const LATO2_IMAGE_BACKEND: &str = "lato2-cuda";
-pub const LATO2_MLX_BACKEND: &str = "lato2-mlx";
-pub(crate) const BACKENDS: [&str; 2] = [LATO2_MLX_BACKEND, LATO2_IMAGE_BACKEND];
-pub(crate) const SOURCE_REPOSITORY: &str = "https://github.com/LoHhhha/LATO.2";
-pub(crate) const SOURCE_REVISION: &str = "650b48fb1257c83ec1358f0c9f1d95d5cb9c7468";
-pub(crate) const CHECKPOINTS: [&str; 6] = [
-    "vflow.pt",
-    "vvae.pt",
-    "offset_head.pt",
-    "tflow.pt",
-    "tvae.pt",
-    "voxel_encoder.pt",
-];
-pub(crate) const TRELLIS_FILES: [&str; 4] = [
-    "ckpts/ss_flow_img_dit_L_16l8_fp16.json",
-    "ckpts/ss_flow_img_dit_L_16l8_fp16.safetensors",
-    "ckpts/ss_dec_conv3d_16l8_fp16.json",
-    "ckpts/ss_dec_conv3d_16l8_fp16.safetensors",
-];
-pub(crate) const BIREFNET_FILES: [&str; 4] = [
-    "config.json",
-    "model.safetensors",
-    "BiRefNet_config.py",
-    "birefnet.py",
-];
-pub(crate) const DINO_WEIGHT: &str = "dinov2_vitl14_reg4_pretrain.pth";
-pub(crate) const DINO_SOURCE: &str = "facebookresearch_dinov2_main";
 pub(crate) const DEFAULT_TARGET_VERTICES: u32 = 2000;
 pub(crate) const MIN_TARGET_VERTICES: u32 = 200;
 pub(crate) const MAX_TARGET_VERTICES: u32 = 5000;
 const DEFAULT_TARGET_TRIANGLES: usize = 4000;
 const MAX_GLB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_OBJ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RESULT_BYTES: u64 = 64 * 1024;
 const DEFAULT_SEED: u32 = 42;
 const RAY_DISTANCE_RATIO: f32 = 0.03;
-
-const INFERENCE_ENTRY: &str = r#"
-import runpy
-import sys
-import types
-from importlib.util import find_spec
-import torch
-
-def no_download(*args, **kwargs):
-    raise RuntimeError("LATO.2 model files must be installed locally before inference")
-
-original_load = torch.load
-def load_weights(*args, **kwargs):
-    kwargs["weights_only"] = True
-    return original_load(*args, **kwargs)
-
-torch.load = load_weights
-torch.hub.download_url_to_file = no_download
-if sys.argv[1].endswith("/e2e_inference.py"):
-    spec = find_spec("o_voxel")
-    if spec is None:
-        raise RuntimeError("LATO.2 Mesh to Mesh needs the pinned o_voxel converter")
-    converter = types.ModuleType("o_voxel")
-    converter.__path__ = spec.submodule_search_locations
-    sys.modules["o_voxel"] = converter
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-"#;
+/// How many seeds are tried until one gives a closed surface.
+pub(crate) const DEFAULT_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_ATTEMPTS: u32 = 8;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -96,6 +43,7 @@ pub(crate) struct Lato2Options {
     target_triangles: usize,
     atlas_resolution: u32,
     seed: u32,
+    attempts: u32,
 }
 
 impl Default for Lato2Options {
@@ -105,6 +53,7 @@ impl Default for Lato2Options {
             target_triangles: DEFAULT_TARGET_TRIANGLES,
             atlas_resolution: 1024,
             seed: DEFAULT_SEED,
+            attempts: DEFAULT_ATTEMPTS,
         }
     }
 }
@@ -121,7 +70,17 @@ impl Lato2Options {
                 "atlas_resolution must be 512, 1024, or 2048.".into(),
             ));
         }
+        if !(1..=MAX_ATTEMPTS).contains(&self.attempts) {
+            return Err(CoreError::InvalidInput(format!(
+                "attempts must be from 1 to {MAX_ATTEMPTS}."
+            )));
+        }
         Ok(())
+    }
+
+    pub(crate) fn require_backend(&self, root: &Path) -> CoreResult<ManagedRuntime> {
+        self.validate()?;
+        ManagedRuntime::select(root, Family::Lato2, &self.backend_id)
     }
 
     fn conditioning_vertices(&self) -> u32 {
@@ -136,7 +95,9 @@ pub(crate) struct Lato2Report {
     backend_id: &'static str,
     target_triangles: usize,
     conditioning_vertices: u32,
-    seed: u32,
+    /// The seed that gave the result, and how many were tried.
+    seed: u64,
+    attempts: usize,
     input_triangles: usize,
     output_triangles: usize,
     retopology_vertices: usize,
@@ -157,391 +118,215 @@ pub(crate) struct Lato2Report {
     warnings: Vec<String>,
 }
 
-pub(crate) struct Lato2Runtime {
-    id: &'static str,
-    checkout: PathBuf,
-    python: PathBuf,
-    weights: PathBuf,
-    home: Option<PathBuf>,
+/// What the worker reports about the mesh it saved.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Prediction {
+    pub seed: u64,
+    /// Why earlier seeds were not used.
+    #[serde(default)]
+    pub rejected: Vec<RejectedSeed>,
 }
 
-pub fn is_backend(id: &str) -> bool {
-    BACKENDS.contains(&id)
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct RejectedSeed {
+    pub seed: u64,
+    pub reason: String,
 }
 
-impl Lato2Runtime {
-    fn operator_cuda() -> Option<Self> {
-        let checkout = configured_path("MESHHARBOR_LATO2_DIR")?;
-        let python = configured_path("MESHHARBOR_LATO2_PYTHON")?;
-        if !python.is_file() {
-            return None;
-        }
-        let weights = checkout.join("ckpt");
-        if !checkout.join("scripts/e2e_inference.py").is_file()
-            || !weights
-                .join("dinov2")
-                .join(DINO_SOURCE)
-                .join("hubconf.py")
-                .is_file()
-            || CHECKPOINTS.iter().any(|file| !weights.join(file).is_file())
-        {
-            return None;
-        }
-        Some(Self {
-            id: LATO2_IMAGE_BACKEND,
-            checkout,
-            python,
-            weights,
-            home: None,
-        })
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Image(&'a Path),
+    Mesh(&'a Path),
+}
+
+/// Sample a mesh and check that it is one closed, oriented surface.
+fn sample(
+    runtime: &ManagedRuntime,
+    work: &WorkDir,
+    source: Source<'_>,
+    vertices: u32,
+    (seed, attempts): (u64, u32),
+    execution: JobExecution<'_>,
+) -> CoreResult<(RemeshResponse, Prediction)> {
+    let predictions = work.0.join("predictions");
+    fs::create_dir(&predictions)?;
+    let (mode, input, seconds) = match source {
+        Source::Image(path) => ("image", path, 600),
+        Source::Mesh(path) => ("mesh", path, 300),
+    };
+    let (accelerator, factor) = match runtime.backend.accelerator {
+        Accelerator::Mlx => ("mlx", 2),
+        Accelerator::Cuda => ("cuda", 1),
+    };
+    let mut command = runtime.worker(&work.0)?;
+    command
+        .args(["--backend", accelerator, "--mode", mode])
+        .arg("--input")
+        .arg(input)
+        .arg("--out-dir")
+        .arg(&predictions)
+        .arg("--weights")
+        .arg(runtime.weights())
+        .args(["--seed", &seed.to_string()])
+        .args(["--attempts", &attempts.to_string()])
+        .args(["--vert-num", &vertices.to_string()]);
+    let output = run_worker(
+        &mut command,
+        // Sampling again keeps the models, so this is more than it needs.
+        execution.with_timeout(Duration::from_secs(seconds * factor * u64::from(attempts))),
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(without_mesh(&output.stdout, execution));
     }
+    execution.stage("validate_lato2_topology")?;
+    let mut geometry = load_prediction(&predictions, &output.stdout, execution)?;
+    orient_closed_mesh(&mut geometry)?;
+    let result = read_bounded(&predictions.join("result.json"), MAX_RESULT_BYTES)?;
+    let prediction = serde_json::from_slice(&result)
+        .map_err(|error| bad_prediction(format!("invalid result.json: {error}")))?;
+    Ok((geometry, prediction))
+}
 
-    pub(crate) fn discover(root: &Path, id: &str) -> Option<Self> {
-        let profile = ExternalProfile::find(id).filter(|profile| is_backend(profile.id))?;
-        if profile.is_ready(root) {
-            let runtime = profile.active_root(root);
-            return Some(Self {
-                id: profile.id,
-                checkout: runtime.join("source"),
-                weights: runtime.join("weights"),
-                python: runtime.join(".venv/bin/python"),
-                home: Some(runtime.join("home")),
-            });
-        }
-        if id == LATO2_IMAGE_BACKEND {
-            Self::operator_cuda()
-        } else {
-            None
-        }
-    }
+/// Generate untextured geometry from a PNG or JPEG image.
+pub(crate) fn generate_image(
+    runtime: &ManagedRuntime,
+    image: &Path,
+    output: &Path,
+    target_vertices: u32,
+    seeds: (u64, u32),
+    execution: JobExecution<'_>,
+) -> CoreResult<Prediction> {
+    let work = WorkDir::create()?;
+    let (geometry, prediction) = sample(
+        runtime,
+        &work,
+        Source::Image(image),
+        target_vertices,
+        seeds,
+        execution,
+    )?;
+    let request = RemeshRequest {
+        protocol_version: 1,
+        positions: geometry.positions.clone(),
+        indices: Vec::new(),
+        options: Default::default(),
+    };
+    validate_remesh_response(&geometry, &request)?;
+    execution.checkpoint()?;
+    fs::write(
+        output,
+        encode_triangle_geometry_glb(&geometry.positions, &geometry.indices, "MeshHarbor LATO.2")?,
+    )?;
+    Ok(prediction)
+}
 
-    fn missing_image_files(&self) -> Vec<String> {
-        let paths = std::iter::once(self.checkout.join("scripts/image_e2e_inference.py"))
-            .chain(std::iter::once(
-                self.weights.join("dinov2/checkpoints").join(DINO_WEIGHT),
-            ))
-            .chain(
-                TRELLIS_FILES
-                    .iter()
-                    .map(|file| self.weights.join("trellis").join(file)),
-            )
-            .chain(
-                BIREFNET_FILES
-                    .iter()
-                    .map(|file| self.weights.join("rembg/BiRefNet").join(file)),
-            );
-        paths
-            .filter(|file| !file.is_file())
-            .map(|file| file.display().to_string())
-            .collect()
-    }
+/// Rebuild the topology of a mesh and project its textures onto the result.
+pub(crate) fn retopologize(
+    runtime: &ManagedRuntime,
+    bytes: &[u8],
+    options: Lato2Options,
+    execution: JobExecution<'_>,
+) -> CoreResult<(Vec<u8>, Lato2Report)> {
+    validate_source_size(bytes.len() as u64)?;
+    execution.stage("validate_lato2_source")?;
+    let (mut source, has_mr) =
+        extract_texture_rebake_source(bytes).map_err(map_atlas_bake_error)?;
+    compact_positions(&mut source.positions, &mut source.indices);
+    let frame = Frame::from_positions(&source.positions)?;
+    let input_triangles = source.indices.len() / 3;
+    let conditioning_vertices = options.conditioning_vertices();
+    let work = WorkDir::create()?;
+    let input = work.0.join("source.obj");
+    write_source_obj(&input, &source.positions, &source.indices)?;
 
-    pub(crate) fn image_ready(root: &Path, id: &str) -> bool {
-        Self::discover(root, id).is_some_and(|runtime| runtime.missing_image_files().is_empty())
-    }
-
-    pub(crate) fn require_image(root: &Path, id: &str) -> CoreResult<Self> {
-        if let Some(runtime) = Self::discover(root, id) {
-            let missing = runtime.missing_image_files();
-            if missing.is_empty() {
-                return Ok(runtime);
-            }
-            return Err(CoreError::OperationUnavailable(format!(
-                "LATO.2 Image to 3D is missing: {}",
-                missing.join("; ")
-            )));
-        }
-        Err(CoreError::OperationUnavailable(format!(
-            "Install {id} under Studio → Settings → Models."
-        )))
-    }
-
-    pub(crate) fn mesh_ready(root: &Path) -> bool {
-        BACKENDS.iter().any(|id| Self::discover(root, id).is_some())
-    }
-
-    pub(crate) fn require_mesh(root: &Path, options: &Lato2Options) -> CoreResult<Self> {
-        options.validate()?;
-        if options.backend_id == "auto" {
-            if let Some(runtime) = BACKENDS.iter().find_map(|id| Self::discover(root, id)) {
-                return Ok(runtime);
-            }
-        } else if !is_backend(&options.backend_id) {
-            return Err(CoreError::InvalidInput(
-                "LATO.2 backend_id must be auto, lato2-cuda, or lato2-mlx.".into(),
-            ));
-        } else if let Some(runtime) = Self::discover(root, &options.backend_id) {
-            return Ok(runtime);
-        }
-        Err(CoreError::OperationUnavailable(format!(
-            "The requested LATO.2 backend ({}) is not ready. Install a matching backend under Studio → Settings → Models.",
-            options.backend_id
-        )))
-    }
-
-    fn inference_command(&self, work: &Path, script: &str) -> CoreResult<Command> {
-        let mut inference = if self.home.is_some() {
-            isolated_command(&self.python)
-        } else {
-            Command::new(&self.python)
-        };
-        if let Some(home) = &self.home {
-            fs::create_dir_all(home)?;
-            inference
-                .env("PATH", path_with([]))
-                .env("HOME", home)
-                .env("HF_HOME", home.join("huggingface"))
-                .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1");
-            if self.id == LATO2_IMAGE_BACKEND {
-                inference
-                    .envs(inherited(&["CUDA_HOME", "CUDA_VISIBLE_DEVICES"]))
-                    .env("SPARSE_ATTN_BACKEND", "xformers")
-                    .env("SPARSE_BACKEND", "spconv");
-            }
-        }
-        inference
-            .current_dir(&self.checkout)
-            .env("XDG_RUNTIME_DIR", work)
-            .env("HF_HUB_OFFLINE", "1")
-            .env("TRANSFORMERS_OFFLINE", "1")
-            .env_remove("MESHHARBOR_API_TOKEN")
-            .env_remove("HF_TOKEN")
-            .env_remove("HUGGING_FACE_HUB_TOKEN")
-            .args(["-I", "-B", "-u"]);
-        if self.id == LATO2_MLX_BACKEND {
-            let worker = work.join("lato2_mlx_worker.py");
-            fs::write(&worker, include_bytes!("lato2_mlx/worker.py"))?;
-            // Modules the worker imports from its own directory.
-            for (name, source) in [
-                ("mlx_fallback.py", include_str!("mlx_fallback.py")),
-                ("mlx_kernels.py", include_str!("lato2_mlx/mlx_kernels.py")),
-                ("mlx_probes.py", include_str!("lato2_mlx/mlx_probes.py")),
-                ("mlx_patches.py", include_str!("lato2_mlx/mlx_patches.py")),
-                (
-                    "mesh_conditioning.py",
-                    include_str!("lato2_mlx/mesh_conditioning.py"),
-                ),
-            ] {
-                fs::write(work.join(name), source)?;
-            }
-            inference.arg(worker);
-        } else {
-            inference.args(["-c", INFERENCE_ENTRY]);
-        }
-        inference
-            .arg(self.checkout.join("scripts").join(script))
-            .arg("--dino_hub_dir")
-            .arg(self.weights.join("dinov2"));
-        if self.home.is_some() {
-            for checkpoint in CHECKPOINTS {
-                let stem = checkpoint.trim_end_matches(".pt");
-                inference
-                    .arg(format!("--{stem}_ckpt"))
-                    .arg(self.weights.join("lato2").join(checkpoint));
-            }
-            if script == "image_e2e_inference.py" {
-                inference
-                    .arg("--trellis_dir")
-                    .arg(self.weights.join("trellis"))
-                    .arg("--rembg_dir")
-                    .arg(self.weights.join("rembg"));
-            }
-        }
-        Ok(inference)
-    }
-
-    pub(crate) fn generate_image(
-        &self,
-        image: &Path,
-        output: &Path,
-        target_vertices: u32,
-        seed: u64,
-        execution: JobExecution<'_>,
-    ) -> CoreResult<u128> {
-        let now = Instant::now();
-        let work = WorkDir::create()?;
-        let input = work.0.join("input");
-        let predictions = work.0.join("predictions");
-        fs::create_dir(&input)?;
-        fs::create_dir(&predictions)?;
-        let extension = match image.extension().and_then(|value| value.to_str()) {
-            Some("png") => "png",
-            Some("jpg" | "jpeg") => "jpg",
-            _ => {
-                return Err(CoreError::InvalidInput(
-                    "LATO.2 expects a PNG or JPEG reference.".into(),
-                ));
-            }
-        };
-        fs::copy(image, input.join("source").with_extension(extension))?;
-        execution.stage("lato2_image_inference")?;
-        let mut inference = self.inference_command(&work.0, "image_e2e_inference.py")?;
-        inference
-            .arg("--image_dir")
-            .arg(&input)
-            .arg("--out_dir")
-            .arg(&predictions)
-            .args(["--batch_size", "1", "--seed"])
-            .arg(seed.to_string())
-            .arg("--vert_num")
-            .arg(target_vertices.to_string());
-        let log = execution
-            .with_timeout(Duration::from_secs(if self.id == LATO2_MLX_BACKEND {
-                1200
-            } else {
-                600
-            }))
-            .visible_output(inference, "LATO.2 image inference failed")?;
-
-        execution.stage("validate_lato2_topology")?;
-        let mut geometry = load_prediction(&predictions, &log, execution)?;
-        orient_closed_mesh(&mut geometry)?;
-        let request = RemeshRequest {
-            protocol_version: 1,
-            positions: geometry.positions.clone(),
-            indices: Vec::new(),
-            options: Default::default(),
-        };
-        validate_remesh_response(&geometry, &request)?;
-        execution.checkpoint()?;
-        fs::write(
-            output,
-            encode_triangle_geometry_glb(
-                &geometry.positions,
-                &geometry.indices,
-                "MeshHarbor LATO.2",
-            )?,
-        )?;
-        Ok(now.elapsed().as_millis())
-    }
-
-    pub(crate) fn retopologize(
-        &self,
-        bytes: &[u8],
-        options: Lato2Options,
-        execution: JobExecution<'_>,
-    ) -> CoreResult<(Vec<u8>, Lato2Report)> {
-        validate_source_size(bytes.len() as u64)?;
-        execution.stage("validate_lato2_source")?;
-        let (mut source, has_mr) =
-            extract_texture_rebake_source(bytes).map_err(map_atlas_bake_error)?;
-        compact_positions(&mut source.positions, &mut source.indices);
-        let frame = Frame::from_positions(&source.positions)?;
-        let input_triangles = source.indices.len() / 3;
-        let conditioning_vertices = options.conditioning_vertices();
-        let work = WorkDir::create()?;
-        let input = work.0.join("input");
-        let predictions = work.0.join("predictions");
-        fs::create_dir(&input)?;
-        fs::create_dir(&predictions)?;
-        write_source_obj(
-            &input.join("source.obj"),
-            &source.positions,
-            &source.indices,
-        )?;
-
-        execution.stage("lato2_inference")?;
-        let mut inference = self.inference_command(&work.0, "e2e_inference.py")?;
-        inference
-            .arg("--mesh_dir")
-            .arg(&input)
-            .arg("--out_dir")
-            .arg(&predictions)
-            .args(["--num_workers", "0", "--batch_size", "1", "--seed"])
-            .arg(options.seed.to_string())
-            .arg("--vert_num")
-            .arg(conditioning_vertices.to_string());
-        let log = execution
-            .with_timeout(Duration::from_secs(if self.id == LATO2_MLX_BACKEND {
-                900
-            } else {
-                300
-            }))
-            .visible_output(inference, "LATO.2 inference failed")?;
-
-        execution.stage("validate_lato2_topology")?;
-        let mut geometry = load_prediction(&predictions, &log, execution)?;
-        let output_triangles = geometry.indices.len() / 3;
-        orient_closed_mesh(&mut geometry)?;
-        let request = RemeshRequest {
-            protocol_version: 1,
-            positions: source
-                .positions
-                .iter()
-                .map(|position| frame.normalize(*position))
-                .collect(),
-            indices: source.indices,
-            options: Default::default(),
-        };
-        validate_remesh_response(&geometry, &request)?;
-
-        execution.stage("lato2_texture_rebake")?;
-        let normals = smooth_normals(&geometry);
-        let positions = geometry
+    let (geometry, prediction) = sample(
+        runtime,
+        &work,
+        Source::Mesh(&input),
+        conditioning_vertices,
+        (options.seed.into(), options.attempts),
+        execution,
+    )?;
+    let output_triangles = geometry.indices.len() / 3;
+    let request = RemeshRequest {
+        protocol_version: 1,
+        positions: source
             .positions
             .iter()
-            .map(|position| frame.restore(*position))
-            .collect::<Vec<_>>();
-        let baked = bake_normal_ray_projected_mesh(
-            bytes,
-            &positions,
-            &normals,
-            &geometry.indices,
-            AtlasBakeOptions {
-                resolution: options.atlas_resolution,
-                padding: options.atlas_resolution / 128,
-            },
-            RAY_DISTANCE_RATIO,
-        )
-        .map_err(map_atlas_bake_error)?;
-        execution.stage("validate_lato2_output")?;
-        let output = encode_projected_mesh_glb(&baked).map_err(map_atlas_bake_error)?;
-        let (result, output_has_mr) =
-            extract_texture_rebake_source(&output).map_err(map_atlas_bake_error)?;
-        if result.indices.len() / 3 != output_triangles || output_has_mr != has_mr {
-            return Err(CoreError::OperationUnavailable(
-                "LATO.2 export changed the triangle count or lost a texture map.".into(),
-            ));
-        }
-        let report = baked.report;
-        let infilled = report.projection_infilled_texels.unwrap_or(0);
-        let unfilled = report
-            .projection_attempted_texels
-            .saturating_sub(report.projection_covered_texels + infilled);
-        let mut warnings = report.warnings;
-        if unfilled != 0 {
-            warnings
-                .push("Some atlas texels could not be locally filled and may show gaps.".into());
-        }
-        Ok((
-            output,
-            Lato2Report {
-                algorithm: "lato2+xatlas-normal-rays",
-                backend_id: self.id,
-                target_triangles: options.target_triangles,
-                conditioning_vertices,
-                seed: options.seed,
-                input_triangles,
-                output_triangles,
-                retopology_vertices: geometry.positions.len(),
-                output_vertices: result.positions.len(),
-                atlas_resolution: options.atlas_resolution,
-                atlas_width: report.atlas_width,
-                atlas_height: report.atlas_height,
-                rebaked_maps: report.rebaked_maps,
-                projected_texels: report.projection_covered_texels,
-                occupied_texels: report.projection_attempted_texels,
-                projection_coverage: report.projection_coverage,
-                ambiguous_texels: report.ambiguous_texels,
-                infilled_texels: infilled,
-                unfilled_texels: unfilled,
-                projection_distance_limit: report.projection_distance_limit,
-                maximum_projection_distance: report.maximum_projection_distance,
-                topology: "closed_oriented_manifold",
-                warnings,
-            },
-        ))
+            .map(|position| frame.normalize(*position))
+            .collect(),
+        indices: source.indices,
+        options: Default::default(),
+    };
+    validate_remesh_response(&geometry, &request)?;
+
+    execution.stage("lato2_texture_rebake")?;
+    let normals = smooth_normals(&geometry);
+    let positions = geometry
+        .positions
+        .iter()
+        .map(|position| frame.restore(*position))
+        .collect::<Vec<_>>();
+    let baked = bake_normal_ray_projected_mesh(
+        bytes,
+        &positions,
+        &normals,
+        &geometry.indices,
+        AtlasBakeOptions {
+            resolution: options.atlas_resolution,
+            padding: options.atlas_resolution / 128,
+        },
+        RAY_DISTANCE_RATIO,
+    )
+    .map_err(map_atlas_bake_error)?;
+    execution.stage("validate_lato2_output")?;
+    let output = encode_projected_mesh_glb(&baked).map_err(map_atlas_bake_error)?;
+    let (result, output_has_mr) =
+        extract_texture_rebake_source(&output).map_err(map_atlas_bake_error)?;
+    if result.indices.len() / 3 != output_triangles || output_has_mr != has_mr {
+        return Err(CoreError::OperationUnavailable(
+            "LATO.2 export changed the triangle count or lost a texture map.".into(),
+        ));
     }
+    let report = baked.report;
+    let infilled = report.projection_infilled_texels.unwrap_or(0);
+    let unfilled = report
+        .projection_attempted_texels
+        .saturating_sub(report.projection_covered_texels + infilled);
+    let mut warnings = report.warnings;
+    if unfilled != 0 {
+        warnings.push("Some atlas texels could not be locally filled and may show gaps.".into());
+    }
+    Ok((
+        output,
+        Lato2Report {
+            algorithm: "lato2+xatlas-normal-rays",
+            backend_id: runtime.backend.id,
+            target_triangles: options.target_triangles,
+            conditioning_vertices,
+            seed: prediction.seed,
+            attempts: prediction.rejected.len() + 1,
+            input_triangles,
+            output_triangles,
+            retopology_vertices: geometry.positions.len(),
+            output_vertices: result.positions.len(),
+            atlas_resolution: options.atlas_resolution,
+            atlas_width: report.atlas_width,
+            atlas_height: report.atlas_height,
+            rebaked_maps: report.rebaked_maps,
+            projected_texels: report.projection_covered_texels,
+            occupied_texels: report.projection_attempted_texels,
+            projection_coverage: report.projection_coverage,
+            ambiguous_texels: report.ambiguous_texels,
+            infilled_texels: infilled,
+            unfilled_texels: unfilled,
+            projection_distance_limit: report.projection_distance_limit,
+            maximum_projection_distance: report.maximum_projection_distance,
+            topology: "closed_oriented_manifold",
+            warnings,
+        },
+    ))
 }
 
 pub(crate) fn validate_source_size(byte_size: u64) -> CoreResult<()> {
@@ -551,12 +336,6 @@ pub(crate) fn validate_source_size(byte_size: u64) -> CoreResult<()> {
         ));
     }
     Ok(())
-}
-
-fn configured_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 struct WorkDir(PathBuf);
@@ -710,39 +489,38 @@ fn bad_prediction(reason: impl std::fmt::Display) -> CoreError {
     CoreError::OperationUnavailable(format!("LATO.2 output rejected: {reason}."))
 }
 
-/// The upstream scripts log a failed sample and still exit successfully, so a
-/// missing mesh is explained by the last problem in their output.
 fn load_prediction(
     predictions: &Path,
     log: &[u8],
     execution: JobExecution<'_>,
 ) -> CoreResult<RemeshResponse> {
-    let path = predictions.join("source_pred.obj");
-    if let Err(error) = fs::symlink_metadata(&path)
-        && error.kind() == std::io::ErrorKind::NotFound
-    {
-        return Err(match reported_problem(&String::from_utf8_lossy(log)) {
-            Some(problem) => CoreError::OperationUnavailable(format!(
-                "LATO.2 finished without a mesh. The worker reported: {problem}"
-            )),
-            None => CoreError::OperationUnavailable(format!(
-                "LATO.2 finished without a mesh. {}",
-                execution.output_hint()
-            )),
-        });
+    let path = predictions.join("mesh.obj");
+    if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Err(without_mesh(log, execution));
     }
     let obj = read_bounded(&path, MAX_OBJ_BYTES)?;
     parse_prediction(std::str::from_utf8(&obj).map_err(|_| bad_prediction("invalid OBJ text"))?)
 }
 
-/// The last error, or without one the last warning, of the upstream logger. Its
-/// lines look like `[E|12:30:00|scripts.e2e_inference:245] message`, with
-/// terminal colours around the level.
+/// Explain a missing mesh with the last problem in the worker's log.
+fn without_mesh(log: &[u8], execution: JobExecution<'_>) -> CoreError {
+    CoreError::OperationUnavailable(match reported_problem(&String::from_utf8_lossy(log)) {
+        Some(problem) => {
+            format!("LATO.2 finished without a mesh. The worker reported: {problem}")
+        }
+        None => format!(
+            "LATO.2 finished without a mesh. {}",
+            execution.output_hint()
+        ),
+    })
+}
+
+/// The last error, or without one the last warning, of the worker's logger. Its
+/// lines look like `[E|12:30:00|lato2] message`.
 fn reported_problem(log: &str) -> Option<String> {
     const MAX_CHARS: usize = 400;
     let mut warning = None;
     for line in log.lines().rev() {
-        let line = without_terminal_colours(line);
         let Some((level, rest)) = line
             .trim_start()
             .strip_prefix('[')
@@ -767,16 +545,6 @@ fn reported_problem(log: &str) -> Option<String> {
         }
     }
     warning
-}
-
-fn without_terminal_colours(line: &str) -> String {
-    let mut plain = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some((before, sequence)) = rest.split_once("\u{1b}[") {
-        plain.push_str(before);
-        rest = sequence.split_once('m').map_or("", |(_, after)| after);
-    }
-    plain + rest
 }
 
 fn parse_prediction(obj: &str) -> CoreResult<RemeshResponse> {
@@ -977,7 +745,12 @@ mod tests {
         assert!(parse_prediction(&TETRA.replace("0.5 0 0", "NaN 0 0")).is_err());
         assert!(parse_prediction(&TETRA.replace("f 1 2 4", "f 1 2 8")).is_err());
         assert!(parse_prediction(&TETRA.replace("f 1 2 4", "f 1 2 3 4")).is_err());
-        for params in [r#"{"target_triangles":3}"#, r#"{"atlas_resolution":4096}"#] {
+        for params in [
+            r#"{"target_triangles":3}"#,
+            r#"{"atlas_resolution":4096}"#,
+            r#"{"attempts":0}"#,
+            r#"{"attempts":9}"#,
+        ] {
             assert!(
                 serde_json::from_str::<Lato2Options>(params)
                     .unwrap()
@@ -1031,58 +804,102 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_worker_that_exits_cleanly_without_a_mesh_reports_its_last_problem() {
-        use std::os::unix::fs::PermissionsExt;
+    struct Worker {
+        root: PathBuf,
+        store: crate::Store,
+        runtime: ManagedRuntime,
+    }
 
-        let root = std::env::temp_dir().join(format!("meshharbor-lato2-log-{}", Uuid::new_v4()));
-        let store = crate::Store::open(&root).unwrap();
-        let python = root.join("python");
-        fs::write(
-            &python,
-            r#"#!/bin/sh
-printf '[\033[1m\033[35mE\033[0m|12:00:00|scripts.image_e2e_inference:100] source: FAILED: bad token hf_abcdefghijklmnopqrst\n'
-printf '[\033[1m\033[33mW\033[0m|12:00:01|scripts.image_e2e_inference:200] source: a later warning\n'
-printf '[\033[1m\033[32mI\033[0m|12:00:02|scripts.image_e2e_inference:300] done: 0 ok, 0 without topology, 1 failed\n'
+    #[cfg(unix)]
+    impl Worker {
+        /// LATO.2 with a shell script instead of Python.
+        fn install(script: &str) -> Self {
+            use crate::backend::{Backend, testing::install_fake};
+
+            let root = std::env::temp_dir().join(format!("meshharbor-lato2-{}", Uuid::new_v4()));
+            let store = crate::Store::open(&root).unwrap();
+            let backend = Backend::of(Family::Lato2, Accelerator::default_for_host());
+            let runtime = install_fake(&root, backend, script);
+            fs::write(root.join("input.png"), "png").unwrap();
+            Self {
+                root,
+                store,
+                runtime,
+            }
+        }
+
+        fn generate(&self, execution: JobExecution<'_>) -> CoreResult<Prediction> {
+            generate_image(
+                &self.runtime,
+                &self.root.join("input.png"),
+                &self.root.join("result.glb"),
+                2000,
+                (7, 3),
+                execution,
+            )
+        }
+
+        fn generate_in_job(&self) -> CoreResult<Prediction> {
+            let job = self
+                .store
+                .create_running_job("model.generate", None, &serde_json::json!({}))
+                .unwrap();
+            self.generate(JobExecution::for_job(&self.store, &job.id))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_seed_is_used_when_the_first_gives_no_closed_surface() {
+        let worker = Worker::install(&format!(
+            r#"echo "$@" > "$HOME/arguments"
+while [ $# -gt 0 ]; do [ "$1" = --out-dir ] && out="$2"; shift; done
+printf '{TETRA}' > "$out/mesh.obj"
+echo '{{"seed": 8, "rejected": [{{"seed": 7, "reason": "12 boundary edges"}}]}}' > "$out/result.json"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
-        let image = root.join("input.png");
-        fs::write(&image, "png").unwrap();
-        let runtime = Lato2Runtime {
-            id: LATO2_IMAGE_BACKEND,
-            checkout: root.clone(),
-            python,
-            weights: root.join("weights"),
-            home: Some(root.join("home")),
-        };
-        let generate = |execution| {
-            runtime
-                .generate_image(&image, &root.join("result.glb"), 2000, 1, execution)
-                .unwrap_err()
-                .to_string()
-        };
-        let job = store
-            .create_running_job("model.generate", None, &serde_json::json!({}))
-            .unwrap();
-        let error = generate(JobExecution::for_job(&store, &job.id));
-        assert!(
-            error.ends_with(
-                "LATO.2 finished without a mesh. The worker reported: source: FAILED: bad token [redacted]"
-            ),
-            "{error}"
-        );
-        // Without a job, the worker wrote to the terminal instead.
-        let error = generate(JobExecution::default());
-        assert!(error.ends_with("See the command output above."), "{error}");
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
+        ).replace(TETRA, &TETRA.replace('\n', "\\n")));
+        let prediction = worker.generate_in_job().unwrap();
+        assert_eq!(prediction.seed, 8);
+        assert_eq!(prediction.rejected.len(), 1);
+        assert!(worker.root.join("result.glb").is_file());
+        let arguments = fs::read_to_string(worker.runtime.home().join("arguments")).unwrap();
+        for expected in ["--mode image", "--seed 7 --attempts 3", "--vert-num 2000"] {
+            assert!(arguments.contains(expected), "{arguments}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_without_a_mesh_reports_its_last_problem() {
+        let log = r#"echo '[E|12:00:00|lato2] source: FAILED: bad token hf_abcdefghijklmnopqrst'
+echo '[W|12:00:01|lato2] source: a later warning'
+echo '[I|12:00:02|lato2] done'
+"#;
+        for ending in ["", "exit 1\n"] {
+            let worker = Worker::install(&format!("{log}{ending}"));
+            let error = worker.generate_in_job().unwrap_err().to_string();
+            assert!(
+                error.ends_with(
+                    "LATO.2 finished without a mesh. The worker reported: source: FAILED: bad token [redacted]"
+                ),
+                "{error}"
+            );
+            // Without a job, the worker wrote to the terminal instead.
+            let error = worker.generate(JobExecution::default()).unwrap_err();
+            assert!(error.to_string().ends_with("See the command output above."));
+        }
     }
 
     #[test]
     fn reported_problem_prefers_errors_and_falls_back_to_warnings() {
-        let warning = "[\u{1b}[1m\u{1b}[33mW\u{1b}[0m|1|m:2] source: only 2 generated vertices; skipping topology.";
+        let warning = "[W|1|m:2] source: only 2 generated vertices; skipping topology.";
         assert_eq!(
             reported_problem(&format!("{warning}\n[I|1|m:3] done")).unwrap(),
             "source: only 2 generated vertices; skipping topology."

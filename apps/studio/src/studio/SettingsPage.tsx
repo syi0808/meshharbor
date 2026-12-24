@@ -23,7 +23,7 @@ import { NotificationHistory } from './NotificationHistory';
 import { notify } from './notify';
 import type { MeshHarborApi } from './api';
 import { mergeJobRecords } from './job-activity';
-import type { CloudModel, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, RuntimeBackendId, RuntimeInfo } from './types';
+import type { CloudModel, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, ModelBackend, OptionalPackage, RuntimeBackendId, RuntimeInfo } from './types';
 import type { StudioTheme } from './theme';
 
 const sections = {
@@ -34,12 +34,25 @@ const sections = {
 };
 
 export type SettingsSection = keyof typeof sections;
-export type RuntimeAction = 'multiview' | 'install' | 'install-gated';
+export type RuntimeAction = OptionalPackage | 'install' | 'install-gated';
 
 const modelCategories = [
   { id: 'generation', title: '3D Generation', empty: 'No generation models reported by the local engine.' },
   { id: 'repart', title: 'Repart', empty: 'No mesh separation models reported by the local engine.' },
 ] as const;
+
+const optionalPackages: Record<OptionalPackage, { installed: string; action: string; description: string }> = {
+  multiview: {
+    installed: 'Multiview installed',
+    action: 'Install multiview weights',
+    description: 'Adds support for multiple reference views. This separate download can be large; MeshHarbor reuses compatible cached files.',
+  },
+  camera: {
+    installed: 'Camera estimation installed',
+    action: 'Install camera estimation',
+    description: 'Adds MoGe-2, which estimates the field of view of a photo for the camera setting “auto”. Downloads 1.3 GB unless it is cached.',
+  },
+};
 
 const sectionIds: SettingsSection[] = ['models', 'environment', 'connections', 'preferences'];
 const accelerators = {
@@ -47,7 +60,7 @@ const accelerators = {
   cuda: { title: 'NVIDIA CUDA', platform: 'Linux x86-64 · NVIDIA GPU', download: '30 GB' },
 };
 const accelerator = (id: string) => id.endsWith('-cuda') ? 'cuda' : 'mlx';
-type Backend = RuntimeInfo['model_backends'][number];
+type Backend = ModelBackend;
 type RemovalScope = 'huggingface' | 'model-files';
 type AccessStatus = HuggingFaceAccess | 'checking' | 'unavailable';
 type AccountStatus = HuggingFaceConnectionStatus | 'checking' | 'unavailable';
@@ -344,7 +357,7 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
             <Button variant="outline" size="sm" onClick={() => onVisit('environment')}>Go to Environment</Button>
           </Alert>}
           {section === 'models' && modelCategories.map(category => {
-            const models = (runtime?.model_catalog ?? []).filter(model => (model.category ?? 'generation') === category.id);
+            const models = runtime.model_catalog.filter(model => model.category === category.id);
             const repart = category.id === 'repart';
             return <section key={category.id} aria-labelledby={`models-${category.id}`} className="grid min-w-0 gap-3">
               <h2 id={`models-${category.id}`} className="text-base font-semibold">{category.title}</h2>
@@ -357,7 +370,6 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
                       model.backend_ids.includes(backend.id) && (backend.generation?.input_modes ?? ['image']).includes(mode)
                     )).map(mode => <Badge key={mode} variant="outline">{mode === 'image' ? 'Image to 3D' : 'Text to 3D'}</Badge>)}
                     {model.id === 'lato2' && <Badge variant="outline">Mesh to Mesh</Badge>}
-                    {model.status === 'experimental_opt_in' && <Badge variant="outline">Experimental</Badge>}
                   </CardTitle>
                   <CardDescription>{repart
                     ? 'Separate a part of a model by pointing at it. Blender 4.2 or later draws the views to point at.'
@@ -372,26 +384,24 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
                     const label = `${model.title} · ${accelerators[kind].title}`;
                     const authBackend: RuntimeBackendId = `pixal3d-${kind}`;
                     const auth = backend.huggingface ?? runtime?.model_backends.find(item => item.id === authBackend)?.huggingface;
-                    const signInRequired = backend.requires_huggingface_login === true && auth?.account !== 'connected';
+                    const signInRequired = auth?.account !== 'connected';
                     const dino = {
                       status: auth?.model_access ?? 'unavailable' as const,
                       onRecheck: () => recheckModelAccess(authBackend),
                       onConnections: () => onVisit('connections', authBackend),
                     };
-                    const modelPaths = backend.ready || backend.models_downloaded
-                      ? backend.model_paths ?? (backend.runtime_root ? [backend.runtime_root] : [])
-                      : [];
-                    const available = modelInstallAvailable(backend, repart);
-                    const canInstallMultiview = backend.optional_packages?.includes('multiview') && backend.installable && backend.ready
-                      && backend.generation?.view_modes?.some(mode => mode !== 'single') && !backend.multiview_ready;
-                    const needsSignIn = environmentReady && signInRequired && (available || canInstallMultiview);
+                    const modelPaths = backend.models_downloaded ? backend.model_paths : [];
+                    const available = backend.installable && !backend.ready;
+                    const missingPackages = backend.ready
+                      ? backend.optional_packages.filter(name => !backend.installed_packages.includes(name)) : [];
+                    const needsSignIn = environmentReady && signInRequired && (available || missingPackages.length > 0);
                     return <Card key={id} role="article" aria-label={label} aria-disabled={!environmentReady || undefined} size="sm" className="min-w-0 bg-background">
                       <CardHeader>
                         <CardTitle className="min-w-0"><h4 id={`runtime-${id}`} tabIndex={-1} className="outline-none">{accelerators[kind].title}</h4></CardTitle>
                         <CardDescription>{accelerators[kind].platform}</CardDescription>
                         <CardAction><Badge variant={environmentReady && backend.ready ? 'secondary' : 'outline'}>{!backend.installable
                           ? 'Not supported here' : !environmentReady ? 'Environment required'
-                            : needsSignIn ? 'Sign-in required' : profileStatus(backend, repart)}</Badge></CardAction>
+                            : needsSignIn ? 'Sign-in required' : backendStatusLabel(backend)}</Badge></CardAction>
                       </CardHeader>
                       <CardContent className="grid gap-3">
                         {model.id === 'lato2' && <div className="flex flex-wrap gap-1">
@@ -399,15 +409,18 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
                           <Badge variant="outline">Image to 3D: {backend.ready ? 'Ready' : 'Not ready'}</Badge>
                         </div>}
                         {environmentReady && modelPaths.length > 0 && <ModelFileLocations paths={modelPaths} />}
+                        {environmentReady && available && backend.models_downloaded && backend.missing.length > 0
+                          && <p className="text-muted-foreground wrap-anywhere">{backend.missing[0]}</p>}
                         {available && <CatalogInstall label={label} backend={backend} repart={repart}
                           disabled={disabled || !environmentReady || signInRequired} dino={dino}
                           onInstall={() => onRuntimeAction(id, backend.gated_model_access_required ? 'install-gated' : 'install')} />}
-                        {environmentReady && backend.optional_packages?.includes('multiview') && backend.ready && backend.multiview_ready
-                          && <Badge variant="outline">Multiview installed</Badge>}
-                        {canInstallMultiview && <ModelInstallDialog label={label} action="Install multiview weights"
-                          description="Adds support for multiple reference views. This separate download can be large; MeshHarbor reuses compatible cached files."
+                        {environmentReady && backend.ready && backend.installed_packages.length > 0 && <div className="flex flex-wrap gap-1">
+                          {backend.installed_packages.map(name => <Badge key={name} variant="outline">{optionalPackages[name].installed}</Badge>)}
+                        </div>}
+                        {missingPackages.map(name => <ModelInstallDialog key={name} label={label} action={optionalPackages[name].action}
+                          description={optionalPackages[name].description}
                           consentLabel="I approve installing the additional model files."
-                          disabled={disabled || !environmentReady || signInRequired} onConfirm={() => onRuntimeAction(id, 'multiview')} />}
+                          disabled={disabled || !environmentReady || signInRequired} onConfirm={() => onRuntimeAction(id, name)} />)}
                         {needsSignIn && <Button variant="outline" size="sm" className="justify-self-start" onClick={() => onVisit('connections', authBackend)}>Go to Connections</Button>}
                       </CardContent>
                       {environmentReady && <RuntimeActions api={api} id={id} backend={backend} jobs={jobs} operationLabel={operationLabel} onJobDetails={onJobDetails}
@@ -510,38 +523,25 @@ function CloudConnection({ model, api, disabled, onChange }: {
   </Card>;
 }
 
-function profileStatus(backend: Backend, repart: boolean) {
-  if (repart) {
-    if (backend.ready) return 'Ready';
-    if (backend.environment_ready) return 'Backend installed';
-    if (backend.models_downloaded) return 'Weights downloaded';
-    return 'Available to install';
-  }
+function backendStatusLabel(backend: Backend) {
   if (backend.ready) return 'Ready';
-  if (backend.models_downloaded) return 'Files present';
-  return backend.downloads_enabled ? 'Available to download' : 'Unavailable';
-}
-
-function modelInstallAvailable(backend: Backend, repart: boolean) {
-  return backend.installable && (repart
-    ? !(backend.environment_ready && backend.models_downloaded)
-    : backend.downloads_enabled === true);
+  if (backend.environment_ready) return 'Model files needed';
+  return backend.models_downloaded ? 'Reinstall needed' : 'Available to install';
 }
 
 function EnvironmentSetup({ environment, disabled, onSetup, onConnections }: {
   environment?: RuntimeInfo['environment']; disabled: boolean; onSetup: () => void; onConnections: () => void;
 }) {
-  const versions = (environment?.python_versions ?? []).join(' and ');
+  const python = `Python ${environment?.python_version ?? ''}`.trim();
   const found = [
     ...(environment?.uv_found ? ['uv'] : []),
-    ...(environment?.python_versions_found ?? []).map(version => `Python ${version}`),
+    ...(environment?.python_found ? [python] : []),
   ];
   return <Card>
     <CardHeader>
       <CardTitle className="text-base"><h2>Shared model tools</h2></CardTitle>
       <CardAction><Badge variant="outline">{environment?.detecting ? 'Checking…' : environment?.ready ? 'Ready' : 'Setup required'}</Badge></CardAction>
-      <CardDescription>{versions ? `Python ${versions}, uv, and the Hugging Face sign-in tool.`
-        : 'Python, uv, and the Hugging Face sign-in tool.'}</CardDescription>
+      <CardDescription>{python}, uv, and the Hugging Face sign-in tool.</CardDescription>
     </CardHeader>
     <CardContent className="grid justify-items-start gap-3">
       <p className="text-muted-foreground">These tools are shared across model installs. Each model still uses its own isolated dependencies.</p>
@@ -684,22 +684,19 @@ function CatalogInstall({ label, backend, repart, dino, disabled, onInstall }: {
   return <ModelInstallDialog label={label} action="Install model"
     description={repart
       ? 'MeshHarbor installs the GeoSAM2 backend in a private Python environment and downloads one shared 616 MB checkpoint. Existing verified files are reused.'
-      : pixal ? `Installs the Pixal3D backend and downloads up to ${accelerators[accelerator(backend.id)].download} of model files without cached files.${backend.id.endsWith('-mlx') ? ' Includes NAF conversion.' : ''} DINOv3 access is required.`
+      : pixal ? `Installs the Pixal3D backend and downloads up to ${accelerators[accelerator(backend.id)].download} of model files without cached files. DINOv3 access is required.`
         : 'MeshHarbor installs a private Python environment and downloads the model weights for local generation.'}
     consentLabel={gated ? 'I have DINOv3 access, reviewed the terms, and approve installation and download.' : 'I reviewed the terms and approve installation and download.'}
     disabled={disabled} dino={gated ? dino : undefined} onConfirm={onInstall}>
     {repart ? <>
       <a className="text-primary underline underline-offset-4" href="https://github.com/VAST-AI-Research/GeoSAM2" target="_blank" rel="noreferrer">Review GeoSAM2 source and terms</a>
-      {backend.id.endsWith('-mlx') && <a className="text-primary underline underline-offset-4" href="https://github.com/eisneim/sam2.1_mlx" target="_blank" rel="noreferrer">Review SAM2.1 MLX source and terms</a>}
       <a className="text-primary underline underline-offset-4" href="https://huggingface.co/VAST-AI/GeoSAM2" target="_blank" rel="noreferrer">Review GeoSAM2 model terms</a>
     </> : <>
-      {backend.ready && !backend.managed_ready && <p className="text-muted-foreground">Using existing files. A managed install keeps them intact.</p>}
       {backend.license_notice && <p className="text-muted-foreground">{backend.license_notice}</p>}
-      {backend.source && <a className="text-primary underline underline-offset-4" href={`${backend.source.repository}/tree/${backend.source.revision}`} target="_blank" rel="noreferrer">Review upstream source and terms</a>}
-      {pixal && backend.pixal3d_cache && <p className="text-muted-foreground">
-        {backend.pixal3d_cache.local_checkpoints}/{backend.pixal3d_cache.total_checkpoints} checkpoints cached.
-        {backend.pixal3d_cache.reusable_checkpoints > 0 && ` ${backend.pixal3d_cache.reusable_checkpoints} more can be reused from the Hugging Face cache.`}
-      </p>}
+      <p className="text-muted-foreground">
+        {backend.model_cache.local_checkpoints}/{backend.model_cache.total_checkpoints} model files downloaded.
+        {backend.model_cache.reusable_checkpoints > 0 && ` ${backend.model_cache.reusable_checkpoints} more can be reused from the Hugging Face cache.`}
+      </p>
     </>}
   </ModelInstallDialog>;
 }
@@ -732,7 +729,6 @@ function HuggingFaceConnection({ backend, account, disabled, browserSession, can
 }) {
   const local = backend.local_files;
   const canConnect = backend.installable;
-  const canVerify = backend.account_tools_ready ?? backend.environment_ready;
   function connectToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const token = new FormData(event.currentTarget).get('token');
@@ -765,17 +761,17 @@ function HuggingFaceConnection({ backend, account, disabled, browserSession, can
           {browserSession
             ? <Button variant="outline" disabled={cancelling} onClick={onCancelBrowser}>Cancel sign-in</Button>
             : <Button disabled={disabled || local?.credentials_managed === false} onClick={onStartBrowser}>{local?.token_saved ? 'Sign in again in browser' : 'Sign in with browser'}</Button>}
-          <Button type="button" variant="outline" disabled={disabled || !canVerify} onClick={() => onCheck()}>Check sign-in</Button>
+          <Button type="button" variant="outline" disabled={disabled} onClick={() => onCheck()}>Check sign-in</Button>
         </div>
       </div>
-      {canVerify && <Disclosure className="rounded-md border p-3" title="Use an access token instead">
+      <Disclosure className="rounded-md border p-3" title="Use an access token instead">
         <form method="post" autoComplete="off" className="mt-3 grid justify-items-start gap-2" onSubmit={connectToken}>
           <a className="text-primary underline underline-offset-4" href="https://huggingface.co/settings/tokens" target="_blank" rel="noreferrer">Create a Hugging Face token</a>
           <Label htmlFor="huggingface-token">Hugging Face access token</Label>
           <Input id="huggingface-token" name="token" type="password" placeholder="hf_…" maxLength={512} required disabled={disabled} autoComplete="off" className="max-w-md" />
           <Button type="submit" disabled={disabled}>{local?.token_saved ? 'Replace token' : 'Connect token'}</Button>
         </form>
-      </Disclosure>}
+      </Disclosure>
     </> : <p className="text-muted-foreground">Hugging Face sign-in is not available on this computer.</p>}
     {account && <p role="status" className="text-muted-foreground">{accountMessages[account]}</p>}
     {local?.disconnect_available && <div className="border-t pt-3"><Button variant="destructive" disabled={disabled} onClick={event => onDisconnect(event.currentTarget)}>Disconnect locally</Button></div>}

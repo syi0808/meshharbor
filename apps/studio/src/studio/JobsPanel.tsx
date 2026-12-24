@@ -5,10 +5,11 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
+import { Progress } from '@/components/ui/progress';
 import { Spinner } from '@/components/ui/spinner';
 import { savedJobAssetId, canRecoverCloudJob, isActiveJob, isGenerationOperation, isJobCancellable, isJobRetryable, type MeshHarborApi } from './api';
 import { pollEngine, type EngineEvents } from './engine-events';
-import { JOB_PAGE_SIZE, formatDuration, generationJobName, jobStage, jobTiming, lastGenerationStage, mergeJobRecords } from './job-activity';
+import { JOB_PAGE_SIZE, formatDuration, generationJobName, jobStage, jobTiming, lastGenerationStage, mergeJobRecords, remainingTime, stagePercent } from './job-activity';
 import { JobListItem } from './JobListItem';
 import { notify } from './notify';
 import type { Job } from './types';
@@ -186,15 +187,23 @@ export function JobsPanel({ api, events, jobs, historyPage, localActivities, foc
     const { label, duration, queuedFor } = jobTiming(job, now);
     const lastStage = job.state === 'failed' ? lastGenerationStage(job) : undefined;
     const selected = job.id === focusedJobId;
+    const percent = stagePercent(job);
+    const remaining = remainingTime(job, now);
+    // Jobs that were requested together differ only in their seed.
+    const variant = job.parameters?.batch_id && `Seed ${job.parameters.seed ?? 0}`;
     return <JobListItem key={job.id} job={job} title={job.parameters?.recovery_of ? 'Recover cloud download' : operationLabel(job.operation)} showUpdated selected={selected} onDetails={onDetails}
       detail={<div ref={selected ? focusRow : undefined} className="grid min-w-0 gap-1">
-        {job.input_asset_name && <ItemDescription className="line-clamp-none wrap-anywhere">{job.input_asset_name}</ItemDescription>}
+        {(job.input_asset_name || variant) && <ItemDescription className="line-clamp-none wrap-anywhere">
+          {[job.input_asset_name, variant].filter(Boolean).join(' · ')}
+        </ItemDescription>}
         <ItemDescription className="line-clamp-none wrap-anywhere">
           {position !== undefined ? `#${position + 1} in queue` : jobStage(job)}{lastStage && ` · Last stage: ${lastStage}`}
         </ItemDescription>
+        {percent !== null && <Progress value={percent} aria-label={`${jobStage(job)}: ${percent}%`} />}
         {job.result?.export_warning && <p className="wrap-anywhere">{job.result.export_warning}</p>}
         <p className="flex flex-wrap gap-x-2 tabular-nums text-muted-foreground">
           <span>{label}: {duration}</span>
+          {remaining && <span>{remaining}</span>}
           {queuedFor && <span>Queued for: {queuedFor}</span>}
         </p>
       </div>}>

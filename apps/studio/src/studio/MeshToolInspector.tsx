@@ -8,7 +8,6 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Slider } from '@/components/ui/slider';
 import { Spinner } from '@/components/ui/spinner';
 import { ActionButton } from './ActionButton';
-import { Disclosure } from './Disclosure';
 import { HelpTip } from './HelpTip';
 import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, type meshCapabilities, meshOperationOptions, MIN_VOXEL_RESOLUTION, toolAcceptsMesh } from './mesh-tools';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
@@ -18,8 +17,8 @@ import type { Asset, MeshOperationId, MeshParameters, Operation, RuntimeInfo } f
 import type { MeshToolForm } from './useMeshToolForm';
 
 export function MeshToolInspector({
-  tool: toolId, form, asset, mesh, runtime, operations, connected, busy, runningOperation, canSimplify, installingBackend,
-  onChooseModel, onSimplify, onRun, onRenderViews, onInstallBackend, openSettings,
+  tool: toolId, form, asset, mesh, runtime, operations, connected, busy, runningOperation, canSimplify,
+  onChooseModel, onSimplify, onRun, onRenderViews, openSettings,
 }: {
   tool: 'optimize' | MeshOperationId;
   form: MeshToolForm;
@@ -32,16 +31,13 @@ export function MeshToolInspector({
   /** The operation of the job that is running, if any. */
   runningOperation: string | null;
   canSimplify: boolean;
-  installingBackend: boolean;
   onChooseModel: () => void;
   onSimplify: () => void;
   onRun: (operation: MeshOperationId, parameters: MeshParameters) => void;
   onRenderViews: () => void;
-  onInstallBackend: () => void;
   openSettings: (section: SettingsSection) => void;
 }) {
   const tool = meshOperationOptions.find(option => option.id === toolId);
-  const backend = runtime?.quadriflow_backend;
   const implemented = (id: MeshOperationId) => operations.some(operation => operation.id === id && operation.implemented);
   const available = tool !== undefined && implemented(tool.id);
   const running = runningOperation !== null;
@@ -114,9 +110,6 @@ export function MeshToolInspector({
 
     {tool && <section className="grid gap-4 p-4 text-xs/relaxed" aria-label={tool.title}>
       <p className="text-muted-foreground">{tool.description}</p>
-      {tool.id === 'mesh.retopology' && !available && backend && (
-        <p className="text-muted-foreground">{backend.message}</p>
-      )}
       {tool.id === 'mesh.retopology_lato2' ? runtime && <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={runningOperation === tool.id}
         disabled={!mesh.editable || !available || !idle}
         onRun={parameters => onRun('mesh.retopology_lato2', parameters)}
@@ -202,21 +195,5 @@ export function MeshToolInspector({
         </ActionButton>
       </div>}
     </section>}
-
-    {toolId === 'mesh.retopology' && runtime && <Disclosure className="mx-4 mb-4 border-y py-2 text-xs/relaxed" title="Retopology availability">
-      <div className="my-2 flex flex-wrap items-center justify-between gap-x-2">
-        <span>QuadriFlow backend</span>
-        <div className="flex items-center gap-1 text-muted-foreground">
-          <span>{backend?.status.replaceAll('_', ' ') ?? 'Connect engine'}</span>
-          <HelpTip label="About the QuadriFlow backend">
-            {backend ? <>{backend.message} {backend.next_step}</>
-              : 'Retopology needs an available QuadriFlow backend.'}
-          </HelpTip>
-        </div>
-      </div>
-      {!backend?.available && <Button onClick={onInstallBackend} disabled={!backend?.install_available || installingBackend || !connected}>
-        {installingBackend ? 'Installing…' : backend?.install_available ? 'Install QuadriFlow' : 'Install unavailable'}
-      </Button>}
-    </Disclosure>}
   </>;
 }

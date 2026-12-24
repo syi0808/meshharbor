@@ -259,6 +259,30 @@ impl Store {
         )
     }
 
+    /// Save an edited picture as a new asset that points to its source.
+    pub(crate) fn save_derived_image(
+        &self,
+        source: &Asset,
+        suffix: &str,
+        png: &[u8],
+        metadata: Value,
+        job: Option<AssetJob<'_>>,
+    ) -> CoreResult<Asset> {
+        let name = output_filename(&source.name, suffix, "png")?;
+        let descriptor = inspect_asset(&name, png)?;
+        self.save_asset(
+            (SavedName::Exact(name), png, descriptor),
+            Some(&source.id),
+            // Generation reads this artifact of an image.
+            "source",
+            metadata,
+            SaveExtras {
+                job,
+                ..Default::default()
+            },
+        )
+    }
+
     fn save_asset(
         &self,
         (name, bytes, descriptor): (SavedName<'_>, &[u8], AssetDescriptor),

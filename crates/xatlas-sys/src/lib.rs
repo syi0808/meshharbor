@@ -1,6 +1,10 @@
 //! Narrow safe wrapper around the vendored xatlas + stb CPU UV/texture baker.
 
-use std::{ffi::c_char, ptr};
+use std::{
+    ffi::{c_char, c_void},
+    marker::PhantomData,
+    ptr,
+};
 
 #[derive(Debug, Clone)]
 pub struct AtlasResult {
@@ -109,6 +113,104 @@ unsafe extern "C" {
         error_capacity: usize,
     ) -> i32;
     fn meshharbor_atlas_free(output: *mut RawResult);
+    fn meshharbor_surface_new(
+        positions: *const f32,
+        indices: *const u32,
+        index_count: u32,
+        output: *mut *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn meshharbor_surface_nearest(
+        surface: *const c_void,
+        point: *const f32,
+        normal: *const f32,
+        distance: *mut f32,
+        normal_dot: *mut f32,
+    );
+    fn meshharbor_surface_free(surface: *mut c_void);
+}
+
+/// The search tree that projects textures, for measuring distances to a mesh.
+/// It uses single precision, so scale the mesh to about one unit first. Faces
+/// without an area are left out.
+pub struct SurfaceIndex<'a> {
+    tree: ptr::NonNull<c_void>,
+    mesh: PhantomData<(&'a [[f32; 3]], &'a [u32])>,
+}
+
+// SAFETY: a tree is never changed after it was built, and queries only read it.
+unsafe impl Send for SurfaceIndex<'_> {}
+unsafe impl Sync for SurfaceIndex<'_> {}
+
+impl<'a> SurfaceIndex<'a> {
+    pub fn new(positions: &'a [[f32; 3]], indices: &'a [u32]) -> Result<Self, String> {
+        let index_count = u32::try_from(indices.len()).map_err(|_| "too many indices")?;
+        if !index_count.is_multiple_of(3)
+            || positions.iter().flatten().any(|value| !value.is_finite())
+            || indices
+                .iter()
+                .any(|index| *index as usize >= positions.len())
+        {
+            return Err("the mesh must have finite positions and complete, valid triangles".into());
+        }
+        let mut tree = ptr::null_mut();
+        let mut error: [c_char; 256] = [0; 256];
+        // SAFETY: every index was checked against the positions, and the borrow
+        // in `mesh` keeps both slices alive as long as the tree.
+        let status = unsafe {
+            meshharbor_surface_new(
+                positions.as_ptr().cast(),
+                indices.as_ptr(),
+                index_count,
+                &mut tree,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        match ptr::NonNull::new(tree) {
+            Some(tree) if status == 0 => Ok(Self {
+                tree,
+                mesh: PhantomData,
+            }),
+            _ => Err(message(&error)),
+        }
+    }
+
+    /// The distance from a point to the nearest face, and the cosine of the angle
+    /// between `normal` and the normal of that face.
+    pub fn nearest(&self, point: [f32; 3], normal: [f32; 3]) -> (f32, f32) {
+        let (mut distance, mut cosine) = (f32::INFINITY, 0.0);
+        // SAFETY: the tree is valid until it is dropped, and every pointer covers
+        // what the call reads or writes.
+        unsafe {
+            meshharbor_surface_nearest(
+                self.tree.as_ptr(),
+                point.as_ptr(),
+                normal.as_ptr(),
+                &mut distance,
+                &mut cosine,
+            );
+        }
+        (distance, cosine)
+    }
+}
+
+impl Drop for SurfaceIndex<'_> {
+    fn drop(&mut self) {
+        // SAFETY: created by `meshharbor_surface_new` and released only here.
+        unsafe { meshharbor_surface_free(self.tree.as_ptr()) }
+    }
+}
+
+/// The text that a native call left in its error buffer.
+fn message(buffer: &[c_char]) -> String {
+    let bytes: Vec<u8> = buffer
+        .iter()
+        .map(|byte| *byte as u8)
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// CPU data supplied to xatlas. The references are borrowed for one synchronous bake.
@@ -360,11 +462,7 @@ fn unwrap_and_bake_internal(
         )
     };
     if status != 0 {
-        let message = unsafe {
-            let bytes = std::slice::from_raw_parts(error.as_ptr().cast::<u8>(), error.len());
-            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-            String::from_utf8_lossy(&bytes[..end]).into_owned()
-        };
+        let message = message(&error);
         unsafe { meshharbor_atlas_free(&mut raw) };
         return Err(if message.is_empty() {
             "xatlas CPU baker failed".into()

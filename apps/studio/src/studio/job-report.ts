@@ -144,6 +144,14 @@ const JOB_REPORT_SCHEMAS: Record<string, JobReportSchema> = {
       { key: 'output_bytes', label: 'Output size', formatter: 'bytes' },
     ],
   },
+  'image.matte': {
+    title: 'Background removal',
+    metrics: [
+      { key: 'subject_share', label: 'Share of the image that is left', formatter: 'percent' },
+      { key: 'width', label: 'Width in pixels', formatter: 'count' },
+      { key: 'height', label: 'Height in pixels', formatter: 'count' },
+    ],
+  },
   'mesh.repart': {
     title: 'Separated part',
     metrics: [

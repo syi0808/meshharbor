@@ -1,0 +1,9 @@
+--index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.org/simple
+torch==2.11.0
+numpy
+safetensors
+# tokenizers 1.0 removed methods that trellis_text/tokenizer.py uses.
+tokenizers<1
+trimesh
+fast-simplification

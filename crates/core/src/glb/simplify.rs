@@ -70,28 +70,48 @@ pub fn simplify_glb(
     target_triangles: u64,
     max_error: f32,
 ) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
-    simplify(bytes, target_triangles, max_error, true)
+    let mut glb = GlbFile::parse(bytes)?;
+    let reduction = simplify(&mut glb, target_triangles, max_error, true)?;
+    rewrite_indices(&mut glb, reduction.updates)?;
+    Ok((glb.write()?, reduction.report))
 }
 
-/// Like [`simplify_glb`], but comes as close to the triangle target as the error
-/// tolerance allows instead of failing. Returns `None` if nothing was reduced.
-pub(crate) fn reduce_triangles_glb(
-    bytes: &[u8],
-    target_triangles: u64,
-    max_error: f32,
-) -> Result<Option<(Vec<u8>, SimplificationReport)>, CoreError> {
-    let (output, report) = simplify(bytes, target_triangles, max_error, false)?;
-    Ok((report.triangles_after < report.triangles_before).then_some((output, report)))
+/// New triangles for a model, without a copy of its other data.
+pub(crate) struct TriangleReduction {
+    /// Mesh, primitive and new indices.
+    updates: Vec<(usize, usize, Vec<u32>)>,
+    pub(crate) report: SimplificationReport,
+}
+
+impl TriangleReduction {
+    /// Like [`simplify_glb`], but comes as close to the triangle target as the error
+    /// tolerance allows instead of failing. Returns `None` if nothing was reduced.
+    pub(crate) fn new(
+        bytes: &[u8],
+        target_triangles: u64,
+        max_error: f32,
+    ) -> Result<Option<Self>, CoreError> {
+        let mut glb = GlbFile::parse(bytes)?;
+        let reduction = simplify(&mut glb, target_triangles, max_error, false)?;
+        let report = &reduction.report;
+        Ok((report.triangles_after < report.triangles_before).then_some(reduction))
+    }
+
+    /// `bytes` must be the GLB that the reduction was made from.
+    pub(crate) fn apply(self, bytes: &[u8]) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
+        let mut glb = GlbFile::parse(bytes)?;
+        rewrite_indices(&mut glb, self.updates)?;
+        Ok((glb.write()?, self.report))
+    }
 }
 
 fn simplify(
-    bytes: &[u8],
+    glb: &mut GlbFile,
     mut target_triangles: u64,
     max_error: f32,
     hard_limit: bool,
-) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
+) -> Result<TriangleReduction, CoreError> {
     validate_simplify_options(target_triangles, max_error)?;
-    let mut glb = GlbFile::parse(bytes)?;
     validate_static_glb(&glb.document)?;
     let binary = glb
         .binary
@@ -236,11 +256,9 @@ fn simplify(
         ));
     }
     let optimized_primitives = updates.len() as u64;
-    rewrite_indices(&mut glb, updates)?;
-    let encoded = glb.write()?;
-    Ok((
-        encoded,
-        SimplificationReport {
+    Ok(TriangleReduction {
+        updates,
+        report: SimplificationReport {
             triangles_before: total_triangles,
             triangles_after: actual_triangles,
             target_triangles,
@@ -255,7 +273,7 @@ fn simplify(
             ],
             warnings,
         },
-    ))
+    })
 }
 
 #[derive(Clone, Copy)]

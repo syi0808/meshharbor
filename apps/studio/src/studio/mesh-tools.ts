@@ -151,6 +151,7 @@ export function studioOperationLabel(operation: string): string {
   switch (operation) {
     case 'mesh.simplify': return 'Optimize mesh';
     case 'mesh.repart_views': return 'Render part views';
+    case 'image.matte': return 'Remove background';
     case 'mesh.separate_parts': return 'Connected parts (retired)';
     case 'model.generate':
     case 'image.generate': return 'Generate model';
@@ -161,6 +162,7 @@ export function studioOperationLabel(operation: string): string {
     case 'runtime.pixal3d.cuda_setup': return 'Set up CUDA';
     case 'runtime.pixal3d.cuda_install_models': return 'Download CUDA models';
     case 'runtime.pixal3d.cuda_install_multiview': return 'Install multiview weights';
+    case 'runtime.pixal3d.install_camera': return 'Install camera estimation';
     case 'runtime.pixal3d.convert_naf': return 'Convert NAF checkpoint';
     case 'runtime.models.install': return 'Install model';
     case 'runtime.geosam2.install_backend': return 'Install GeoSAM2 backend';

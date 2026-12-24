@@ -11,19 +11,20 @@ mod browser_login;
 mod cli;
 mod cloud_catalog;
 mod cloud_generation;
+mod compare_api;
 mod data_dir_lock;
 mod engine_client;
 mod huggingface_status;
 mod job_api;
 mod job_scheduler;
 mod library;
+mod matte_api;
 mod mcp;
 mod mesh_api;
 mod model_format;
 mod model_import;
 mod openapi;
 mod output_files;
-#[cfg(feature = "bundled-quadriflow")]
 mod quadriflow_worker;
 mod repart_api;
 mod runtime_api;
@@ -45,16 +46,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) static DATA_DIR_LOCK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "bundled-quadriflow")]
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new(meshharbor_core::QUADRIFLOW_WORKER_ARG))
     {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref()
-            == Some(std::ffi::OsStr::new(
-                meshharbor_core::LINKED_QUADRIFLOW_WORKER_ARG,
-            ))
-        {
-            return quadriflow_worker::run(args);
-        }
+        return quadriflow_worker::run(args);
     }
     run()
 }

@@ -5,8 +5,8 @@ use std::{
 
 use axum::http::HeaderMap;
 use meshharbor_core::{
-    CoreError, Job, JobState, MODEL_GENERATION_OPERATION, MeshOperation, Store,
-    is_generation_operation,
+    CoreError, IMAGE_MATTE_OPERATION, Job, JobState, MODEL_GENERATION_OPERATION, MeshOperation,
+    Store, is_generation_operation,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -99,8 +99,8 @@ impl SubmissionKey {
 }
 
 pub(crate) enum Submission {
-    Started(Job, Option<Permit>),
-    Repeated(Job),
+    Started(Vec<(Job, Option<Permit>)>),
+    Repeated(Vec<Job>),
 }
 
 pub(crate) type Permit = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
@@ -115,7 +115,7 @@ struct Queue {
     closed: bool,
     local: VecDeque<PendingJob>,
     cloud: VecDeque<PendingJob>,
-    submissions: VecDeque<(SubmissionKey, String)>,
+    submissions: VecDeque<(SubmissionKey, Vec<String>)>,
 }
 
 impl Queue {
@@ -232,7 +232,11 @@ impl JobScheduler {
         parameters: &Value,
     ) -> Result<(Job, Option<Permit>), CoreError> {
         // Only server-prepared hosted jobs carry a provider.
-        let work = if !is_generation_operation(operation) {
+        let work = if operation == IMAGE_MATTE_OPERATION {
+            // Needs up to 500 MiB, but only for a second or two. Preparing the
+            // next picture must not wait for a generation of many minutes.
+            Work::SmallEdit
+        } else if !is_generation_operation(operation) {
             Work::Exclusive
         } else if parameters["provider"].is_string() {
             Work::Cloud
@@ -242,23 +246,19 @@ impl JobScheduler {
         self.submit_work(store, operation, asset_id, parameters, work)
     }
 
-    /// Checking the key and creating the job share one lock, so simultaneous
-    /// repeats of a request cannot both create a job.
+    /// Create a job for each set of parameters. Checking the key and creating the
+    /// jobs share one lock, so simultaneous repeats of a request cannot both
+    /// create them.
     pub(crate) fn submit_generation(
         &self,
         store: &Store,
         asset_id: Option<&str>,
-        parameters: &Value,
+        parameters: &[Value],
         submission: Option<SubmissionKey>,
     ) -> Result<Submission, CoreError> {
-        let work = if parameters["provider"].is_string() {
-            Work::Cloud
-        } else {
-            Work::Inference
-        };
         let mut queue = self.queue.lock().expect("job queue mutex poisoned");
         if let Some(submission) = &submission
-            && let Some((earlier, id)) = queue
+            && let Some((earlier, ids)) = queue
                 .submissions
                 .iter()
                 .find(|(earlier, _)| earlier.key == submission.key)
@@ -268,26 +268,40 @@ impl JobScheduler {
                     "This Idempotency-Key was already used for a different request.".into(),
                 ));
             }
-            return store
-                .get_job(id)?
-                .map(Submission::Repeated)
-                .ok_or_else(|| CoreError::NotFound("The original job was not found.".into()));
+            return ids
+                .iter()
+                .map(|id| {
+                    store.get_job(id)?.ok_or_else(|| {
+                        CoreError::NotFound("The original job was not found.".into())
+                    })
+                })
+                .collect::<Result<_, _>>()
+                .map(Submission::Repeated);
         }
-        let (job, permit) = self.submit_locked(
-            &mut queue,
-            store,
-            MODEL_GENERATION_OPERATION,
-            asset_id,
-            parameters,
-            work,
-        )?;
+        let mut jobs = Vec::with_capacity(parameters.len());
+        for parameters in parameters {
+            let work = if parameters["provider"].is_string() {
+                Work::Cloud
+            } else {
+                Work::Inference
+            };
+            jobs.push(self.submit_locked(
+                &mut queue,
+                store,
+                MODEL_GENERATION_OPERATION,
+                asset_id,
+                parameters,
+                work,
+            )?);
+        }
         if let Some(submission) = submission {
             if queue.submissions.len() == REMEMBERED_SUBMISSIONS {
                 queue.submissions.pop_front();
             }
-            queue.submissions.push_back((submission, job.id.clone()));
+            let ids = jobs.iter().map(|(job, _)| job.id.clone()).collect();
+            queue.submissions.push_back((submission, ids));
         }
-        Ok(Submission::Started(job, permit))
+        Ok(Submission::Started(jobs))
     }
 
     fn submit_work(
@@ -558,10 +572,10 @@ mod tests {
                 headers.insert(IDEMPOTENCY_HEADER, key.parse().unwrap());
             }
             let key = SubmissionKey::from_headers(&headers, &prompt)?;
-            scheduler.submit_generation(&store, None, &parameters, key)
+            scheduler.submit_generation(&store, None, std::slice::from_ref(&parameters), key)
         };
         let start = |key, prompt| match submit(key, prompt).unwrap() {
-            Submission::Started(job, _) => job.id,
+            Submission::Started(jobs) => jobs[0].0.id.clone(),
             Submission::Repeated(_) => panic!("expected a new job"),
         };
         let first = std::thread::scope(|scope| {
@@ -572,8 +586,8 @@ mod tests {
             let mut repeated = Vec::new();
             for click in clicks {
                 match click.join().unwrap() {
-                    Submission::Started(job, _) => started.push(job.id),
-                    Submission::Repeated(job) => repeated.push(job.id),
+                    Submission::Started(jobs) => started.push(jobs[0].0.id.clone()),
+                    Submission::Repeated(jobs) => repeated.push(jobs[0].id.clone()),
                 }
             }
             assert_eq!((started.len(), repeated.len()), (1, 7));

@@ -14,6 +14,7 @@ mod ktx2;
 mod mlx;
 mod optimize;
 mod repack;
+mod scene;
 mod simplify;
 mod textures;
 mod webp;
@@ -36,12 +37,11 @@ pub use inspect::{AssetDescriptor, inspect_asset};
 pub(crate) use mlx::compact_mlx_output;
 pub(crate) use optimize::validate_overdraw_threshold;
 pub use optimize::{RenderOptimizationReport, optimize_render_glb};
+pub(crate) use scene::{SceneTriangles, read_scene_triangles};
 pub use simplify::{SimplificationReport, simplify_glb};
-pub(crate) use simplify::{
-    reduce_triangles_glb, validate_simplify_options, validate_triangle_budget,
-};
+pub(crate) use simplify::{TriangleReduction, validate_simplify_options, validate_triangle_budget};
 pub use textures::TextureFormat;
-pub(crate) use textures::{TextureOptions, optimize_textures_glb};
+pub(crate) use textures::{ConvertedTextures, TextureOptions, optimize_textures_glb};
 
 use crate::CoreError;
 use meshharbor_atlas_baker::glb::{GlbFile, array};

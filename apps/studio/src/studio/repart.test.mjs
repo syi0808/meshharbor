@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { moveCrosshair, pixelAt, repartParameters } from './repart.ts';
+import { moveCrosshair, pixelAt, repartParameters, selectionStatus } from './repart.ts';
 
 const views = { size: 1024 };
 
@@ -25,4 +25,14 @@ test('a selection is sent as included and excluded points of one view', () => {
     view: 4,
     clicks: [{ at: [10, 20], include: true }, { at: [30, 40], include: false }, { at: [50, 60], include: true }],
   }), { view: 4, include: [[10, 20], [50, 60]], exclude: [[30, 40]] });
+});
+
+test('the status counts the points and says what the preview is doing', () => {
+  const selection = { view: 0, clicks: [{ at: [10, 20], include: true }] };
+  const idle = { updating: false, problem: null };
+  assert.equal(selectionStatus({ view: 0, clicks: [] }, idle), 'No points yet');
+  assert.equal(selectionStatus(selection, idle), '1 of 16 points');
+  assert.equal(selectionStatus(selection, { updating: true, problem: null }), '1 of 16 points. Updating the preview…');
+  assert.equal(selectionStatus(selection, { updating: false, problem: 'No part was found there.' }),
+    '1 of 16 points. No preview: No part was found there.');
 });

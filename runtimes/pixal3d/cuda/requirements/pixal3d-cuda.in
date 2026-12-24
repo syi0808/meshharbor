@@ -1,0 +1,11 @@
+--index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.org/simple
+torch==2.11.0
+fast-simplification
+numpy
+pillow
+psutil
+safetensors
+scipy
+trimesh
+xatlas

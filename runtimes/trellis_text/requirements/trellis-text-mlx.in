@@ -1,0 +1,7 @@
+# Resolve with MACOSX_DEPLOYMENT_TARGET=15.0, the oldest macOS that MLX 0.33 has wheels for.
+mlx==0.33.0
+numpy
+# tokenizers 1.0 removed methods that trellis_text/tokenizer.py uses.
+tokenizers<1
+trimesh
+fast-simplification

@@ -1,12 +1,6 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, MeshParameters, ModelFormat, ModelVersionPage, Operation, RepartViews, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, BlenderTransfer, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshComparison, MeshOperationId, MeshParameters, ModelFormat, ModelVersionPage, Operation, OptionalPackage, RepartParameters, RepartViews, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 import { forgetApiToken, loadApiToken, saveApiToken } from './api-token.ts';
 import { SubmissionKeys } from './submission-keys.ts';
-
-export interface BlenderTransfer {
-  id: string;
-  stage: 'waiting' | 'importing' | 'succeeded' | 'failed';
-  error: string | null;
-}
 
 export interface AssetPageFilters {
   query?: string;
@@ -136,14 +130,15 @@ export function isJobRetryable(job: Job): boolean {
   if (job.state !== 'failed' && job.state !== 'cancelled') return false;
   if (job.parameters?.provider) return false;
   if (job.operation === 'runtime.models.install') return typeof job.parameters?.backend_id === 'string';
-  if (job.operation === 'runtime.environment.setup' || job.operation === 'runtime.pixal3d.cuda_install_multiview') return true;
+  if (job.operation === 'runtime.environment.setup' || job.operation === 'runtime.pixal3d.cuda_install_multiview'
+    || job.operation === 'runtime.pixal3d.install_camera') return true;
   return Boolean(job.input_asset_id) && (job.operation === 'model.generate' || job.operation === 'mesh.simplify'
-    || job.operation === 'mesh.repart_views' || Object.hasOwn(meshFeatures, job.operation));
+    || job.operation === 'mesh.repart_views' || job.operation === 'image.matte' || Object.hasOwn(meshFeatures, job.operation));
 }
 
 /** An error for the user, without the engine's name for its kind. */
 export function engineProblem(cause: unknown, fallback: string): string {
-  return cause instanceof Error ? cause.message.replace(/^operation unavailable:\s*/i, '') : fallback;
+  return cause instanceof Error ? cause.message.replace(/^(operation unavailable|conflict|invalid request):\s*/i, '') : fallback;
 }
 
 export function isGenerationOperation(operation: string): boolean {
@@ -218,6 +213,11 @@ export function isMissingResponse(cause: unknown): boolean {
 /** The engine requires a token and did not accept the one sent, if any. */
 export function isUnauthorizedResponse(cause: unknown): boolean {
   return cause instanceof ApiResponseError && cause.status === 401;
+}
+
+/** The engine estimates the time from its answer on, which Studio shows for longer. */
+function withExpectedEnd(job: Job): Job {
+  return typeof job.remaining_ms === 'number' ? { ...job, expected_end: Date.now() + job.remaining_ms } : job;
 }
 
 interface EngineHealth {
@@ -379,7 +379,7 @@ export class MeshHarborApi {
     });
   }
 
-  installCatalogModel(backend: RuntimeBackendId, gated: boolean, modelPackage: 'base' | 'multiview' = 'base'): Promise<Job> {
+  installCatalogModel(backend: RuntimeBackendId, gated: boolean, modelPackage: OptionalPackage | 'base' = 'base'): Promise<Job> {
     return this.request(`/api/v1/runtime/${backend}/install`, {
       method: 'POST',
       body: JSON.stringify({ confirmed: true, confirm_gated_access: gated, package: modelPackage }),
@@ -395,10 +395,6 @@ export class MeshHarborApi {
 
   runtimeJobs(backend: RuntimeBackendId, signal: AbortSignal): Promise<Job[]> {
     return this.request(`/api/v1/runtime/${backend}/jobs`, { signal });
-  }
-
-  installQuadriflowBackend(): Promise<{ release_tag: string; executable: string; already_installed: boolean }> {
-    return this.request('/api/v1/runtime/quadriflow/install', { method: 'POST' });
   }
 
   operations(): Promise<Operation[]> {
@@ -436,12 +432,12 @@ export class MeshHarborApi {
     return response.body;
   }
 
-  jobs(limit = 20, options: { includeActive?: boolean; before?: string } = {}): Promise<Job[]> {
+  async jobs(limit = 20, options: { includeActive?: boolean; before?: string } = {}): Promise<Job[]> {
     const boundedLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.trunc(limit))) : 20;
     const params = new URLSearchParams({ limit: String(boundedLimit) });
     if (options.includeActive) params.set('include_active', 'true');
     if (options.before) params.set('before', options.before);
-    return this.request(`/api/v1/jobs?${params}`, { signal: AbortSignal.timeout(15_000) });
+    return (await this.request<Job[]>(`/api/v1/jobs?${params}`, { signal: AbortSignal.timeout(15_000) })).map(withExpectedEnd);
   }
 
   /** The engine converts formats other than GLB, going by the file's extension. */
@@ -532,31 +528,57 @@ export class MeshHarborApi {
     return response.blob();
   }
 
+  /** The pixels of one view that a selection covers: white, and transparent elsewhere. */
+  async previewRepart(assetId: string, parameters: RepartParameters, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.requestResponse(`/api/v1/assets/${encodeURIComponent(assetId)}/repart/preview`, {
+      method: 'POST',
+      body: JSON.stringify(parameters),
+      signal,
+    });
+    return response.blob();
+  }
+
   createRepartViewsJob(assetId: string): Promise<Job> {
     return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/repart-views`, { method: 'POST' });
   }
 
-  async createModelGenerationJob(input: GenerationInput, backendId: string, parameters: GenerationParameters): Promise<Job> {
+  /** Cuts the object out of an image. The job makes a new image. */
+  createMatteJob(assetId: string): Promise<Job> {
+    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/matte`, { method: 'POST', body: '{}' });
+  }
+
+  /** How far the surface of a model is from that of another version. */
+  compareMeshes(assetId: string, referenceAssetId: string, signal?: AbortSignal): Promise<MeshComparison> {
+    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/compare`, {
+      method: 'POST',
+      body: JSON.stringify({ reference_asset_id: referenceAssetId }),
+      signal,
+    });
+  }
+
+  /** Starts one job, or with a count one for each of that many seeds. */
+  async createModelGenerationJobs(input: GenerationInput, backendId: string, parameters: GenerationParameters, count = 1): Promise<Job[]> {
     const body = JSON.stringify({
       input,
       parameters: { ...parameters, backend_id: backendId },
+      ...(count > 1 ? { count } : {}),
     });
     try {
-      const job = await this.request<Job>('/api/v1/generation', {
+      const jobs = await this.request<Job | Job[]>(count > 1 ? '/api/v1/generation/variants' : '/api/v1/generation', {
         method: 'POST',
         headers: { 'Idempotency-Key': this.generationKeys.keyFor(body) },
         body,
       });
       this.generationKeys.accepted(body);
-      return job;
+      return Array.isArray(jobs) ? jobs : [jobs];
     } catch (cause) {
       if (cause instanceof ApiResponseError) this.generationKeys.refused(body);
       throw cause;
     }
   }
 
-  job(jobId: string): Promise<Job> {
-    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(15_000) });
+  async job(jobId: string): Promise<Job> {
+    return withExpectedEnd(await this.request<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(15_000) }));
   }
 
   jobSteps(jobId: string, signal?: AbortSignal): Promise<JobStep[]> {

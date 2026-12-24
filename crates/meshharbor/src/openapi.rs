@@ -9,9 +9,9 @@ use axum::{
     routing::get,
 };
 use meshharbor_core::{
-    Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, MeshOperation,
-    ModelVersionPage, OperationDescriptor, QuadRetopologyOptions, QuadRetopologyPreflight,
-    QuadriFlowBackendStatus, QuadriFlowInstallResult, RepartViews,
+    Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, MatteOptions,
+    MeshComparison, MeshOperation, ModelVersionPage, OperationDescriptor, QuadRetopologyOptions,
+    QuadRetopologyPreflight, RepartViews,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
@@ -188,12 +188,6 @@ fn document() -> Value {
     )
     .body::<actions::InstallBackend>();
     api.get::<Vec<Job>>("/runtime/{backend}/jobs", "List recent runtime jobs");
-    api.get::<QuadriFlowBackendStatus>("/runtime/quadriflow", "Check QuadriFlow availability");
-    api.post::<QuadriFlowInstallResult>(
-        "/runtime/quadriflow/install",
-        "Install the verified QuadriFlow sidecar",
-        200,
-    );
     api.get::<meshharbor_core::LibraryStatus>(
         "/library",
         "Get stored file usage and page through Trash",
@@ -256,6 +250,12 @@ fn document() -> Value {
         200,
     )
     .body::<QuadRetopologyOptions>();
+    api.post::<MeshComparison>(
+        "/assets/{asset_id}/compare",
+        "Measure how far a model is from a reference model",
+        200,
+    )
+    .body::<actions::CompareMeshes>();
     api.get::<RepartViews>(
         "/assets/{asset_id}/repart-views",
         "Check whether the views for selecting a part are rendered",
@@ -272,6 +272,20 @@ fn document() -> Value {
         200,
         binary_content(&["image/webp"]),
     );
+    api.add(
+        "post",
+        "/assets/{asset_id}/repart/preview",
+        "Show the pixels of a view that clicks select, in white on a transparent picture",
+        200,
+        binary_content(&["image/png"]),
+    )
+    .body::<actions::RepartMesh>();
+    api.post::<Job>(
+        "/assets/{asset_id}/matte",
+        "Queue the removal of an image's background",
+        202,
+    )
+    .body::<MatteOptions>();
     api.get::<ModelVersionPage>("/models/{model_id}/versions", "Page through model versions")
         .query::<library::ModelVersionsQuery>();
     api.json::<Asset>(
@@ -305,13 +319,16 @@ fn document() -> Value {
         "input": {"kind": "image", "asset_id": "asset_example"},
         "parameters": {"backend_id": "auto"}
     });
-    generation["parameters"] = json!([{
-        "name": "Idempotency-Key",
-        "in": "header",
-        "required": false,
-        "description": "Repeating a request with the same key and body returns the first job instead of starting another. Reusing a key for a different body returns 409.",
-        "schema": {"type": "string", "minLength": 1, "maxLength": 128}
-    }]);
+    generation["parameters"] = idempotency_key();
+    let variants = api
+        .post::<Vec<Job>>(
+            "/generation/variants",
+            "Generate several models from one input with different seeds",
+            202,
+        )
+        .body::<actions::GenerateVariants>()
+        .operation;
+    variants["parameters"] = idempotency_key();
     api.get::<Vec<String>>("/generation/queue", "List IDs in the generation queue");
     api.post::<Vec<String>>(
         "/generation/queue",
@@ -447,7 +464,10 @@ impl ApiDocument {
             })
             .collect();
         let tag = match path.split('/').nth(1).unwrap_or_default() {
-            "assets" if path.split('/').count() == 4 => "Mesh editing",
+            "assets" if path.ends_with("/matte") => "Assets and models",
+            "assets" if path.split('/').count() >= 4 && !path.ends_with("/{view}") => {
+                "Mesh editing"
+            }
             "runtime" => "Runtime",
             "connections" => "Connections",
             "generation" => "Generation",
@@ -570,6 +590,16 @@ fn binary_content(media_types: &[&str]) -> Value {
             .map(|media_type| ((*media_type).into(), json!({})))
             .collect(),
     )
+}
+
+fn idempotency_key() -> Value {
+    json!([{
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Repeating a request with the same key and body returns the first job instead of starting another. Reusing a key for a different body returns 409.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 128}
+    }])
 }
 
 #[cfg(test)]
@@ -749,6 +779,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Studio's types are generated from this file, see its README.
+    #[test]
+    fn studio_has_the_current_document() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/studio/openapi.json");
+        let current = format!("{:#}\n", document());
+        if std::env::var_os("UPDATE_OPENAPI").is_some() {
+            std::fs::write(&path, &current).unwrap();
+        }
+        let saved = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            saved == current,
+            "The API changed. Run `UPDATE_OPENAPI=1 cargo test -p meshharbor openapi`, then `pnpm api-types` in apps/studio."
+        );
     }
 
     fn assert_references_resolve(node: &Value, spec: &Value) {

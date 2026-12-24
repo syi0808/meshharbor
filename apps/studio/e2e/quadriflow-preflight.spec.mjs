@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { quadriflowCube } from './quadriflow-fixture.mjs';
 import { test } from './studio-fixture.mjs';
 
@@ -28,7 +29,6 @@ test('Studio automatically preflights the open retopology tool without queuing a
   expect(await automatic.json()).toMatchObject({ requested_quads: null, input_triangles: 12 });
   await expect(tools).toContainText('the quad OBJ is geometry-only');
   await expect(tools.getByRole('status')).toHaveText('Geometry-only input passed');
-  await expect(tools.getByText('This build does not include an approved QuadriFlow release artifact.')).toBeVisible();
   await expect(tools.getByRole('button', { name: 'Check retopology input' })).toHaveCount(0);
   const customTarget = tools.getByRole('checkbox', { name: 'Set target quads' });
   const target = tools.getByRole('spinbutton', { name: 'Target quads' });
@@ -63,6 +63,26 @@ test('Studio automatically preflights the open retopology tool without queuing a
   expect(requests).toEqual([{}, { target_quads: 10000 }, { target_quads: 12 }, { target_quads: 12 }, {}]);
   await page.getByRole('button', { name: 'Jobs', exact: true }).click();
   await expect(page.getByText('No finished jobs yet.')).toBeVisible();
+});
+
+test('Retopology saves the preview and the quad OBJ of a textured model', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
+  await importCube(page, 'textured.glb', { textured: true });
+  await page.getByRole('button', { name: 'Retopology', exact: true }).click();
+  const tools = page.getByRole('complementary', { name: 'Quad retopology (experimental)' });
+  await tools.getByRole('checkbox', { name: 'Set target quads' }).check();
+  await tools.getByRole('spinbutton', { name: 'Target quads' }).fill('384');
+  await tools.getByRole('button', { name: 'Run Quad retopology (experimental)', exact: true }).click();
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  // A debug build needs a few seconds to project the textures.
+  await expect(selected.getByTitle('textured-quad-retopologized.glb', { exact: true })).toBeVisible({ timeout: 60_000 });
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Quad OBJ', exact: true }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('textured-quad-retopologized-quads.obj');
+  expect(await readFile(await download.path(), 'utf8')).toMatch(/^f \d+ \d+ \d+ \d+$/m);
 });
 
 test('Retopology can clean a duplicate face and recheck the derived mesh without leaving the panel', async ({ page, studioOrigin }) => {

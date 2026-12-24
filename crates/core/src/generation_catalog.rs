@@ -5,9 +5,10 @@ use serde_json::Value;
 
 use crate::{
     CoreError, CoreResult, GenerationInput, GenerationInputMode, GenerationOptions,
-    external_generation, generation_tuning,
+    backend::{Accelerator, BACKENDS, Backend, Family},
+    generation_tuning,
     generation_views::{GenerationViewMode, MAX_CUSTOM_VIEWS},
-    lato2::{self, DEFAULT_TARGET_VERTICES, MAX_TARGET_VERTICES, MIN_TARGET_VERTICES},
+    lato2::{DEFAULT_TARGET_VERTICES, MAX_TARGET_VERTICES, MIN_TARGET_VERTICES},
 };
 
 #[derive(Clone, Copy, Serialize)]
@@ -142,6 +143,8 @@ const LATO2_PARAMETERS: &[Parameter] = &[
 #[derive(Serialize)]
 pub(crate) struct GenerationProfile {
     pub id: &'static str,
+    #[serde(skip)]
+    pub(crate) backend: &'static Backend,
     label: &'static str,
     parameters: Vec<Value>,
     #[serde(skip)]
@@ -151,77 +154,44 @@ pub(crate) struct GenerationProfile {
     max_views: usize,
 }
 
-static PROFILES: LazyLock<Vec<GenerationProfile>> = LazyLock::new(|| {
-    use GenerationViewMode::{Custom, Four, Single, Six};
-    [
-        ("pixal3d-mlx", "Apple MLX", &[Single][..], 1),
-        (
-            "pixal3d-cuda",
-            "NVIDIA CUDA",
-            &[Single, Four, Six, Custom][..],
-            MAX_CUSTOM_VIEWS,
-        ),
-    ]
-    .into_iter()
-    .map(|(id, label, views, max_views)| {
-        profile(
-            id,
-            label,
-            views,
-            max_views,
-            true,
-            &[GenerationInputMode::Image],
-        )
-    })
-    .chain(external_generation::PROFILES.iter().map(|backend| {
-        let (view_modes, max_views, input_modes) = match backend.input_mode {
-            GenerationInputMode::Image => (&[Single][..], 1, &[GenerationInputMode::Image][..]),
-            GenerationInputMode::Text => (&[][..], 0, &[GenerationInputMode::Text][..]),
-        };
-        profile(
-            backend.id,
-            backend.accelerator,
-            view_modes,
-            max_views,
-            backend.textured,
-            input_modes,
-        )
-    }))
-    .collect()
-});
+static PROFILES: LazyLock<Vec<GenerationProfile>> =
+    LazyLock::new(|| BACKENDS.iter().filter_map(profile).collect());
 
-fn profile(
-    id: &'static str,
-    label: &'static str,
-    view_modes: &'static [GenerationViewMode],
-    max_views: usize,
-    textured: bool,
-    input_modes: &'static [GenerationInputMode],
-) -> GenerationProfile {
-    let core_parameters = if lato2::is_backend(id) {
-        LATO2_PARAMETERS
-    } else if matches!(id, "pixal3d-mlx" | "pixal3d-cuda") {
-        PIXAL_PARAMETERS
-    } else if textured {
-        TEXTURED_PARAMETERS
-    } else if !input_modes.contains(&GenerationInputMode::Image) {
-        TEXT_GEOMETRY_PARAMETERS
-    } else {
-        GEOMETRY_PARAMETERS
+fn profile(backend: &'static Backend) -> Option<GenerationProfile> {
+    use GenerationViewMode::{Custom, Four, Single, Six};
+    let core_parameters = match backend.family {
+        Family::Pixal3d => PIXAL_PARAMETERS,
+        Family::Trellis2 => TEXTURED_PARAMETERS,
+        Family::TripoSg => GEOMETRY_PARAMETERS,
+        Family::Lato2 => LATO2_PARAMETERS,
+        Family::TrellisText => TEXT_GEOMETRY_PARAMETERS,
+        Family::GeoSam2 => return None,
     };
-    GenerationProfile {
-        id,
-        label,
+    let (input_modes, view_modes, max_views): (_, &[_], _) = match backend.family.input_mode()? {
+        GenerationInputMode::Text => (&[GenerationInputMode::Text], &[], 0),
+        GenerationInputMode::Image => match (backend.family, backend.accelerator) {
+            (Family::Pixal3d, Accelerator::Cuda) => (
+                &[GenerationInputMode::Image],
+                &[Single, Four, Six, Custom],
+                MAX_CUSTOM_VIEWS,
+            ),
+            _ => (&[GenerationInputMode::Image], &[Single], 1),
+        },
+    };
+    Some(GenerationProfile {
+        id: backend.id,
+        backend,
+        label: backend.accelerator.label(),
         parameters: core_parameters
             .iter()
             .map(|parameter| serde_json::to_value(parameter).expect("bundled parameter"))
-            .chain(generation_tuning::definitions(id))
+            .chain(generation_tuning::definitions(backend.id))
             .collect(),
         core_parameters,
         input_modes,
         view_modes,
         max_views,
-    }
+    })
 }
 
 impl GenerationProfile {
@@ -268,6 +238,24 @@ impl GenerationOptions {
         self.validated_profile().map(|_| ())
     }
 
+    /// The settings without those that the chosen backend ignores.
+    pub fn used_parameters(&self, input: &GenerationInput) -> CoreResult<Value> {
+        let profile = self.validate_input(input)?;
+        let mut parameters = serde_json::to_value(self)?;
+        if let Some(parameters) = parameters.as_object_mut() {
+            for (name, used) in [
+                ("target_faces", profile.has_face_target()),
+                ("resolution", profile.has_resolution()),
+                ("texture_size", profile.has_textures()),
+            ] {
+                if !used {
+                    parameters.remove(name);
+                }
+            }
+        }
+        Ok(parameters)
+    }
+
     pub(crate) fn validate_input(
         &self,
         input: &GenerationInput,
@@ -279,11 +267,8 @@ impl GenerationOptions {
             ));
         }
         let profile = if self.backend_id == "auto" && input.mode() == GenerationInputMode::Text {
-            self.validate_for_backend(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                external_generation::TRELLIS_TEXT_MLX_ID
-            } else {
-                external_generation::TRELLIS_TEXT_CUDA_ID
-            })?
+            let backend = Backend::of(Family::TrellisText, Accelerator::default_for_host());
+            self.validate_for_backend(backend.id)?
         } else {
             self.validated_profile()?
         };
@@ -304,12 +289,10 @@ impl GenerationOptions {
     }
 
     pub(crate) fn validated_profile(&self) -> CoreResult<&'static GenerationProfile> {
-        let backend_id = if self.backend_id != "auto" {
-            &self.backend_id
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            "pixal3d-cuda"
+        let backend_id = if self.backend_id == "auto" {
+            Backend::of(Family::Pixal3d, Accelerator::default_for_host()).id
         } else {
-            "pixal3d-mlx"
+            &self.backend_id
         };
         self.validate_for_backend(backend_id)
     }
@@ -336,7 +319,7 @@ impl GenerationOptions {
                 "{backend_id} does not support target_faces; use target_vertices."
             )));
         }
-        if !lato2::is_backend(backend_id) && self.target_vertices.is_some() {
+        if profile.backend.family != Family::Lato2 && self.target_vertices.is_some() {
             return Err(CoreError::InvalidInput(format!(
                 "{backend_id} does not support target_vertices."
             )));
@@ -403,11 +386,7 @@ mod tests {
             prompt: "a ceramic cup".into(),
         };
         for profile in PROFILES.iter() {
-            let text_only = matches!(
-                profile.id,
-                external_generation::TRELLIS_TEXT_CUDA_ID
-                    | external_generation::TRELLIS_TEXT_MLX_ID
-            );
+            let text_only = profile.backend.family == Family::TrellisText;
             assert_eq!(
                 serde_json::to_value(profile).unwrap()["input_modes"],
                 if text_only {
@@ -439,11 +418,7 @@ mod tests {
         let auto = GenerationOptions::default();
         assert_eq!(
             auto.validate_input(&text).unwrap().id,
-            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                external_generation::TRELLIS_TEXT_MLX_ID
-            } else {
-                external_generation::TRELLIS_TEXT_CUDA_ID
-            }
+            Backend::of(Family::TrellisText, Accelerator::default_for_host()).id
         );
         assert!(
             auto.validate_input(&image)
@@ -468,6 +443,12 @@ mod tests {
         options.validate_for_backend("pixal3d-mlx").unwrap();
         options.tuning.insert("fov_degrees".into(), json!(150));
         options.validate_for_backend("pixal3d-cuda").unwrap();
+        // A camera is either given or estimated.
+        options.tuning.insert("camera_mode".into(), json!("auto"));
+        assert!(options.validate_for_backend("pixal3d-cuda").is_err());
+        options.tuning.remove("fov_degrees");
+        options.validate_for_backend("pixal3d-cuda").unwrap();
+        options.tuning.remove("camera_mode");
         options.tuning.insert("memory_budget_gb".into(), json!(2.4));
         assert!(options.validate_for_backend("pixal3d-mlx").is_err());
         options
@@ -483,7 +464,7 @@ mod tests {
         let input = GenerationInput::Image {
             asset_id: "asset_reference".into(),
         };
-        for backend_id in lato2::BACKENDS {
+        for backend_id in ["lato2-mlx", "lato2-cuda"] {
             let options = GenerationOptions {
                 backend_id: backend_id.into(),
                 target_vertices: Some(1200),
@@ -494,6 +475,11 @@ mod tests {
             assert!(!profile.has_face_target());
             assert!(!profile.has_textures());
             assert!(!profile.has_resolution());
+            let saved = options.used_parameters(&input).unwrap();
+            assert_eq!(saved["target_vertices"], 1200);
+            for ignored in ["target_faces", "texture_size", "resolution"] {
+                assert!(saved.get(ignored).is_none(), "{ignored}");
+            }
             for unsupported in [
                 GenerationOptions {
                     target_vertices: Some(199),

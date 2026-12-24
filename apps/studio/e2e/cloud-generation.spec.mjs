@@ -31,7 +31,7 @@ test('connected cloud models are selectable without a local model environment', 
     models = runtime.cloud_models.map(model => ({ ...model, connected: connectedProviders.has(model.provider) }));
     return route.fulfill({ response, json: {
       ...runtime,
-      environment: { ready: false, python_versions: [] },
+      environment: { ...runtime.environment, ready: false },
       model_catalog: [],
       model_backends: [],
       cloud_models: models,

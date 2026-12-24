@@ -29,16 +29,16 @@ For changes to rendering, the Studio/API boundary, or packaging, see the [browse
 - Keep the change focused. Explain the problem, the behavior change, and the checks you ran.
 - Add focused tests and update user-facing docs when behavior changes. Use synthetic fixtures or samples that can be redistributed, with attribution where required.
 - If a Studio change affects the bundle, commit both the source and the regenerated `apps/studio/dist` files, including removed and added hashed assets. CI rebuilds the bundle and checks it against Git.
-- Keep credentials, local data directories, private logs, model weights, and confidential assets out of commits and attachments.
+- Keep credentials, local data directories, private logs, model weights, and confidential assets out of commits and attachments. The one exception for model weights is the reviewed [`crates/core/models/u2netp/u2netp.onnx`](crates/core/models/u2netp/README.md) (4.6 MB, Apache-2.0), which background removal embeds in the program. Do not add or replace a model file without a new review of its license, source, and checksum.
 - Keep generation backends within the official runtime's model, input, inference, and output scope. Document and test any platform-specific replacements against the official reference; do not claim parity for unverified behavior. Expose MeshHarbor-specific mesh edits as separate operations rather than silently adding them to generation.
-- For a new dependency or vendored file, record its source, revision, and license, and update the relevant [notice](THIRD-PARTY-NOTICES.md). Do not modify pinned Pixal3D snapshots without updating the [bundle and provenance records](docs/source-provenance.md#runtime-bundle-build-allowlist).
+- For a new dependency or vendored file, record its source, revision, and license, and update the relevant [notice](THIRD-PARTY-NOTICES.md). For copied code in a [model runtime](docs/model-runtimes.md#work-on-a-runtime), keep the origin and changes in its README current.
 - Submit only material you are authorized to contribute. New first-party contributions are licensed under the [Elastic License 2.0](LICENSE); third-party material retains its own terms.
 
 ## Share a benchmark
 
 Include the MeshHarbor revision, OS, CPU, GPU/VRAM and system RAM, backend/settings, a shareable input or its provenance, cold and warm timings, peak RAM/VRAM if measured, and an observation about output quality. Distinguish a setup or preflight pass from a completed generation. Sanitize logs and screenshots before attaching them.
 
-The PR lint job uses Rust 1.100.1 and `cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings`. Use the same feature selection for the optional remesher tests. `--all-features` also links the native solver; use the manual **Experimental retopology worker** workflow or supply the [pinned sources and headers](docs/retopology-candidate.md#linked-development-build) locally.
+The PR lint job uses Rust 1.100.1 and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 
 ### Optional material round-trip check
 

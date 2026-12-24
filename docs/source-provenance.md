@@ -4,19 +4,23 @@
 
 `crates/core` and `crates/meshharbor` are the Rust implementation created for this project and are currently distributed under the [Elastic License 2.0](../LICENSE). GLB simplification uses `meshopt` 0.7.0, pinned in `Cargo.lock`, and the upstream meshoptimizer library. Third-party code and assets retain [their own terms](../THIRD-PARTY-NOTICES.md).
 
-## Pixal3D backend snapshots
+## Model runtimes
 
-The full source trees of `syi0808/pixal3d-cuda` and `syi0808/pixal3d-mlx` are kept in `runtimes/pixal3d/{cuda,mlx}/upstream/` at pinned revisions. Each retained file is byte-checked against its Git blob SHA. The JSON inventory [`pixal3d-source-inventory.json`](pixal3d-source-inventory.json) records both pinned trees, all copied file hashes, and every omission. The complete upstream MIT license files remain alongside each tree. Since upstream READMEs credit multiple other projects and some portions are based on third-party work, their exact license notices are preserved separately in [`../runtimes/pixal3d/THIRD-PARTY-NOTICES.md`](../runtimes/pixal3d/THIRD-PARTY-NOTICES.md) and `../runtimes/pixal3d/THIRD-PARTY-LICENSES/`. This source preservation is not a blanket commercial-use or project-license determination.
+The runtimes in [`runtimes/`](../runtimes) began as copies of other projects and are maintained here since. Nothing is fetched from those projects. The README of each runtime names the repositories and revisions it was copied from, their licenses, and what was changed; the license texts are in its `licenses/` directory.
 
-The omitted files are limited to generated test/witness records and binary images/3D assets for which individual rights/provenance were not established. The source code, tests, lockfiles, scripts, documentation, notebooks, deployment source, and nested workflow source are preserved. No model weights, managed Python environments, compiled runtime dependencies, generated user assets, or credentials are checked in. MeshHarbor preserves both upstream trees byte-identically. The first-party MLX and CUDA managers materialize private copies under app data without modifying the repository snapshots. The opt-in CUDA manager installs isolated dependencies and invokes the pinned local Python CLI on Linux x86_64/NVIDIA; it does not activate the nested deployment or CI workflows. Optional CGAL source is not built or linked.
+| Runtime | Main origin |
+| --- | --- |
+| [Pixal3D MLX](../runtimes/pixal3d/mlx/README.md#origin) | `syi0808/pixal3d-mlx`, `lyonsno/moge-mlx` |
+| [Pixal3D CUDA](../runtimes/pixal3d/cuda/README.md#origin) | `syi0808/pixal3d-cuda`, `microsoft/MoGe` |
+| [TRELLIS.2](../runtimes/trellis2/README.md) | `microsoft/TRELLIS.2` and its MLX and Metal ports |
+| [TripoSG](../runtimes/triposg/README.md) | `VAST-AI-Research/TripoSG`, `cavi-ai/mlx-agent` |
+| [TRELLIS Text](../runtimes/trellis_text/README.md#origin) | `microsoft/TRELLIS`, `amirhossein-razlighi/mlx_diffuser` |
+| [LATO.2](../runtimes/lato2/README.md) | `LoHhhha/LATO.2` |
+| [GeoSAM2](../runtimes/geosam2/README.md) | `VAST-AI-Research/GeoSAM2`, `eisneim/sam2.1_mlx` |
 
-## Runtime bundle build allowlist
+Up to commit `5937907` the two Pixal3D repositories were kept as unmodified snapshots with an inventory of every file, `docs/pixal3d-source-inventory.json`. Git history has both, for comparing a file with its origin. The only difference is in `docs/runtime-optimization.md` of the MLX snapshot, where two paths on the author's computer were replaced later.
 
-`crates/core/runtime_bundle_manifest.json` names the exact 209 regular files intended for embedding from the CUDA and MLX `upstream/` and `managed/` source directories. Each entry pins both size and SHA-256; the manifest bytes are themselves pinned by a separate SHA-256 constant and expected entry count in `crates/core/build.rs`. The build scans those directories recursively and fails on any other non-`.pyc` file outside ignored `__pycache__/` directories, including ignored or untracked files such as a local `.env`. It verifies every listed source before staging any bytes, then `include_bytes!` reads only the verified copies under Cargo's `OUT_DIR`, not mutable checkout paths. `__pycache__` directories and `.pyc` files remain deliberately excluded. This root `.gitattributes` disables Git line-ending conversion for the manifest and all four scanned source trees so the pinned bytes stay identical on Windows and Unix. A unit test compares the compiled CUDA/MLX asset lists and every embedded byte hash against the manifest. To intentionally change the bundle, review the source and license/provenance, update the manifest, and update its pinned digest and file count together in `build.rs`. This is an embedding boundary for these runtime directories, not a repository-wide secret scanner.
-
-## External generation runtimes
-
-TRELLIS.2 and TripoSG use operator-provisioned source checkouts and weights. Only the first-party adapter is embedded; the Pixal3D snapshot inventory and bundle allowlist are unchanged. The [external runtime guide](external-generation-runtimes.md) records compatible source and checkpoint revisions, the distinct component terms, and what activation does and does not verify.
+The copies leave out sample images and 3D models, whose rights were not clear, generated records, and code that MeshHarbor does not run. No model weights are in these directories.
 
 ## Atlas UV integration
 
@@ -24,3 +28,6 @@ Reviewed `syi0808/glb-mesh-refiner` at `35383ddab8bbe491b98264b42892c42684c7d514
 
 The integrated atlas operation is intentionally separate from simplification. It currently accepts one static primitive/material with embedded PNG base-color and metallic/roughness textures and rebakes those existing maps from the mesh's prior UVs. It does not project from a high-poly source or handle arbitrary material maps. The current synthetic tests are not a broad visual-quality or real-asset acceptance suite; see [`architecture.md`](architecture.md) and [`licensing-status.md`](licensing-status.md) for limits and dependency status.
 
+## QuadriFlow solver
+
+`crates/quadriflow-sys/vendor` holds the solver source of `hjwdzh/QuadriFlow` at `810b7a0967c35b0dc85b4464e3835e26a756c967` with its LEMON and pcg32 headers, and 266 headers of Eigen 5.0.1. The header set is the union of what the compiler reads for x86_64 and arm64 on Linux, macOS, and Windows. `src/boykov_max_flow.hpp` is a port of the maximum flow algorithm of Boost.Graph 1.92.0, which replaces the Boost headers. The crate's [notices](../crates/quadriflow-sys/THIRD_PARTY_NOTICES.md) have the revisions, checksums, licenses, and every change to an upstream file.

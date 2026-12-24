@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=70.1", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cumesh"
+version = "0.0.1"
+description = "GPU mesh simplification and chart clustering"
+requires-python = ">=3.13"
+license = { file = "LICENSE" }
+dependencies = ["torch"]

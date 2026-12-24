@@ -1,10 +1,11 @@
-//! Renders and serves the views in which a part is selected for Repart. The
-//! separation itself is a mesh operation like the others, in `mesh_api`.
+//! Renders and serves the views in which a part is selected for Repart, and shows
+//! what clicks select. The separation itself is a mesh operation like the others,
+//! in `mesh_api`.
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderValue, StatusCode, header},
     middleware,
     response::IntoResponse,
@@ -15,6 +16,7 @@ use serde_json::json;
 use tokio::task;
 
 use crate::{
+    actions::RepartMesh,
     job_api::finish_job,
     job_scheduler::JobScheduler,
     runtime_api::acquire_generation_runtime_lock,
@@ -31,6 +33,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/v1/assets/{asset_id}/repart-views/{view}",
             get(view_image),
+        )
+        .route(
+            "/api/v1/assets/{asset_id}/repart/preview",
+            post(preview)
+                .route_layer(middleware::from_fn(wait_for_runtime))
+                .layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -54,6 +62,27 @@ async fn view_image(
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         bytes,
+    ))
+}
+
+/// Previews are no jobs: they save nothing, and a newer click replaces them.
+async fn preview(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+    Json(selection): Json<RepartMesh>,
+) -> Result<impl IntoResponse, ApiError> {
+    let parameters = serde_json::to_value(selection).map_err(CoreError::from)?;
+    let mask = blocking(move || {
+        let _runtime_lock = acquire_generation_runtime_lock(state.core.store().root())?;
+        state.core.preview_repart(&asset_id, parameters)
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        mask,
     ))
 }
 

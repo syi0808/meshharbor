@@ -6,7 +6,7 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use meshharbor_core::{CoreError, HuggingFaceBrowserTool, Pixal3dProfile};
+use meshharbor_core::{Accelerator, CoreError, HuggingFaceBrowserTool};
 use serde::Serialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -62,7 +62,7 @@ pub(crate) async fn start(
     Extension(statuses): Extension<HuggingFaceStatuses>,
     Path(scope): Path<AccountScope>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let profile = Pixal3dProfile::from(scope);
+    let account = Accelerator::from(scope);
     let backend = scope.segment().to_owned();
     let response = |view| {
         (
@@ -101,7 +101,7 @@ pub(crate) async fn start(
         let phase = tokio::select! {
             biased;
             _ = cancellation.changed() => LoginPhase::Cancelled,
-            result = run_login(root, profile, &sessions, id, statuses) => match result {
+            result = run_login(root, account, &sessions, id, statuses) => match result {
                 Ok(phase) => phase,
                 Err(error) => LoginPhase::Failed { message: public_message(error) },
             }
@@ -166,7 +166,7 @@ impl BrowserLoginSessions {
 
 async fn run_login(
     root: PathBuf,
-    profile: Pixal3dProfile,
+    account: Accelerator,
     sessions: &BrowserLoginSessions,
     id: Uuid,
     statuses: HuggingFaceStatuses,
@@ -177,7 +177,7 @@ async fn run_login(
         // take half an hour, but let generation run. The credentials are staged
         // privately and renamed into place; offline inference never reads them.
         let runtime_lock = acquire_generation_runtime_lock(&root)?;
-        let tool = HuggingFaceBrowserTool::new(profile, &root)?;
+        let tool = HuggingFaceBrowserTool::new(account, &root)?;
         Ok::<_, CoreError>((runtime_lock, tool))
     })
     .await
@@ -216,7 +216,7 @@ async fn run_login(
         Ok(_) => return Err(login_error()),
     }
     tool.commit(credentials)?;
-    statuses.signed_in(&status_root, profile);
+    statuses.signed_in(&status_root, account);
     Ok(LoginPhase::SignedIn)
 }
 

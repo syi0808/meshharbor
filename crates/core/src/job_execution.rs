@@ -88,6 +88,15 @@ impl<'a> JobExecution<'a> {
         Ok(())
     }
 
+    /// Report the steps that are done within the current stage.
+    pub(crate) fn progress(self, done: u32, total: u32) -> CoreResult<()> {
+        self.checkpoint()?;
+        if let Some((store, id)) = self.0 {
+            store.update_running_job_progress(id, done, total)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn note(self, message: &str) -> CoreResult<()> {
         eprintln!("{message}");
         if let Some((store, id)) = self.0 {
@@ -211,11 +220,7 @@ impl<'a> JobExecution<'a> {
         observe: OutputObserver<'_>,
     ) -> CoreResult<Option<CommandOutput>> {
         self.checkpoint()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+        lead_group(command);
         if input.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -341,6 +346,17 @@ fn has_exited(child: &mut Child) -> io::Result<bool> {
     Ok(child.try_wait()?.is_some())
 }
 
+/// Start the command as the leader of its own process group.
+pub(crate) fn lead_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
 /// Kill the process group the child leads. Returns `false` if it leads none.
 fn kill_group(child: &Child) -> bool {
     #[cfg(unix)]
@@ -356,7 +372,8 @@ fn kill_group(child: &Child) -> bool {
     }
 }
 
-fn stop_child(child: &mut Child) -> CoreResult<()> {
+/// End the child and whatever else is in the process group it leads.
+pub(crate) fn stop_child(child: &mut Child) -> CoreResult<()> {
     if !kill_group(child) {
         let _ = child.kill();
     }

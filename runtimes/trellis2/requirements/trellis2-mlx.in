@@ -1,0 +1,13 @@
+# The minimum macOS is 15.0, the oldest one that MLX 0.33 has packages for.
+# Resolve with MACOSX_DEPLOYMENT_TARGET=15.0.
+fast-simplification
+mlx==0.33.0
+# trimesh needs networkx and scipy to repair meshes.
+networkx
+numpy
+opencv-python-headless
+pillow
+scipy
+torch==2.15.0
+trimesh
+xatlas

@@ -1,5 +1,3 @@
-#![cfg(feature = "native")]
-
 unsafe extern "C" {
     /// Runs the solver once in a disposable worker process and writes `output.obj` in its cwd.
     /// A target of zero lets QuadriFlow choose the density automatically.

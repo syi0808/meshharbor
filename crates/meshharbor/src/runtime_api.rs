@@ -8,7 +8,7 @@ use axum::{
     response::IntoResponse,
 };
 use meshharbor_core::{
-    CoreError, MODEL_GENERATION_OPERATION, OperationCore, Pixal3dProfile, RuntimeJobKind,
+    Accelerator, CoreError, MODEL_GENERATION_OPERATION, OperationCore, RuntimeJobKind,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use tokio::task;
 
 use crate::{
     actions, cloud_generation, data_dir_lock,
-    huggingface_status::{self, HuggingFaceStatuses},
+    huggingface_status::HuggingFaceStatuses,
     job_api::start_runtime_job,
     job_scheduler::JobScheduler,
     server::{ApiError, AppState, RuntimeDiscovery, blocking},
@@ -78,28 +78,6 @@ pub(crate) async fn api_retopology_preflight(
     ))
 }
 
-pub(crate) async fn api_quadriflow_backend_status(
-    State(state): State<AppState>,
-) -> Result<Json<meshharbor_core::QuadriFlowBackendStatus>, ApiError> {
-    Ok(Json(
-        blocking(move || Ok(state.core.quadriflow_backend_status())).await?,
-    ))
-}
-
-pub(crate) async fn api_install_quadriflow_backend(
-    State(state): State<AppState>,
-) -> Result<Json<meshharbor_core::QuadriFlowInstallResult>, ApiError> {
-    let core = state.core;
-    let installed = task::spawn_blocking(move || core.install_quadriflow_backend())
-        .await
-        .map_err(|error| {
-            ApiError(CoreError::OperationUnavailable(format!(
-                "QuadriFlow installer worker failed: {error}"
-            )))
-        })??;
-    Ok(Json(installed))
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HuggingFaceConnectionRequest {
@@ -128,7 +106,7 @@ pub(crate) async fn api_check_huggingface_connection(
 async fn check_huggingface_connection(
     state: AppState,
     statuses: HuggingFaceStatuses,
-    profile: Pixal3dProfile,
+    account: Accelerator,
     token: Option<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let access = task::spawn_blocking(move || {
@@ -138,14 +116,14 @@ async fn check_huggingface_connection(
         } else {
             acquire_generation_runtime_lock(root)?
         };
-        let result = huggingface_status::check_connection(root, profile, token.as_deref());
+        let result = account.huggingface_connection(root, token.as_deref());
         if token.is_none()
             || matches!(
                 result,
                 Ok(meshharbor_core::HuggingFaceConnection::Connected)
             )
         {
-            statuses.record_account(root, profile, result.as_ref().ok());
+            statuses.record_account(root, account, result.as_ref().ok());
         }
         result
     })
@@ -161,12 +139,12 @@ pub(crate) async fn api_model_access(
     Extension(statuses): Extension<HuggingFaceStatuses>,
     Path(scope): Path<actions::AccountScope>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let profile = Pixal3dProfile::from(scope);
+    let account = Accelerator::from(scope);
     let access = task::spawn_blocking(move || {
         let root = state.core.store().root();
         let _runtime_lock = acquire_generation_runtime_lock(root)?;
-        let result = huggingface_status::check_access(root, profile);
-        statuses.record_access(profile, result.as_ref().ok());
+        let result = account.huggingface_model_access(root);
+        statuses.record_access(account, result.as_ref().ok());
         result
     })
     .await
@@ -186,10 +164,10 @@ pub(crate) async fn api_disconnect_huggingface(
     Path(scope): Path<actions::AccountScope>,
     Json(confirmation): Json<RuntimeRemovalConfirmation>,
 ) -> Result<Json<cloud_generation::RuntimeReport>, ApiError> {
-    let profile = Pixal3dProfile::from(scope);
+    let account = Accelerator::from(scope);
     remove_runtime_files(state.core, confirmation, statuses.clone(), move |core| {
-        profile.disconnect_huggingface(core.store().root())?;
-        statuses.disconnected(profile);
+        account.disconnect_huggingface(core.store().root())?;
+        statuses.disconnected(account);
         Ok(())
     })
     .await
@@ -273,18 +251,11 @@ pub(crate) async fn api_start_catalog_install(
         .into());
     }
     let job = blocking(move || {
-        let kind = match confirmation.package {
-            actions::RuntimePackage::Base => state
+        let kind = match confirmation.package.optional() {
+            None => state
                 .core
                 .catalog_install_job(&backend, confirmation.confirm_gated_access)?,
-            actions::RuntimePackage::Multiview if backend == "pixal3d-cuda" => {
-                RuntimeJobKind::CudaInstallMultiview
-            }
-            actions::RuntimePackage::Multiview => {
-                return Err(CoreError::InvalidInput(
-                    "This backend has no multiview package.".into(),
-                ));
-            }
+            Some(package) => state.core.package_install_job(&backend, package)?,
         };
         start_runtime_job(state.core, state.scheduler, kind)
     })

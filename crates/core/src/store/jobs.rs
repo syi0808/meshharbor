@@ -66,6 +66,18 @@ pub struct Job {
     pub started_at: Option<String>,
     #[serde(default)]
     pub stage: Option<String>,
+    /// How far the current stage is, if it reports that.
+    #[serde(default)]
+    pub stage_progress: Option<StageProgress>,
+    /// How long a running job still needs, judged by the last similar job.
+    #[serde(default)]
+    pub remaining_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct StageProgress {
+    pub done: u32,
+    pub total: u32,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -155,7 +167,8 @@ impl Store {
         let conn = self.writer();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT j.id,j.operation,j.state,j.input_asset_id,j.parameters_json,j.progress,
-                    j.result_json,j.error_json,j.created_at,j.updated_at,j.started_at,j.stage,a.name
+                    j.result_json,j.error_json,j.created_at,j.updated_at,j.started_at,j.stage,a.name,
+                    j.stage_done,j.stage_total
              FROM jobs AS j LEFT JOIN assets AS a ON a.id=j.input_asset_id {clause}"
         ))?;
         let mut rows = statement.query(params)?;
@@ -181,7 +194,15 @@ impl Store {
                 started_at: row.get(10)?,
                 stage: row.get(11)?,
                 input_asset_name: row.get(12)?,
+                stage_progress: match (row.get(13)?, row.get(14)?) {
+                    (Some(done), Some(total)) => Some(StageProgress { done, total }),
+                    _ => None,
+                },
+                remaining_ms: None,
             });
+        }
+        for job in &mut jobs {
+            estimate::add(&conn, job)?;
         }
         Ok(jobs)
     }
@@ -272,8 +293,18 @@ impl Store {
     pub fn update_running_job_stage(&self, id: &str, stage: &str) -> CoreResult<()> {
         let conn = self.writer();
         conn.execute(
-            "UPDATE jobs SET stage=?2,updated_at=?3 WHERE id=?1 AND state='running' AND stage IS NOT ?2",
+            "UPDATE jobs SET stage=?2,stage_done=NULL,stage_total=NULL,updated_at=?3
+             WHERE id=?1 AND state='running' AND stage IS NOT ?2",
             params![id, stage, timestamp()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_running_job_progress(&self, id: &str, done: u32, total: u32) -> CoreResult<()> {
+        let conn = self.writer();
+        conn.execute(
+            "UPDATE jobs SET stage_done=?2,stage_total=?3,updated_at=?4 WHERE id=?1 AND state='running'",
+            params![id, done, total, timestamp()?],
         )?;
         Ok(())
     }

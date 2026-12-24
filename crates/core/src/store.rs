@@ -21,6 +21,7 @@ use crate::{AssetDescriptor, hash::sha256_hex, inspect_asset, job_execution::Ass
 
 mod artifacts;
 mod assets;
+mod estimate;
 mod jobs;
 mod library;
 mod schema;
@@ -35,7 +36,7 @@ pub use artifacts::Artifact;
 pub use assets::{
     Asset, AssetKind, AssetPage, ModelIdentity, ModelVersion, ModelVersionPage, output_filename,
 };
-pub use jobs::{Job, JobCommand, JobHistoryPrune, JobState, JobStep};
+pub use jobs::{Job, JobCommand, JobHistoryPrune, JobState, JobStep, StageProgress};
 pub(crate) use library::trashed_model_error;
 pub use library::{LibraryAction, LibraryStatus};
 
@@ -107,10 +108,6 @@ impl Drop for Writer<'_> {
 }
 
 impl Store {
-    pub(crate) fn data_root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn open(root: impl AsRef<Path>) -> CoreResult<Self> {
         // Workers change their cwd. Resolve relative roots once, without following venv symlinks.
         let root = std::path::absolute(root)?;

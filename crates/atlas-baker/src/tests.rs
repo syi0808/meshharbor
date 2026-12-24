@@ -176,6 +176,33 @@ fn texture_rebake_accepts_base_only_without_relaxing_native_projection() {
 }
 
 #[test]
+fn normal_ray_keeps_triangles_that_are_tiny_beside_the_model() {
+    let target = [
+        [0.0, 0.0, 0.0],
+        [0.0004, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0004, 0.0],
+    ];
+    let indices = [0, 1, 5, 1, 2, 3, 1, 3, 5, 5, 3, 4];
+    let bake = bake_normal_ray_projected_mesh(
+        &fixture(false, false, false),
+        &target,
+        &[[0.0, 0.0, 1.0]; 6],
+        &indices,
+        AtlasBakeOptions {
+            resolution: 128,
+            padding: 4,
+        },
+        0.03,
+    )
+    .unwrap();
+    assert_eq!(bake.indices.len(), indices.len());
+    assert_eq!(bake.report.projection_coverage, 1.0);
+}
+
+#[test]
 fn normal_ray_does_not_borrow_color_from_a_laterally_displaced_surface() {
     let source = fixture(false, false, false);
     let target = [

@@ -1,8 +1,7 @@
 use std::{ffi::OsString, io::Read};
 
 use meshharbor_core::{
-    MAX_LINKED_QUADRIFLOW_REQUEST_BYTES, MAX_QUADRIFLOW_TARGET, RemeshRequest,
-    validate_remesh_request,
+    MAX_QUADRIFLOW_REQUEST_BYTES, MAX_QUADRIFLOW_TARGET, RemeshRequest, validate_remesh_request,
 };
 
 pub(crate) fn run(
@@ -25,9 +24,9 @@ pub(crate) fn run(
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
-        .take((MAX_LINKED_QUADRIFLOW_REQUEST_BYTES + 1) as u64)
+        .take((MAX_QUADRIFLOW_REQUEST_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_LINKED_QUADRIFLOW_REQUEST_BYTES {
+    if bytes.len() > MAX_QUADRIFLOW_REQUEST_BYTES {
         return Err("QuadriFlow worker request exceeds 64 MiB.".into());
     }
     let request: RemeshRequest = serde_json::from_slice(&bytes)?;

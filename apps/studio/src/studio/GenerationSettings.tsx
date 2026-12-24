@@ -32,8 +32,8 @@ export function selectableGenerationProfiles(runtime: RuntimeInfo | null): Gener
       input_modes: [...modes],
       view_modes: profile.view_modes ?? ['single'],
       max_views: profile.max_views ?? 1,
-      multiviewReady: selected.multiview_ready === true,
-      multiviewInstallable: selected.optional_packages?.includes('multiview') === true,
+      optionalPackages: selected.optional_packages,
+      installedPackages: selected.installed_packages,
     }];
   });
   const cloud: GenerationModel[] = (runtime.cloud_models ?? []).filter(model => model.connected).map(model => ({
@@ -46,8 +46,8 @@ export function selectableGenerationProfiles(runtime: RuntimeInfo | null): Gener
     input_modes: model.input_modes ?? ['image', 'text'],
     view_modes: ['single'],
     max_views: 1,
-    multiviewReady: false,
-    multiviewInstallable: false,
+    optionalPackages: [],
+    installedPackages: [],
   }));
   return [...local, ...cloud];
 }
@@ -79,12 +79,13 @@ function parseParameter(parameter: GenerationParameter, input: string): number |
 }
 
 export function visibleGenerationParameters(profile: GenerationModel, mode: GenerationInputMode, draft: Draft, posed: boolean) {
-  if (!profile.cloud) return profile.parameters.filter(parameter => !posed || !parameter.single_view_only);
   const values: GenerationTuning = {};
   const applies = (conditions: GenerationParameter['requires']) =>
     Object.entries(conditions ?? {}).every(([id, allowed]) => allowed.includes(values[id] ?? null));
   const result: GenerationParameter[] = [];
-  for (const parameter of profile.cloud.parameters?.[mode] ?? []) {
+  const parameters = profile.cloud ? profile.cloud.parameters?.[mode] ?? []
+    : profile.parameters.filter(parameter => !posed || !parameter.single_view_only);
+  for (const parameter of parameters) {
     if (!applies(parameter.requires)) continue;
     let field = parameter;
     for (const { when, ...changes } of parameter.variants ?? []) {
@@ -105,35 +106,34 @@ function hasInvalidInterval(parameter: GenerationParameter, value: string, param
 
 // Presets edit the existing controls, not the wire format. Keep unrelated
 // settings (including seed, camera, texture size and guidance) intact.
-const mlxPresets = [
-  { id: 'standard', label: 'Standard', steps: '12', precision: 'float32' },
-  { id: 'draft', label: 'Quick draft', steps: '8', precision: 'float32' },
-  { id: 'memory', label: 'Lower memory', steps: '12', precision: 'mixed' },
+const standardPreset = {
+  ss_steps: '12', lr_steps: '12', hr_steps: '12', texture_steps: '12', guidance_reuse: '1', ss_precision: 'float32',
+};
+const mlxPresets: Array<{ id: string; label: string; description: string; values: Draft }> = [
+  { id: 'standard', label: 'Standard', description: '12 steps per stage, with guidance in every step.', values: standardPreset },
+  { id: 'draft', label: 'Quick draft', description: 'About 40% faster, for choosing a reference or a seed. Small parts can come out worse, and Standard gives another model with the same seed.',
+    values: { ...standardPreset, ss_steps: '8', lr_steps: '8', hr_steps: '8', texture_steps: '6', guidance_reuse: '2' } },
+  { id: 'memory', label: 'Lower memory', description: 'Standard with mixed structure precision. Results may vary.',
+    values: { ...standardPreset, ss_precision: 'mixed' } },
 ];
-const stepIds = ['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps'];
 
 function MlxPreset({ parameters, draft, disabled, onChange }: {
   parameters: GenerationParameter[]; draft: Draft; disabled: boolean; onChange: (patch: Draft) => void;
 }) {
   const fields = new Map(parameters.map(field => [field.id, parameterValue(field, draft)]));
-  if (![...stepIds, 'ss_precision'].every(id => fields.has(id))) return null;
-  const selected = mlxPresets.find(preset => fields.get('ss_precision') === preset.precision
-    && stepIds.every(id => fields.get(id) === preset.steps));
+  if (!Object.keys(standardPreset).every(id => fields.has(id))) return null;
+  const selected = mlxPresets.find(preset => Object.entries(preset.values).every(([id, value]) => fields.get(id) === value));
   return <Field>
     <FieldLabel htmlFor="mlx-preset">Sampling preset</FieldLabel>
     <NativeSelect id="mlx-preset" className="w-full" value={selected?.id ?? 'custom'} disabled={disabled}
       onChange={event => {
         const preset = mlxPresets.find(item => item.id === event.target.value);
-        if (preset) onChange({ ...Object.fromEntries(stepIds.map(id => [id, preset.steps])), ss_precision: preset.precision });
+        if (preset) onChange(preset.values);
       }}>
       {mlxPresets.map(preset => <NativeSelectOption key={preset.id} value={preset.id}>{preset.label}</NativeSelectOption>)}
       {!selected && <NativeSelectOption value="custom" disabled>Custom</NativeSelectOption>}
     </NativeSelect>
-    <p className="text-muted-foreground">{selected?.id === 'draft'
-      ? '8 steps per stage. Faster previews may change geometry and textures.'
-      : selected?.id === 'memory'
-        ? '12 steps per stage with mixed structure precision. Results may vary.'
-        : selected ? '12 steps per stage with full structure precision.' : 'Using your own step counts or structure precision.'}</p>
+    <p className="text-muted-foreground">{selected?.description ?? 'Using your own step counts, guidance reuse or structure precision.'}</p>
   </Field>;
 }
 
@@ -227,8 +227,8 @@ export function GenerationParameterFields({ parameters, draft, cloud, mlx, disab
               </NativeSelect> : parameter.kind === 'text' ? <Textarea id={id} value={value} disabled={disabled}
                 aria-invalid={invalid} aria-describedby={describedBy} onChange={event => onChange({ [parameter.id]: event.target.value })} />
                 : <Input id={id} type="number" value={value} disabled={disabled}
-                readOnly={parameter.kind === 'fixed'} min={parameter.kind === 'fixed' ? undefined : parameter.min}
-                max={parameter.kind === 'fixed' ? undefined : parameter.max}
+                readOnly={parameter.kind === 'fixed'} min={parameter.kind === 'fixed' ? undefined : parameter.min ?? undefined}
+                max={parameter.kind === 'fixed' ? undefined : parameter.max ?? undefined}
                 placeholder={parameter.default === null ? 'Provider default' : undefined}
                 step={parameter.kind === 'number' ? 'any' : 1}
                 aria-invalid={invalid || invalidInterval || (invalidBudget && parameter.id === 'memory_budget_gb')} aria-describedby={describedBy} onChange={event => onChange({ [parameter.id]: event.target.value })} />}
@@ -236,7 +236,7 @@ export function GenerationParameterFields({ parameters, draft, cloud, mlx, disab
             {(invalid || invalidInterval) && <FieldError id={`${id}-error`}>{invalidInterval ? 'Start must not exceed end.'
               : parameter.kind === 'text' ? `Use at most ${parameter.max_chars} characters and no NUL characters.`
                 : parameter.kind === 'integer' || parameter.kind === 'number'
-                  ? `Enter ${parameter.kind === 'integer' ? 'a whole number' : 'a number'}${parameter.min !== undefined && parameter.max !== undefined
+                  ? `Enter ${parameter.kind === 'integer' ? 'a whole number' : 'a number'}${typeof parameter.min === 'number' && typeof parameter.max === 'number'
                     ? ` from ${parameter.min.toLocaleString()} to ${parameter.max.toLocaleString()}` : ''}.`
                   : 'Choose a supported value.'}</FieldError>}
           </Field>;

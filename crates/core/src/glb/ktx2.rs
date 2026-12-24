@@ -4,7 +4,7 @@
 //! data behind different headers, so [`from_basis`] only moves it over.
 
 use super::textures::{Pixels, Role};
-use crate::CoreError;
+use crate::{CoreError, parallel};
 use basis_universal::{
     BasisTextureFormat, ColorSpace, Compressor, CompressorParams, ETC1S_QUALITY_MAX,
     UASTC_QUALITY_DEFAULT,
@@ -16,6 +16,12 @@ const IDENTIFIER: [u8; 12] = [
 /// Both block formats encode 4 × 4 texels, and glTF requires whole blocks.
 pub(super) const BLOCK: u32 = 4;
 const MAX_ENCODER_THREADS: usize = 4;
+
+/// The encoder splits its codebooks among its threads, so their number changes the
+/// output. Convert fewer images at once instead of giving each fewer threads.
+pub(super) fn encoder_threads() -> usize {
+    parallel::available_threads().min(MAX_ENCODER_THREADS)
+}
 
 pub(super) fn is_ktx2(bytes: &[u8]) -> bool {
     bytes.starts_with(&IDENTIFIER)
@@ -45,9 +51,7 @@ pub(super) fn encode(pixels: &Pixels, role: Role, quality: u8) -> Result<Vec<u8>
         );
     }
     params.set_generate_mipmaps(true);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |count| count.get().min(MAX_ENCODER_THREADS));
-    let mut compressor = Compressor::new(threads as u32);
+    let mut compressor = Compressor::new(encoder_threads() as u32);
     // SAFETY: the image holds `width * height` RGBA pixels, checked by `Pixels`,
     // and every parameter comes from the encoder's own range.
     let encoded = unsafe {

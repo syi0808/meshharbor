@@ -27,7 +27,16 @@ meshopt = "0.7.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-remesh = "=0.0.5"
 
 [patch.crates-io]
 paste = { path = "crates/paste-compat" }
+
+# Without optimization, background removal takes minutes in debug builds and tests.
+[profile.dev.package]
+image = { opt-level = 3 }
+rten = { opt-level = 3 }
+rten-base = { opt-level = 3 }
+rten-gemm = { opt-level = 3 }
+rten-simd = { opt-level = 3 }
+rten-tensor = { opt-level = 3 }
+rten-vecmath = { opt-level = 3 }

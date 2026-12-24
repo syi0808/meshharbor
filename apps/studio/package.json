@@ -11,12 +11,12 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
+    "api-types": "openapi-typescript openapi.json --output src/studio/api-schema.ts --default-non-nullable false",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "pnpm run test:security && pnpm run test:api && node --test src/studio/preview-display.test.mjs src/studio/preview-camera.test.mjs src/studio/workbench-state.test.mjs src/studio/submission-keys.test.mjs src/studio/generation-draft.test.mjs src/studio/api-token.test.mjs src/studio/basis-transcoder.test.mjs src/studio/engine-events.test.mjs src/studio/repart.test.mjs",
+    "test": "pnpm run test:security && pnpm run test:api && node --test src/studio/preview-display.test.mjs src/studio/preview-camera.test.mjs src/studio/workbench-state.test.mjs src/studio/submission-keys.test.mjs src/studio/generation-draft.test.mjs src/studio/api-token.test.mjs src/studio/basis-transcoder.test.mjs src/studio/engine-events.test.mjs src/studio/repart.test.mjs src/studio/variants.test.mjs src/studio/job-activity.test.mjs",
     "test:security": "node --test dev-security.test.mjs",
     "test:api": "node --test src/studio/api.test.mjs",
-    "test:e2e": "playwright test",
-    "test:e2e:quadriflow-release": "playwright test --config playwright.quadriflow-release.config.mjs"
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.0",
@@ -38,6 +38,7 @@
     "@types/react-dom": "19.1.9",
     "@types/three": "0.183.1",
     "@vitejs/plugin-react": "5.0.4",
+    "openapi-typescript": "7.13.0",
     "pngjs": "7.0.0",
     "shadcn": "4.23.0",
     "tailwindcss": "4.3.5",

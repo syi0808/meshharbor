@@ -44,11 +44,11 @@ export function RepartSettings({ form, available, disabled, rendering, onRender,
         <DialogHeader>
           <DialogTitle>Choose a part</DialogTitle>
           <DialogDescription>
-            Click on the part to separate. If too much comes along, mark places to leave out. Points belong to one view; choosing another view clears them.
+            Click on the part to separate. What will be separated is highlighted. If too much comes along, mark places to leave out. Points belong to one view; choosing another view clears them.
           </DialogDescription>
         </DialogHeader>
-        <PartPicker views={views} selection={form.selection} loadView={form.loadView} onSelect={form.select} onMissing={form.refresh}
-          disabled={disabled} onRun={() => {
+        <PartPicker views={views} selection={form.selection} loadView={form.loadView} loadPreview={form.loadPreview}
+          onSelect={form.select} onMissing={form.refresh} disabled={disabled} onRun={() => {
             setOpen(false);
             onRun(repartParameters(form.selection));
           }} />

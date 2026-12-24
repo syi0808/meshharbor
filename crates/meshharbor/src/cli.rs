@@ -7,7 +7,7 @@ use clap::{
 };
 use meshharbor_core::{
     CoreError, DEFAULT_SIMPLIFY_MAX_ERROR, GenerationInput, GenerationOptions, MAX_ASSET_BYTES,
-    MeshOperation, OperationCore,
+    MatteOptions, MeshOperation, OperationCore,
 };
 use serde_json::{Value, json};
 use tokio::{fs, io::AsyncReadExt};
@@ -17,7 +17,6 @@ use crate::{
     model_import::import_file,
     output_files::{preflight_cli_output_paths, write_cli_output},
     runtime_api::acquire_generation_runtime_lock,
-    server::open_operation_core,
     service,
 };
 
@@ -122,6 +121,22 @@ pub(crate) enum LocalCommand {
         /// Approximate requested quad count (4 to 50,000); omit for automatic density.
         #[arg(long)]
         target_quads: Option<u32>,
+    },
+    /// Measure how far the surface of one model is from another. Changes nothing.
+    Compare {
+        asset_id: String,
+        #[command(flatten)]
+        options: crate::actions::CompareMeshes,
+    },
+    /// Save a copy of an imported image with a transparent background.
+    Matte {
+        asset_id: String,
+        /// Trim the picture to the subject, with a small margin.
+        #[arg(long)]
+        crop: bool,
+        /// Also write the PNG to a new file; existing files are never overwritten.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Run a supported local mesh operation. For retopology, --output writes the triangle GLB preview and --quad-output preserves the editable OBJ quads.
     ProcessMesh {
@@ -262,6 +277,33 @@ impl LocalCommand {
                     core.preflight_retopology_asset(&asset_id, retopology_options(target_quads))?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
+            LocalCommand::Compare { asset_id, options } => {
+                let result = OperationCore::open(root)?.compare_meshes(
+                    &asset_id,
+                    &options.reference_asset_id,
+                    options.samples,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            LocalCommand::Matte {
+                asset_id,
+                crop,
+                output,
+            } => {
+                preflight_cli_output_paths(output.as_deref(), None)?;
+                let core = OperationCore::open(root)?;
+                let result = core.matte_image(&asset_id, &MatteOptions { crop })?;
+                if let Some(path) = output {
+                    let artifact = result
+                        .asset
+                        .artifacts
+                        .first()
+                        .ok_or("The image without background was not found.")?;
+                    let bytes = core.store().read_artifact(&artifact.id)?.bytes;
+                    write_cli_output(&path, &bytes)?;
+                }
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
             LocalCommand::ProcessMesh {
                 asset_id,
                 operation,
@@ -288,7 +330,7 @@ impl LocalCommand {
                     return Err("--for-retopology requires mesh.cleanup.".into());
                 }
                 preflight_cli_output_paths(output.as_deref(), quad_output.as_deref())?;
-                let core = open_operation_core(root)?;
+                let core = OperationCore::open(root)?;
                 let mut parameters = parameters.map(Value::Object).unwrap_or_else(|| {
                     process_mesh_cli_parameters(
                         operation,
@@ -372,7 +414,7 @@ impl LocalCommand {
             }
             LocalCommand::Doctor => println!(
                 "{}",
-                serde_json::to_string_pretty(&open_operation_core(root)?.runtime_doctor())?
+                serde_json::to_string_pretty(&OperationCore::open(root)?.runtime_doctor())?
             ),
         }
         Ok(())

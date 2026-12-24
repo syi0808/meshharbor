@@ -102,6 +102,11 @@ pub(super) fn migrate(connection: &mut Connection) -> CoreResult<()> {
     if !columns.iter().any(|column| column == "service_owner") {
         migration.execute("ALTER TABLE jobs ADD COLUMN service_owner TEXT", [])?;
     }
+    for column in ["stage_done", "stage_total"] {
+        if !columns.iter().any(|existing| existing == column) {
+            migration.execute(&format!("ALTER TABLE jobs ADD COLUMN {column} INTEGER"), [])?;
+        }
+    }
     migration.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS job_steps_on_insert AFTER INSERT ON jobs BEGIN
                 INSERT INTO job_steps(job_id,state,stage,at) VALUES (NEW.id,NEW.state,NEW.stage,NEW.updated_at);

@@ -9,19 +9,27 @@ use super::{
     repack::repack,
     webp,
 };
-use crate::CoreError;
+use crate::{
+    CoreError,
+    parallel::{self, Stop},
+};
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 use meshharbor_atlas_baker::glb::append_view;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     io::Cursor,
+    sync::Arc,
 };
 
 /// Hosted generators can return 8K textures.
 const MAX_SOURCE_DIMENSION: u32 = 8192;
 /// Room for one 16-bit RGBA image of that size.
 const MAX_DECODER_BYTES: u64 = 8 * 8192 * 8192;
+/// Images are converted side by side only while they are together no larger than
+/// one image of that size, so several need no more memory than one may need.
+const MAX_PIXELS_AT_ONCE: u64 = 8192 * 8192;
 /// Texture extensions that replace the core `source` of a texture.
 const SOURCE_EXTENSIONS: [&str; 3] = [WEBP_EXTENSION, BASISU_EXTENSION, "MSFT_texture_dds"];
 const WEBP_EXTENSION: &str = "EXT_texture_webp";
@@ -127,9 +135,163 @@ pub(super) struct Pixels {
 pub(crate) fn optimize_textures_glb(
     bytes: &[u8],
     options: TextureOptions,
-    mut checkpoint: impl FnMut() -> Result<(), CoreError>,
+    checkpoint: impl FnMut() -> Result<(), CoreError>,
 ) -> Result<Option<(Vec<u8>, TextureReport)>, CoreError> {
-    options.validate()?;
+    ConvertedTextures::new(bytes, options, &[options.max_size], checkpoint)?.apply(bytes, 0)
+}
+
+/// The textures of one model, converted once for each of several size limits.
+pub(crate) struct ConvertedTextures {
+    options: TextureOptions,
+    sizes: Vec<u32>,
+    /// For every used image, its result for each size limit.
+    images: Vec<Vec<Conversion>>,
+}
+
+impl ConvertedTextures {
+    /// Every size is made from the original image, which is decoded only once.
+    /// `sizes` replace the size limit of the options.
+    pub(crate) fn new(
+        bytes: &[u8],
+        options: TextureOptions,
+        sizes: &[u32],
+        checkpoint: impl FnMut() -> Result<(), CoreError>,
+    ) -> Result<Self, CoreError> {
+        for max_size in sizes {
+            TextureOptions {
+                max_size: *max_size,
+                ..options
+            }
+            .validate()?;
+        }
+        let glb = parse_with_textures(bytes)?;
+        let sources = used_images(&glb.document)
+            .into_iter()
+            .map(|(image, role)| Ok((image, role, image_source(&glb, image)?)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        // An unreadable image fails below, with its number in the message.
+        let largest = sources
+            .iter()
+            .filter_map(|(_, _, source)| dimensions(source).ok())
+            .map(|(width, height)| u64::from(width) * u64::from(height))
+            .max()
+            .unwrap_or(1);
+        let mut workers = parallel::available_threads();
+        if options.format == TextureFormat::Ktx2 {
+            workers = workers.div_ceil(ktx2::encoder_threads());
+        }
+        let images = parallel::map(
+            &sources,
+            workers.min((MAX_PIXELS_AT_ONCE / largest.max(1)) as usize),
+            |(image, role, source), stop| {
+                convert(source, *role, options, sizes, stop).map_err(|error| match error {
+                    CoreError::Cancelled => error,
+                    _ => CoreError::OperationUnavailable(format!("Texture {image}: {error}")),
+                })
+            },
+            checkpoint,
+        )?;
+        Ok(Self {
+            options,
+            sizes: sizes.to_vec(),
+            images,
+        })
+    }
+
+    /// Put the textures made for one of the size limits into the model they came
+    /// from, or into a copy of it with other triangles. Returns `None` if no
+    /// texture would change.
+    pub(crate) fn apply(
+        &self,
+        bytes: &[u8],
+        size: usize,
+    ) -> Result<Option<(Vec<u8>, TextureReport)>, CoreError> {
+        let mut glb = parse_with_textures(bytes)?;
+        let used = used_images(&glb.document);
+        if used.len() != self.images.len() {
+            return Err(CoreError::InvalidInput(
+                "The converted textures belong to another model.".into(),
+            ));
+        }
+        let mut report = TextureReport {
+            input_bytes: bytes.len() as u64,
+            output_bytes: 0,
+            format: self.options.format,
+            max_size: self.sizes[size],
+            textures: 0,
+            changed_textures: 0,
+            texture_bytes_before: 0,
+            texture_bytes_after: 0,
+            estimated_gpu_bytes_before: 0,
+            estimated_gpu_bytes_after: 0,
+            changes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut replacements = HashMap::new();
+        for ((image, role), sizes) in used.into_iter().zip(&self.images) {
+            let source = image_source(&glb, image)?;
+            report.textures += 1;
+            report.texture_bytes_before += source.len() as u64;
+            let Some(converted) = &sizes[size] else {
+                report.texture_bytes_after += source.len() as u64;
+                if ktx2::is_ktx2(&source) {
+                    report
+                        .warnings
+                        .push(format!("Texture {image} is already KTX2 and was kept."));
+                } else if let Ok((width, height)) = dimensions(&source) {
+                    let gpu = gpu_bytes(width, height, 4);
+                    report.estimated_gpu_bytes_before += gpu;
+                    report.estimated_gpu_bytes_after += gpu;
+                } else {
+                    report.warnings.push(format!(
+                        "Texture {image} uses an unsupported image format and was kept."
+                    ));
+                }
+                continue;
+            };
+            let change = converted.change(image, role, &source);
+            report.texture_bytes_after += change.bytes_after;
+            report.estimated_gpu_bytes_before +=
+                gpu_bytes(change.width_before, change.height_before, 4);
+            // Transcoded blocks take one byte per texel.
+            let texel_bytes = if converted.mime == "image/ktx2" { 1 } else { 4 };
+            report.estimated_gpu_bytes_after +=
+                gpu_bytes(change.width_after, change.height_after, texel_bytes);
+            if converted.reduced_depth {
+                report.warnings.push(format!(
+                    "Texture {image} had 16 bits per channel and now has 8."
+                ));
+            }
+            let entry = &mut glb.document["images"][image];
+            entry["mimeType"] = json!(converted.mime);
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("uri");
+            }
+            // Another image may share the old view, so always use a new one.
+            if !glb.document["bufferViews"].is_array() {
+                glb.document["bufferViews"] = json!([]);
+            }
+            let binary = glb.binary.get_or_insert_default();
+            let view = append_view(&mut glb.document, binary, &[], None)?;
+            glb.document["images"][image]["bufferView"] = json!(view);
+            replacements.insert(view, converted.bytes.clone());
+            report.changes.push(change);
+        }
+        report.changed_textures = report.changes.len() as u64;
+        if report.changes.is_empty() {
+            return Ok(None);
+        }
+        point_textures_at_their_format(&mut glb.document);
+        drop_unused_images(&mut glb.document);
+        repack(&mut glb, replacements)?;
+        let output = glb.write()?;
+        report.output_bytes = output.len() as u64;
+        Ok(Some((output, report)))
+    }
+}
+
+/// Read a GLB whose textures can be edited.
+fn parse_with_textures(bytes: &[u8]) -> Result<GlbFile, CoreError> {
     let mut glb = GlbFile::parse(bytes)?;
     if compressed_geometry(&glb.document) {
         return Err(CoreError::OperationUnavailable(format!(
@@ -144,91 +306,20 @@ pub(crate) fn optimize_textures_glb(
     }
     let binary = glb.binary.get_or_insert_default();
     validate_single_embedded_buffer(&glb.document, binary.len())?;
+    Ok(glb)
+}
 
-    let mut report = TextureReport {
-        input_bytes: bytes.len() as u64,
-        output_bytes: 0,
-        format: options.format,
-        max_size: options.max_size,
-        textures: 0,
-        changed_textures: 0,
-        texture_bytes_before: 0,
-        texture_bytes_after: 0,
-        estimated_gpu_bytes_before: 0,
-        estimated_gpu_bytes_after: 0,
-        changes: Vec::new(),
-        warnings: Vec::new(),
-    };
-    let mut replacements = HashMap::new();
-    for (image, role) in used_images(&glb.document) {
-        checkpoint()?;
-        let entry = &glb.document["images"][image];
-        let source = match (entry.get("uri"), entry["bufferView"].as_u64()) {
-            (Some(uri), _) => embedded_data(uri)?,
-            (None, Some(view)) => {
-                binary[buffer_view_range(&glb.document, view as usize, binary.len())?].to_vec()
-            }
-            (None, None) => return Err(CoreError::InvalidInput("GLB image has no data.".into())),
-        };
-        report.textures += 1;
-        report.texture_bytes_before += source.len() as u64;
-        let Some(converted) = convert(&source, role, options).map_err(|error| {
-            CoreError::OperationUnavailable(format!("Texture {image}: {error}"))
-        })?
-        else {
-            report.texture_bytes_after += source.len() as u64;
-            if ktx2::is_ktx2(&source) {
-                report
-                    .warnings
-                    .push(format!("Texture {image} is already KTX2 and was kept."));
-            } else if let Ok((width, height)) = dimensions(&source) {
-                let gpu = gpu_bytes(width, height, 4);
-                report.estimated_gpu_bytes_before += gpu;
-                report.estimated_gpu_bytes_after += gpu;
-            } else {
-                report.warnings.push(format!(
-                    "Texture {image} uses an unsupported image format and was kept."
-                ));
-            }
-            continue;
-        };
-        let change = converted.change(image, role, &source);
-        report.texture_bytes_after += change.bytes_after;
-        report.estimated_gpu_bytes_before +=
-            gpu_bytes(change.width_before, change.height_before, 4);
-        // Transcoded blocks take one byte per texel.
-        let texel_bytes = if converted.mime == "image/ktx2" { 1 } else { 4 };
-        report.estimated_gpu_bytes_after +=
-            gpu_bytes(change.width_after, change.height_after, texel_bytes);
-        if converted.reduced_depth {
-            report.warnings.push(format!(
-                "Texture {image} had 16 bits per channel and now has 8."
-            ));
+/// The encoded bytes of an embedded image.
+fn image_source(glb: &GlbFile, image: usize) -> Result<Cow<'_, [u8]>, CoreError> {
+    let entry = &glb.document["images"][image];
+    let binary = glb.binary.as_deref().unwrap_or_default();
+    match (entry.get("uri"), entry["bufferView"].as_u64()) {
+        (Some(uri), _) => Ok(embedded_data(uri)?.into()),
+        (None, Some(view)) => {
+            Ok(binary[buffer_view_range(&glb.document, view as usize, binary.len())?].into())
         }
-        let entry = &mut glb.document["images"][image];
-        entry["mimeType"] = json!(converted.mime);
-        if let Some(entry) = entry.as_object_mut() {
-            entry.remove("uri");
-        }
-        // Another image may share the old view, so always use a new one.
-        if !glb.document["bufferViews"].is_array() {
-            glb.document["bufferViews"] = json!([]);
-        }
-        let view = append_view(&mut glb.document, binary, &[], None)?;
-        glb.document["images"][image]["bufferView"] = json!(view);
-        replacements.insert(view, converted.bytes);
-        report.changes.push(change);
+        (None, None) => Err(CoreError::InvalidInput("GLB image has no data.".into())),
     }
-    report.changed_textures = report.changes.len() as u64;
-    if report.changes.is_empty() {
-        return Ok(None);
-    }
-    point_textures_at_their_format(&mut glb.document);
-    drop_unused_images(&mut glb.document);
-    repack(&mut glb, replacements)?;
-    let output = glb.write()?;
-    report.output_bytes = output.len() as u64;
-    Ok(Some((output, report)))
 }
 
 /// The image a texture shows in a viewer that knows its extensions.
@@ -301,6 +392,9 @@ fn used_images(document: &Value) -> Vec<(usize, Role)> {
         .collect()
 }
 
+/// `None` if an image is best left as it is. Several sizes can share one result.
+type Conversion = Option<Arc<Converted>>;
+
 struct Converted {
     bytes: Vec<u8>,
     mime: &'static str,
@@ -349,66 +443,90 @@ fn dimensions(source: &[u8]) -> Result<(u32, u32), CoreError> {
     reader(source)?.into_dimensions().map_err(image_error)
 }
 
-/// Returns `None` if the image is best left as it is.
+/// Decode an image once and convert it for every size limit.
 fn convert(
     source: &[u8],
     role: Role,
     options: TextureOptions,
-) -> Result<Option<Converted>, CoreError> {
+    sizes: &[u32],
+    stop: &Stop,
+) -> Result<Vec<Conversion>, CoreError> {
     let reader = reader(source)?;
     let (format, mime_before) = match reader.format() {
         Some(format @ ImageFormat::Png) => (format, "image/png"),
         Some(format @ ImageFormat::Jpeg) => (format, "image/jpeg"),
         Some(format @ ImageFormat::WebP) => (format, "image/webp"),
-        _ => return Ok(None),
+        _ => return Ok(vec![None; sizes.len()]),
     };
     let decoder = reader.into_decoder().map_err(image_error)?;
     let size_before = decoder.dimensions();
     let deep = decoder.color_type().bytes_per_pixel() / decoder.color_type().channel_count() > 1;
-    let (mut width, mut height) = fit(size_before, options.max_size);
-    if options.format == TextureFormat::Ktx2 {
-        [width, height] = [width, height].map(whole_blocks);
-    }
-    let resized = (width, height) != size_before;
     let same_format = match options.format {
         TextureFormat::Original => true,
         TextureFormat::Webp => format == ImageFormat::WebP,
         TextureFormat::Ktx2 => false,
     };
-    if !resized && same_format {
-        return Ok(None);
-    }
-
-    let decoded = image::DynamicImage::from_decoder(decoder)
-        .map_err(image_error)?
-        .into_rgba8();
-    let mut pixels = Pixels {
-        width: size_before.0,
-        height: size_before.1,
-        rgba: decoded.into_raw(),
-    };
-    if resized {
-        pixels = resize(&pixels, width, height, role);
-    }
-    let (bytes, mime) = match (options.format, format) {
-        (TextureFormat::Ktx2, _) => (ktx2::encode(&pixels, role, options.quality)?, "image/ktx2"),
-        (TextureFormat::Original, ImageFormat::Png) => (encode_png(&pixels)?, mime_before),
-        (TextureFormat::Original, ImageFormat::Jpeg) => {
-            (encode_jpeg(&pixels, options.quality)?, mime_before)
+    let mut decoder = Some(decoder);
+    let mut original = None;
+    // Limits above the size of the image all have the same result.
+    let mut done: Vec<((u32, u32), Conversion)> = Vec::new();
+    let mut results = Vec::with_capacity(sizes.len());
+    for max_size in sizes {
+        let mut size = fit(size_before, *max_size);
+        if options.format == TextureFormat::Ktx2 {
+            size = (whole_blocks(size.0), whole_blocks(size.1));
         }
-        _ => (webp::encode(&pixels, role, options.quality)?, "image/webp"),
-    };
-    if !resized && options.format != TextureFormat::Ktx2 && bytes.len() >= source.len() {
-        return Ok(None);
+        if let Some((_, result)) = done.iter().find(|(known, _)| *known == size) {
+            results.push(result.clone());
+            continue;
+        }
+        let resized = size != size_before;
+        if !resized && same_format {
+            done.push((size, None));
+            results.push(None);
+            continue;
+        }
+        if let Some(decoder) = decoder.take() {
+            let decoded = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
+            original = Some(Pixels {
+                width: size_before.0,
+                height: size_before.1,
+                rgba: decoded.into_rgba8().into_raw(),
+            });
+        }
+        let original = original.as_ref().expect("decoded above");
+        stop.check()?;
+        let smaller = resized.then(|| resize(original, size.0, size.1, role));
+        let pixels = smaller.as_ref().unwrap_or(original);
+        stop.check()?;
+        let (bytes, mime) = match (options.format, format) {
+            (TextureFormat::Ktx2, _) => {
+                (ktx2::encode(pixels, role, options.quality)?, "image/ktx2")
+            }
+            (TextureFormat::Original, ImageFormat::Png) => (encode_png(pixels)?, mime_before),
+            (TextureFormat::Original, ImageFormat::Jpeg) => {
+                (encode_jpeg(pixels, options.quality)?, mime_before)
+            }
+            _ => (
+                webp::encode(pixels, role, options.quality, stop)?,
+                "image/webp",
+            ),
+        };
+        let kept = !resized && options.format != TextureFormat::Ktx2 && bytes.len() >= source.len();
+        let result = (!kept).then(|| {
+            Arc::new(Converted {
+                bytes,
+                mime,
+                mime_before,
+                size_before,
+                size_after: size,
+                reduced_depth: deep,
+            })
+        });
+        done.push((size, result.clone()));
+        results.push(result);
     }
-    Ok(Some(Converted {
-        bytes,
-        mime,
-        mime_before,
-        size_before,
-        size_after: (width, height),
-        reduced_depth: deep,
-    }))
+    Ok(results)
 }
 
 fn fit((width, height): (u32, u32), max_size: u32) -> (u32, u32) {
@@ -749,6 +867,7 @@ mod tests {
             },
             Role::Color,
             80,
+            &Stop::default(),
         )
         .unwrap();
         let mut document = json!({
@@ -859,6 +978,46 @@ mod tests {
         // The third texture was WebP and stays so.
         assert_eq!(glb.document["images"][2]["mimeType"], "image/webp");
         assert!(report.estimated_gpu_bytes_after < report.estimated_gpu_bytes_before);
+    }
+
+    #[test]
+    fn several_sizes_from_one_decode_equal_separate_conversions() {
+        let source = textured_glb(64);
+        // Limits above the image, repeated ones and any order are allowed.
+        let sizes = [4096, 32, 64, 16, 32];
+        for format in [
+            TextureFormat::Original,
+            TextureFormat::Webp,
+            TextureFormat::Ktx2,
+        ] {
+            let options = TextureOptions {
+                format,
+                ..Default::default()
+            };
+            let textures = ConvertedTextures::new(&source, options, &sizes, || Ok(())).unwrap();
+            for (index, max_size) in sizes.into_iter().enumerate() {
+                let shared = textures.apply(&source, index).unwrap();
+                let separate = optimize_textures_glb(
+                    &source,
+                    TextureOptions {
+                        max_size,
+                        ..options
+                    },
+                    || Ok(()),
+                )
+                .unwrap();
+                let report = |result: &Option<(Vec<u8>, TextureReport)>| {
+                    result
+                        .as_ref()
+                        .map(|(bytes, report)| (bytes.clone(), json!(report)))
+                };
+                assert_eq!(report(&shared), report(&separate), "{format:?} {max_size}");
+            }
+        }
+        let cancelled = ConvertedTextures::new(&source, TextureOptions::default(), &sizes, || {
+            Err(CoreError::Cancelled)
+        });
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
     }
 
     #[test]

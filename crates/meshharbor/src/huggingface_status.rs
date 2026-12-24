@@ -5,41 +5,29 @@ use std::{
 };
 
 use meshharbor_core::{
-    CoreResult, HuggingFaceAccess, HuggingFaceConnection, Pixal3dCudaRuntimeManager,
-    Pixal3dProfile, Pixal3dRuntimeManager, RuntimeDoctor,
+    Accelerator, AccessState, AccountState, HuggingFaceAccess, HuggingFaceConnection,
+    HuggingFaceStatus as Status, RuntimeDoctor,
 };
-use serde::Serialize;
-use serde_json::json;
 use tokio::{sync::Notify, task};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Serialize)]
-struct Status {
-    account: &'static str,
-    model_access: &'static str,
-}
+const CHECKING: Status = Status {
+    account: AccountState::Checking,
+    model_access: AccessState::Checking,
+};
+const NOT_CONNECTED: Status = Status {
+    account: AccountState::NotConnected,
+    model_access: AccessState::NotConnected,
+};
 
-impl Status {
-    const CHECKING: Self = Self {
-        account: "checking",
-        model_access: "checking",
-    };
-    const NOT_CONNECTED: Self = Self {
-        account: "not_connected",
-        model_access: "not_connected",
-    };
-}
-
+/// The account of each accelerator, and a number that changes when it is replaced.
 #[derive(Clone)]
 pub(crate) struct HuggingFaceStatuses(Arc<Mutex<[(Status, u64); 2]>>, Arc<Notify>);
 
 impl Default for HuggingFaceStatuses {
     fn default() -> Self {
-        Self(
-            Arc::new(Mutex::new([(Status::CHECKING, 0); 2])),
-            Arc::default(),
-        )
+        Self(Arc::new(Mutex::new([(CHECKING, 0); 2])), Arc::default())
     }
 }
 
@@ -51,8 +39,8 @@ impl HuggingFaceStatuses {
             self.1.clone(),
             REFRESH_INTERVAL,
             move || {
-                for profile in [Pixal3dProfile::Mlx, Pixal3dProfile::Cuda] {
-                    statuses.refresh(&root, profile);
+                for account in Accelerator::ALL {
+                    statuses.refresh(&root, account);
                 }
             },
         ));
@@ -63,66 +51,48 @@ impl HuggingFaceStatuses {
         self.1.notify_waiters();
         let statuses = self.0.lock().expect("Hugging Face status mutex poisoned");
         for backend in &mut runtime.model_backends {
-            if let Some(profile) = backend["id"].as_str().and_then(|id| {
-                if id.ends_with("-mlx") {
-                    Some(Pixal3dProfile::Mlx)
-                } else if id.ends_with("-cuda") {
-                    Some(Pixal3dProfile::Cuda)
-                } else {
-                    None
-                }
-            }) {
-                backend["huggingface"] = json!(statuses[index(profile)].0);
-            }
+            backend.huggingface = Some(statuses[backend.accelerator as usize].0);
         }
     }
 
-    fn refresh(&self, root: &Path, profile: Pixal3dProfile) {
-        let revision = self.0.lock().expect("Hugging Face status mutex poisoned")[index(profile)].1;
-        let has_token = match profile {
-            Pixal3dProfile::Mlx => Pixal3dRuntimeManager::new(root).home_path(),
-            Pixal3dProfile::Cuda => Pixal3dCudaRuntimeManager::new(root).home_path(),
-        }
-        .join(".cache/huggingface/token")
-        .is_file();
-        let status = if has_token {
-            account_status(
-                root,
-                profile,
-                check_connection(root, profile, None).as_ref().ok(),
-            )
+    fn refresh(&self, root: &Path, account: Accelerator) {
+        let revision =
+            self.0.lock().expect("Hugging Face status mutex poisoned")[account as usize].1;
+        let status = if account.has_token(root) {
+            let connection = account.huggingface_connection(root, None);
+            account_status(root, account, connection.as_ref().ok())
         } else {
-            Status::NOT_CONNECTED
+            NOT_CONNECTED
         };
         let mut statuses = self.0.lock().expect("Hugging Face status mutex poisoned");
-        if statuses[index(profile)].1 == revision {
-            statuses[index(profile)].0 = status;
+        if statuses[account as usize].1 == revision {
+            statuses[account as usize].0 = status;
         }
     }
 
-    pub(crate) fn disconnected(&self, profile: Pixal3dProfile) {
-        self.replace(profile, Status::NOT_CONNECTED);
+    pub(crate) fn disconnected(&self, account: Accelerator) {
+        self.replace(account, NOT_CONNECTED);
     }
 
-    pub(crate) fn signed_in(&self, root: &Path, profile: Pixal3dProfile) {
+    pub(crate) fn signed_in(&self, root: &Path, account: Accelerator) {
         let revision = self.replace(
-            profile,
+            account,
             Status {
-                account: "connected",
-                model_access: "checking",
+                account: AccountState::Connected,
+                model_access: AccessState::Checking,
             },
         );
         let statuses = self.clone();
         let root = root.to_path_buf();
         task::spawn_blocking(move || {
-            let access = check_access(&root, profile);
+            let access = account.huggingface_model_access(&root);
             let mut statuses = statuses
                 .0
                 .lock()
                 .expect("Hugging Face status mutex poisoned");
-            let (cached, current_revision) = &mut statuses[index(profile)];
+            let (cached, current_revision) = &mut statuses[account as usize];
             if *current_revision == revision {
-                cached.model_access = access_label(access.as_ref().ok());
+                cached.model_access = access_state(access.as_ref().ok());
             }
         });
     }
@@ -130,28 +100,24 @@ impl HuggingFaceStatuses {
     pub(crate) fn record_account(
         &self,
         root: &Path,
-        profile: Pixal3dProfile,
-        account: Option<&HuggingFaceConnection>,
+        account: Accelerator,
+        connection: Option<&HuggingFaceConnection>,
     ) {
-        self.replace(profile, account_status(root, profile, account));
+        self.replace(account, account_status(root, account, connection));
     }
 
-    fn replace(&self, profile: Pixal3dProfile, status: Status) -> u64 {
+    fn replace(&self, account: Accelerator, status: Status) -> u64 {
         let mut statuses = self.0.lock().expect("Hugging Face status mutex poisoned");
-        let (cached, revision) = &mut statuses[index(profile)];
+        let (cached, revision) = &mut statuses[account as usize];
         *cached = status;
         *revision += 1;
         *revision
     }
 
-    pub(crate) fn record_access(
-        &self,
-        profile: Pixal3dProfile,
-        access: Option<&HuggingFaceAccess>,
-    ) {
+    pub(crate) fn record_access(&self, account: Accelerator, access: Option<&HuggingFaceAccess>) {
         let mut statuses = self.0.lock().expect("Hugging Face status mutex poisoned");
-        let (cached, revision) = &mut statuses[index(profile)];
-        cached.model_access = access_label(access);
+        let (cached, revision) = &mut statuses[account as usize];
+        cached.model_access = access_state(access);
         *revision += 1;
     }
 }
@@ -173,57 +139,32 @@ async fn refresh_on_demand(
 
 fn account_status(
     root: &Path,
-    profile: Pixal3dProfile,
-    account: Option<&HuggingFaceConnection>,
+    account: Accelerator,
+    connection: Option<&HuggingFaceConnection>,
 ) -> Status {
-    match account {
+    match connection {
         Some(HuggingFaceConnection::Connected) => Status {
-            account: "connected",
-            model_access: access_label(check_access(root, profile).as_ref().ok()),
+            account: AccountState::Connected,
+            model_access: access_state(account.huggingface_model_access(root).as_ref().ok()),
         },
-        Some(HuggingFaceConnection::NotConnected) => Status::NOT_CONNECTED,
+        Some(HuggingFaceConnection::NotConnected) => NOT_CONNECTED,
         Some(HuggingFaceConnection::InvalidToken) => Status {
-            account: "invalid_token",
-            model_access: "not_connected",
+            account: AccountState::InvalidToken,
+            model_access: AccessState::NotConnected,
         },
         None => Status {
-            account: "unavailable",
-            model_access: "unavailable",
+            account: AccountState::Unavailable,
+            model_access: AccessState::Unavailable,
         },
     }
 }
 
-fn index(profile: Pixal3dProfile) -> usize {
-    match profile {
-        Pixal3dProfile::Mlx => 0,
-        Pixal3dProfile::Cuda => 1,
-    }
-}
-
-fn access_label(access: Option<&HuggingFaceAccess>) -> &'static str {
+fn access_state(access: Option<&HuggingFaceAccess>) -> AccessState {
     match access {
-        Some(HuggingFaceAccess::Verified) => "verified",
-        Some(HuggingFaceAccess::AccessDenied) => "access_denied",
-        Some(HuggingFaceAccess::NotConnected) => "not_connected",
-        None => "unavailable",
-    }
-}
-
-pub(crate) fn check_connection(
-    root: &Path,
-    profile: Pixal3dProfile,
-    token: Option<&str>,
-) -> CoreResult<HuggingFaceConnection> {
-    match profile {
-        Pixal3dProfile::Mlx => Pixal3dRuntimeManager::new(root).huggingface_connection(token),
-        Pixal3dProfile::Cuda => Pixal3dCudaRuntimeManager::new(root).huggingface_connection(token),
-    }
-}
-
-pub(crate) fn check_access(root: &Path, profile: Pixal3dProfile) -> CoreResult<HuggingFaceAccess> {
-    match profile {
-        Pixal3dProfile::Mlx => Pixal3dRuntimeManager::new(root).huggingface_model_access(),
-        Pixal3dProfile::Cuda => Pixal3dCudaRuntimeManager::new(root).huggingface_model_access(),
+        Some(HuggingFaceAccess::Verified) => AccessState::Verified,
+        Some(HuggingFaceAccess::AccessDenied) => AccessState::AccessDenied,
+        Some(HuggingFaceAccess::NotConnected) => AccessState::NotConnected,
+        None => AccessState::Unavailable,
     }
 }
 

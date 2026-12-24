@@ -14,7 +14,7 @@ use crate::{
         self, MeshCleanupOptions, TextureOptions, cleanup_glb_with_options, optimize_textures_glb,
     },
     job_execution::JobExecution,
-    lato2::{Lato2Options, Lato2Runtime},
+    lato2::{self, Lato2Options},
     optimize_render_glb,
     repart::{self, RepartOptions, separate_part},
     simplify_glb,
@@ -22,12 +22,8 @@ use crate::{
 };
 
 impl OperationCore {
-    /// Shared metadata gate for job submission and offline execution.
-    pub fn mesh_processing_source(
-        &self,
-        asset_id: &str,
-        operation: MeshOperation,
-    ) -> CoreResult<Asset> {
+    /// A stored GLB that is not in Trash.
+    pub(crate) fn mesh_asset(&self, asset_id: &str) -> CoreResult<Asset> {
         let source = self
             .store
             .get_asset(asset_id)?
@@ -40,6 +36,16 @@ impl OperationCore {
         if source.trashed {
             return Err(crate::store::trashed_model_error());
         }
+        Ok(source)
+    }
+
+    /// Shared metadata gate for job submission and offline execution.
+    pub fn mesh_processing_source(
+        &self,
+        asset_id: &str,
+        operation: MeshOperation,
+    ) -> CoreResult<Asset> {
+        let source = self.mesh_asset(asset_id)?;
         if source.metadata["compressed"] == true
             || source.metadata["operation"] == MeshOperation::Compress.id()
         {
@@ -66,7 +72,7 @@ impl OperationCore {
     }
 
     /// Check source eligibility using the same preparation as retopology.
-    /// Does not consult or execute a backend, create a job, or store an output.
+    /// Does not run the solver, create a job, or store an output.
     pub fn preflight_retopology_asset(
         &self,
         asset_id: &str,
@@ -90,9 +96,8 @@ impl OperationCore {
         let source = self.mesh_processing_source(asset_id, operation)?;
         request.check_source(&source)?;
         match &request {
-            MeshRequest::Retopology(_) => self.require_quadriflow()?,
             MeshRequest::Lato2(options) => {
-                Lato2Runtime::require_mesh(self.store.root(), options)?;
+                options.require_backend(self.store.root())?;
             }
             MeshRequest::Repart(options) => {
                 options.require_backend(self.store.root())?;
@@ -185,12 +190,10 @@ impl OperationCore {
                 options.max_error,
             )?),
             MeshRequest::Retopology(options) => {
-                self.require_quadriflow()?;
-                let (preview, quad_obj, report) = crate::quadriflow::quadriflow_retopology_glb_at(
+                let (preview, quad_obj, report) = crate::quadriflow::quadriflow_retopology_glb(
                     bytes,
                     options,
-                    self.store.data_root(),
-                    self.linked_quadriflow_worker.as_deref(),
+                    &self.quadriflow_worker,
                     execution,
                 )?;
                 let mut output = MeshOutput::new((preview, report))?;
@@ -201,10 +204,11 @@ impl OperationCore {
                 });
                 Ok(output)
             }
-            MeshRequest::Lato2(options) => MeshOutput::new(
-                Lato2Runtime::require_mesh(self.store.root(), &options)?
-                    .retopologize(bytes, options, execution)?,
-            ),
+            MeshRequest::Lato2(options) => {
+                let runtime = options.require_backend(self.store.root())?;
+                let _accelerator = self.repart_session.make_way();
+                MeshOutput::new(lato2::retopologize(&runtime, bytes, options, execution)?)
+            }
             MeshRequest::Voxel(options) => {
                 MeshOutput::new(voxel_remesh_glb(bytes, options, execution)?)
             }
@@ -227,6 +231,7 @@ impl OperationCore {
             MeshRequest::Prepare(options) => prepare(bytes, options, execution),
             MeshRequest::Repart(options) => MeshOutput::new(separate_part(
                 self.store.root(),
+                &self.repart_session,
                 &model.sha256,
                 bytes,
                 &options,
@@ -236,17 +241,6 @@ impl OperationCore {
                 MeshOutput::new(bake_glb(bytes, options).map_err(map_atlas_bake_error)?)
             }
         }
-    }
-
-    fn require_quadriflow(&self) -> CoreResult<()> {
-        let backend = self.quadriflow_backend_status();
-        if !backend.available {
-            return Err(CoreError::OperationUnavailable(format!(
-                "{} {}",
-                backend.message, backend.next_step
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -366,7 +360,7 @@ impl MeshRequest {
 }
 
 /// Missing parameters mean the defaults, as an empty object does.
-fn parse_options<T: DeserializeOwned>(
+pub(crate) fn parse_options<T: DeserializeOwned>(
     operation: MeshOperation,
     parameters: Value,
 ) -> CoreResult<T> {

@@ -1,0 +1,13 @@
+# Resolve with MACOSX_DEPLOYMENT_TARGET=15.0, the oldest macOS that MLX 0.33 has wheels for.
+mlx==0.33.0
+# The Metal kernels reproduce the rounding of exactly this version, see README.md.
+torch==2.15.0
+torchvision==0.29.2
+numpy
+pillow
+safetensors
+transformers
+# Only for BiRefNet, whose code is part of its weights.
+einops
+kornia
+timm

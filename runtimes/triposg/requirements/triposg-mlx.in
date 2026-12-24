@@ -1,0 +1,7 @@
+mlx==0.33.0
+numpy
+pillow
+scikit-image
+trimesh
+fast-simplification
+scipy

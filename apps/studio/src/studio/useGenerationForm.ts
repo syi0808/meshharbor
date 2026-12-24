@@ -4,7 +4,7 @@ import { loadGenerationDraft, saveGenerationDraft } from './generation-draft';
 import { buildPosedInput, defaultViews, isSavedReference, newView, type ReferenceImage, type ViewDraft } from './GenerationReferences';
 import { generationParameters, selectableGenerationProfiles, visibleGenerationParameters } from './GenerationSettings';
 import { REPEAT_SUBMISSION_MS } from './submission-keys';
-import type { Asset, GenerationInput, GenerationParameters, PosedViewMode, RuntimeInfo } from './types';
+import type { Asset, GenerationInput, GenerationParameters, OptionalPackage, PosedViewMode, RuntimeInfo } from './types';
 
 export const MAX_PROMPT_BYTES = 4096;
 
@@ -17,6 +17,7 @@ export function useGenerationForm({ api, connected, runtime }: { api: MeshHarbor
   const [prompt, setPrompt] = useState(restored.prompt);
   const [preferredInputMode, setInputMode] = useState(restored.inputMode);
   const [preferredViewMode, setViewMode] = useState(restored.viewMode);
+  const [variantCount, setVariantCount] = useState(1);
   const [viewDrafts, setViewDrafts] = useState<Partial<Record<PosedViewMode, ViewDraft[]>>>(() =>
     mapViews(restored.views, view => ({ ...view, image: savedReference(view.image) })));
   useEffect(() => saveGenerationDraft({
@@ -58,7 +59,7 @@ export function useGenerationForm({ api, connected, runtime }: { api: MeshHarbor
   const cloudModel = profile?.cloud;
   const inputModes = profile?.input_modes;
   const inputMode = inputModes?.includes(preferredInputMode) ? preferredInputMode : inputModes?.[0] ?? 'image';
-  const viewMode = inputMode === 'image' && profile?.multiviewReady && profile.view_modes.includes(preferredViewMode)
+  const viewMode = inputMode === 'image' && profile?.installedPackages.includes('multiview') && profile.view_modes.includes(preferredViewMode)
     ? preferredViewMode : 'single';
   const views = viewMode === 'single' ? [] : viewDrafts[viewMode] ?? defaultViews(viewMode);
   const posedInput = viewMode === 'single' ? null : buildPosedInput(viewMode, views, profile?.max_views ?? 1);
@@ -77,8 +78,14 @@ export function useGenerationForm({ api, connected, runtime }: { api: MeshHarbor
   const parameterDraft = parameterDrafts[parametersKey] ?? {};
   const fields = profile ? visibleGenerationParameters(profile, inputMode, parameterDraft, viewMode !== 'single') : [];
   const parameters = profile ? generationParameters(fields, parameterDraft, !!cloudModel) : null;
-  const request: { backend: string; input: GenerationInput; parameters: GenerationParameters } | null = profile && input && parameters
-    ? { backend: profile.id, input, parameters: { ...parameters, ...(posedInput ? { view_input: posedInput } : {}) } } : null;
+  // Estimating the camera needs a model of its own.
+  const missingPackage: OptionalPackage | null = parameters?.tuning?.camera_mode === 'auto'
+    && !profile?.installedPackages.includes('camera') ? 'camera' : null;
+  // Cloud models charge for each result, so they are started one by one.
+  const count = cloudModel ? 1 : variantCount;
+  const request: { backend: string; input: GenerationInput; parameters: GenerationParameters; count: number } | null
+    = profile && input && parameters && !missingPackage
+    ? { backend: profile.id, input, parameters: { ...parameters, ...(posedInput ? { view_input: posedInput } : {}) }, count } : null;
 
   // A fast engine answers before the second half of a double-click, so hold
   // the button for a moment after a submission. Any edit releases it at once.
@@ -96,7 +103,7 @@ export function useGenerationForm({ api, connected, runtime }: { api: MeshHarbor
 
   return {
     profiles, hasCloud, profile, cloudModel, inputMode, viewMode, views, source, prompt, invalidPrompt,
-    parametersKey, parameterDraft, fields, parameters, request,
+    parametersKey, parameterDraft, fields, parameters, missingPackage, request, count, setCount: setVariantCount,
     justSubmitted: submitted !== null && submitted === submission,
     markSubmitted: () => setSubmitted(submission),
     chooseModel(id: string) { setModelId(id); setViewMode('single'); },
@@ -114,6 +121,11 @@ export function useGenerationForm({ api, connected, runtime }: { api: MeshHarbor
       setViews(mode, current => index === undefined
         ? images.map((image, position) => ({ ...(current[position] ?? newView(position)), image }))
         : replaceImage(current, index, images[0]));
+    },
+    /** Uses another image wherever the form has this one. */
+    exchangeImage(id: string, image: Asset) {
+      setSource(current => current?.id === id ? image : current);
+      setViewDrafts(drafts => mapViews(drafts, view => view.image?.id === id ? { ...view, image } : view));
     },
     useAsReference(image: Asset) { setSource(image); setViewMode('single'); },
     removeImage(id: string) {

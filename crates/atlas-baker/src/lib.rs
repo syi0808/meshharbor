@@ -8,6 +8,8 @@
 
 pub mod glb;
 
+pub use meshharbor_xatlas_sys::SurfaceIndex;
+
 use glb::{
     ARRAY_BUFFER, Accessor, AccessorError, GlbError, GlbFile, MissingArray, UNSIGNED_INT,
     UNSIGNED_SHORT, append_indices, append_positions, append_vectors, append_view, bounds,

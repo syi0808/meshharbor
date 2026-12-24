@@ -106,7 +106,8 @@ test('a token that stops working asks for the new one and keeps the workspace', 
   const tools = page.getByRole('group', { name: 'Model tools' });
   await tools.getByRole('button', { name: 'Voxel Remesh' }).click();
   engine.token = 'the-token-after-a-restart';
-  await expect(page.getByRole('alert')).toHaveText('The engine no longer accepts the saved token. Enter the current one.');
+  // The event stream stays open here, and Studio reads only every 15 seconds beside it.
+  await expect(page.getByRole('alert')).toHaveText('The engine no longer accepts the saved token. Enter the current one.', { timeout: 25_000 });
   expect(await page.evaluate(() => localStorage.getItem('meshharbor.studio.api-token.v1'))).toBeNull();
   await token.fill(engine.token);
   await page.keyboard.press('Enter');

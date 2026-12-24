@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, process::Command, sync::LazyLock};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::{CoreError, CoreResult, GenerationOptions};
+use crate::{CoreError, CoreResult, GenerationOptions, lato2::DEFAULT_ATTEMPTS};
 
 #[derive(Deserialize)]
 struct Parameter {
@@ -18,6 +18,8 @@ struct Parameter {
     sampler: Option<[String; 2]>,
 }
 
+const CAMERA_MODE: &str = "camera_mode";
+
 struct Catalog {
     definitions: Vec<Value>,
     parameters: Vec<Parameter>,
@@ -25,8 +27,8 @@ struct Catalog {
 
 static TUNING: LazyLock<BTreeMap<String, Catalog>> = LazyLock::new(|| {
     let mut payload: BTreeMap<String, Vec<Value>> =
-        serde_json::from_str(include_str!("../../../registry/models/pixal3d-tuning.json"))
-            .expect("bundled Pixal3D tuning catalog is valid");
+        serde_json::from_str(include_str!("../../../registry/models/tuning.json"))
+            .expect("bundled tuning catalog is valid");
     let cuda = payload
         .get_mut("pixal3d-cuda")
         .expect("bundled CUDA catalog");
@@ -212,6 +214,11 @@ pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreRes
             )));
         }
     }
+    if estimates_camera(options) && options.tuning.contains_key("fov_degrees") {
+        return Err(CoreError::InvalidInput(
+            "Set fov_degrees only with camera_mode fixed; auto estimates it from the image.".into(),
+        ));
+    }
     let value = |id: &str| {
         options
             .tuning
@@ -230,6 +237,9 @@ pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreRes
             )));
         }
     }
+    if backend_id.starts_with("lato2-") {
+        return Ok(());
+    }
     for stage in ["structure", "shape", "texture"] {
         if value(&format!("{stage}_guidance_start")) > value(&format!("{stage}_guidance_end")) {
             return Err(CoreError::InvalidInput(format!(
@@ -240,11 +250,21 @@ pub(crate) fn validate(options: &GenerationOptions, backend_id: &str) -> CoreRes
     Ok(())
 }
 
-pub(crate) fn has_sampler_overrides(options: &GenerationOptions, backend_id: &str) -> bool {
-    TUNING[backend_id]
-        .parameters
-        .iter()
-        .any(|parameter| parameter.sampler.is_some() && options.tuning.contains_key(&parameter.id))
+/// Whether MoGe estimates the field of view, instead of using a fixed one.
+pub(crate) fn estimates_camera(options: &GenerationOptions) -> bool {
+    options
+        .tuning
+        .get(CAMERA_MODE)
+        .is_some_and(|mode| mode == "auto")
+}
+
+/// How many seeds LATO.2 tries until one gives a closed surface.
+pub(crate) fn sampling_attempts(options: &GenerationOptions) -> u32 {
+    options
+        .tuning
+        .get("attempts")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_ATTEMPTS, |attempts| attempts as u32)
 }
 
 pub(crate) fn add_arguments(command: &mut Command, options: &GenerationOptions, backend_id: &str) {
@@ -258,15 +278,7 @@ pub(crate) fn add_arguments(command: &mut Command, options: &GenerationOptions, 
                 .entry(stage.clone())
                 .or_default()
                 .insert(key.clone(), value.clone());
-        } else if parameter.id == "fov_degrees" && backend_id == "pixal3d-mlx" {
-            command.arg("--fov").arg(
-                value
-                    .as_f64()
-                    .expect("validated FOV")
-                    .to_radians()
-                    .to_string(),
-            );
-        } else {
+        } else if parameter.id != CAMERA_MODE {
             let flag = parameter.id.replace('_', "-");
             match value.as_bool() {
                 Some(true) => {
@@ -286,9 +298,8 @@ pub(crate) fn add_arguments(command: &mut Command, options: &GenerationOptions, 
         }
     }
     if !samplers.is_empty() {
-        command.env(
-            "MESHHARBOR_PIXAL3D_SAMPLERS",
-            serde_json::to_string(&samplers).expect("validated sampler overrides"),
-        );
+        command
+            .arg("--samplers")
+            .arg(serde_json::to_string(&samplers).expect("validated sampler overrides"));
     }
 }

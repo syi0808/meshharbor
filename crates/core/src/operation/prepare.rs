@@ -9,8 +9,8 @@ use super::mesh::{Attachment, DEFAULT_OVERDRAW_THRESHOLD, DEFAULT_SIMPLIFY_MAX_E
 use crate::{
     CoreError, CoreResult, compress_mesh_glb,
     glb::{
-        self, MeshCleanupOptions, TextureFormat, TextureOptions, cleanup_glb_with_options,
-        compact_glb, optimize_textures_glb, reduce_triangles_glb,
+        self, ConvertedTextures, MeshCleanupOptions, TextureFormat, TextureOptions,
+        TriangleReduction, cleanup_glb_with_options, compact_glb,
     },
     inspect_asset,
     job_execution::JobExecution,
@@ -134,7 +134,9 @@ pub(super) fn prepare(
         let reduced = if options.target_triangles.is_some() {
             Some(simplify_glb(&mesh, plan.target_triangles, plan.max_error)?)
         } else {
-            reduce_triangles_glb(&mesh, plan.target_triangles, plan.max_error)?
+            TriangleReduction::new(&mesh, plan.target_triangles, plan.max_error)?
+                .map(|reduction| reduction.apply(&mesh))
+                .transpose()?
         };
         if let Some((output, report)) = reduced {
             mesh = output;
@@ -148,48 +150,67 @@ pub(super) fn prepare(
         }
     }
 
-    let output = finish(&mesh, &plan, plan.textures, &mut steps, execution)?;
-
-    let mut warnings: Vec<Value> = steps.warnings().collect();
-    let mut attachments = Vec::new();
-    let mut lods = Vec::new();
+    // Find out which levels are worth saving first, so that each texture has to
+    // be decoded only once for all of them.
+    let mut levels = Vec::new();
+    let mut stopped = None;
+    if plan.lods > 0 {
+        execution.stage("build_lods")?;
+    }
     let mut previous = triangles;
     for level in 1..=plan.lods {
-        execution.stage("build_lods")?;
+        execution.checkpoint()?;
         let target = (triangles >> level).max(1);
-        let reduced = reduce_triangles_glb(&mesh, target, LOD_MAX_ERRORS[level as usize - 1])
+        let reduced = TriangleReduction::new(&mesh, target, LOD_MAX_ERRORS[level as usize - 1])
             // Too few triangles are left to reduce at all.
             .or_else(|error| match error {
                 CoreError::InvalidInput(_) => Ok(None),
                 error => Err(error),
             })?
-            .filter(|(_, report)| {
-                report.triangles_after as f64 <= previous as f64 * (1.0 - LOD_MIN_REDUCTION)
+            .filter(|reduced| {
+                reduced.report.triangles_after as f64 <= previous as f64 * (1.0 - LOD_MIN_REDUCTION)
             });
-        let Some((reduced, report)) = reduced else {
-            warnings.push(json!(format!(
+        let Some(reduced) = reduced else {
+            stopped = Some(json!(format!(
                 "Saved {} of {} detail levels. The next one would look almost the same as the last.",
                 level - 1,
                 plan.lods
             )));
             break;
         };
-        previous = report.triangles_after;
-        let textures = TextureOptions {
-            max_size: (plan.textures.max_size >> level)
-                .max(LOD_MIN_TEXTURE_SIZE.min(plan.textures.max_size)),
-            ..plan.textures
-        };
+        previous = reduced.report.triangles_after;
+        levels.push(reduced);
+    }
+
+    execution.stage("optimize_textures")?;
+    let sizes: Vec<u32> = (0..=levels.len())
+        .map(|level| {
+            (plan.textures.max_size >> level).max(LOD_MIN_TEXTURE_SIZE.min(plan.textures.max_size))
+        })
+        .collect();
+    let textures = ConvertedTextures::new(&mesh, plan.textures, &sizes, || execution.checkpoint())?;
+
+    execution.stage("optimize_mesh")?;
+    let output = finish(&mesh, &plan, &textures, 0, &mut steps)?;
+    let mut warnings: Vec<Value> = steps.warnings().collect();
+    warnings.extend(stopped);
+    let mut attachments = Vec::new();
+    let mut lods = Vec::new();
+    for (index, reduced) in levels.into_iter().enumerate() {
+        execution.checkpoint()?;
+        let level = index + 1;
+        let (reduced, report) = reduced.apply(&mesh)?;
+        let triangles = report.triangles_after;
         let mut steps = Steps::default();
         steps.done(MeshOperation::Simplify.id(), report)?;
-        let bytes = finish(&reduced, &plan, textures, &mut steps, execution)?;
+        let bytes = finish(&reduced, &plan, &textures, level, &mut steps)?;
         let kind = format!("lod_{level}");
         lods.push(json!({
             "level": level,
             "artifact_kind": kind,
-            "triangles": previous,
+            "triangles": triangles,
             "byte_size": bytes.len(),
-            "texture_size": textures.max_size,
+            "texture_size": sizes[level],
             "steps": steps.0,
         }));
         attachments.push(Attachment {
@@ -215,17 +236,17 @@ pub(super) fn prepare(
     })
 }
 
-/// The edits every file needs once its triangles are final.
+/// The edits every file needs once its triangles are final. `level` 0 is the
+/// model itself.
 fn finish(
     mesh: &[u8],
     plan: &Plan,
-    textures: TextureOptions,
+    textures: &ConvertedTextures,
+    level: usize,
     steps: &mut Steps,
-    execution: JobExecution<'_>,
 ) -> CoreResult<Vec<u8>> {
-    execution.stage("optimize_textures")?;
     let step = MeshOperation::OptimizeTextures.id();
-    let mut mesh = match optimize_textures_glb(mesh, textures, || execution.checkpoint())? {
+    let mut mesh = match textures.apply(mesh, level)? {
         Some((output, report)) => {
             steps.done(step, report)?;
             output
@@ -236,7 +257,6 @@ fn finish(
         }
     };
 
-    execution.stage("optimize_mesh")?;
     let (output, report) = optimize_render_glb(&mesh, DEFAULT_OVERDRAW_THRESHOLD)?;
     mesh = output;
     steps.done(MeshOperation::OptimizeRendering.id(), report)?;
@@ -319,6 +339,55 @@ mod tests {
             inspect_asset("a.glb", &output.glb).unwrap().metadata["compressed"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn every_level_has_textures_of_half_the_size() {
+        use meshharbor_atlas_baker::glb::{GlbFile, append_view, view_range};
+
+        let mut source = GlbFile::parse(&grid(40)).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(700, 700, |x, y| image::Rgb([x as u8, y as u8, 9]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let binary = source.binary.as_mut().unwrap();
+        let view = append_view(&mut source.document, binary, png.get_ref(), None).unwrap();
+        source.document["buffers"][0]["byteLength"] = json!(binary.len());
+        source.document["images"] = json!([{"bufferView": view, "mimeType": "image/png"}]);
+        source.document["textures"] = json!([{"source": 0}]);
+        source.document["materials"] =
+            json!([{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]);
+        source.document["meshes"][0]["primitives"][0]["material"] = json!(0);
+
+        let options =
+            json!({"preset": "game", "target_triangles": 1500, "texture_size": 512, "lods": 3});
+        let output = prepare(
+            &source.write().unwrap(),
+            serde_json::from_value(options).unwrap(),
+            JobExecution::default(),
+        )
+        .unwrap();
+        let files = std::iter::once(&output.glb)
+            .chain(output.attachments.iter().map(|file| &file.bytes))
+            .map(|file| GlbFile::parse(file).unwrap());
+        let mut sizes = Vec::new();
+        for file in files {
+            let view = file.document["images"][0]["bufferView"].as_u64().unwrap() as usize;
+            let binary = file.binary.unwrap();
+            let png = &binary[view_range(&file.document, view, binary.len()).unwrap()];
+            sizes.push(image::load_from_memory(png).unwrap().width());
+        }
+        // The last level is not smaller than the smallest useful texture.
+        assert_eq!(sizes, [512, 256, 128, 128][..sizes.len()]);
+        assert!(sizes.len() > 2, "{:#}", output.report);
+        for (level, size) in output.report["lods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&sizes[1..])
+        {
+            assert_eq!(level["texture_size"], *size);
+        }
     }
 
     #[test]

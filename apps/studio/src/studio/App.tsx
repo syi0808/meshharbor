@@ -46,6 +46,7 @@ import { useAssetExport } from './useAssetExport';
 import { useAssetImport } from './useAssetImport';
 import { useAssetLibrary } from './useAssetLibrary';
 import { useAssetSelection } from './useAssetSelection';
+import { useBackgroundRemoval } from './useBackgroundRemoval';
 import { useComparisonPreview } from './useComparisonPreview';
 import { useEngineConnection, useEngineSession } from './useEngineConnection';
 import { useEngineResource } from './useEngineResource';
@@ -53,10 +54,11 @@ import { useGenerationForm } from './useGenerationForm';
 import { useJobDialogs } from './useJobDialogs';
 import { useJobFeed } from './useJobFeed';
 import { useMeshToolForm } from './useMeshToolForm';
-import { useQuadriflowInstall } from './useQuadriflowInstall';
 import { EngineConnections } from './useRetryAfterReconnect';
 import { jobsFromLocation, useStudioRoute } from './useStudioRoute';
 import { useTrackedJob } from './useTrackedJob';
+import { VariantPicker } from './VariantPicker';
+import { otherVariants, variantJobs } from './variants';
 import type { Inspector } from './workbench-state';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 
@@ -165,13 +167,6 @@ export function App() {
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
   if (form.source && !isSavedReference(form.source)) referenceNames.set(form.source.id, form.source.name);
 
-  const quadriflow = useQuadriflowInstall({
-    api, available: runtime?.quadriflow_backend?.install_available === true,
-    onInstalled: () => {
-      void refreshRuntime();
-      void refreshOperations();
-    },
-  });
   const files = useAssetExport({ api, connected });
   const loadPreview = useMemo(() => createPreviewLoader(
     // Read the connection when a load starts. Depending on it here would reload
@@ -394,6 +389,11 @@ export function App() {
     }
   }
 
+  const backgroundRemoval = useBackgroundRemoval(api, rememberJob, (original, cutOut) => {
+    library.merge(cutOut);
+    form.exchangeImage(original.id, cutOut);
+  });
+
   const imports = useAssetImport({
     api, connected, busy, setBusy, library, selection, form,
     onOffline: () => openSettings('models'),
@@ -445,7 +445,7 @@ export function App() {
 
   function runRuntimeAction(backend: RuntimeBackendId, action: RuntimeAction) {
     startRuntimeAction(() => api.installCatalogModel(
-      backend, action === 'install-gated', action === 'multiview' ? 'multiview' : 'base',
+      backend, action === 'install-gated', action === 'multiview' || action === 'camera' ? action : 'base',
     ));
   }
 
@@ -455,9 +455,10 @@ export function App() {
     generateInFlight.current = true;
     setBusy(true);
     try {
-      const nextJob = await api.createModelGenerationJob(request.input, request.backend, request.parameters);
+      const jobs = await api.createModelGenerationJobs(request.input, request.backend, request.parameters, request.count);
+      const nextJob = jobs[0];
       form.markSubmitted();
-      trackGeneration(nextJob);
+      jobs.forEach(trackGeneration);
       selectPendingModel(nextJob, true);
       const label = generationLabel(request.input.kind);
       if (nextJob.state === 'succeeded') {
@@ -466,6 +467,8 @@ export function App() {
         notify('error', `${label} failed.`, nextJob.error?.message);
       } else if (nextJob.state === 'cancelled') {
         notify('info', cancelJobNotice(nextJob));
+      } else if (jobs.length > 1) {
+        notify('info', `Generating ${jobs.length} models, one after another.`, 'Compare them above the preview when they are done.');
       } else {
         notify('info', `${label} ${nextJob.state === 'queued' ? 'queued' : 'started'}.`,
           nextJob.input_asset_name ?? (request.input.kind === 'image' ? referenceNames.get(request.input.asset_id) : undefined));
@@ -475,6 +478,31 @@ export function App() {
     } finally {
       generateInFlight.current = false;
       setBusy(false);
+    }
+  }
+
+  const variants = variantJobs(recentJobs, { job: selectedPendingJob, assetId: selectedId }, assets);
+
+  function showVariant(variant: Job) {
+    const asset = assets.find(candidate => candidate.id === variant.result?.asset_id);
+    if (asset) selectAsset(asset);
+    else selectPendingModel(variant);
+  }
+
+  /** Keeps one model of a set: stops the unfinished ones and moves the rest to Trash. */
+  async function keepVariant(assetId: string) {
+    if (busy || !connected) return;
+    const { unfinished, assetIds } = otherVariants(variants, assetId);
+    setBusy(true);
+    try {
+      for (const other of unfinished) recordStop(await api.cancelJob(other.id));
+      for (const id of assetIds) library.merge(await api.organize(id, { action: 'trash' }));
+      notify('success', 'Kept this model.', assetIds.length ? 'The others are in Trash. Restore them in Inventory → Manage library.' : undefined);
+    } catch (cause) {
+      notify('error', 'Could not remove the other models.', cause instanceof Error ? cause.message : undefined);
+    } finally {
+      setBusy(false);
+      await refreshInventory();
     }
   }
 
@@ -550,26 +578,26 @@ export function App() {
   const inspectorFooter = inspector === 'generation' && (canGenerate || generatedAssetId)
     && <SidebarFooter className="shrink-0 border-t px-4 py-3">
       {canGenerate && <ActionButton disabled={!form.request || busy || form.justSubmitted || !connected}
-        onClick={() => void generate()}>Generate 3D</ActionButton>}
+        onClick={() => void generate()}>{form.count > 1 ? `Generate ${form.count} models` : 'Generate 3D'}</ActionButton>}
       {generationResult && generatedAssetId && <Button variant="secondary" disabled={busy || isRunning}
         onClick={() => void openRecentJob(generationResult.id)}>View generated model</Button>}
     </SidebarFooter>;
   const inspectorPanel = <InspectorPanel tool={inspector} connected={connected} runtime={runtimeStatus} operations={operationStatus} footer={inspectorFooter}>
     {inspector === 'generation'
-      ? <GenerationInspector form={form} load={loadPreview} disabled={busy || isRunning}
+      ? <GenerationInspector form={form} load={loadPreview} removal={backgroundRemoval} disabled={busy || isRunning}
           unavailable={runtime !== null && catalog !== null && !canGenerate} cloudAvailable={!!runtime?.cloud_models?.length}
           onImport={imports.importFiles} onDropImage={attachInventoryReference} openSettings={openSettings} />
       : <MeshToolInspector tool={inspector} form={meshForm} asset={selectedAsset} mesh={mesh}
           runtime={runtime} operations={operations} connected={connected} busy={busy} runningOperation={isRunning ? job.operation : null}
-          canSimplify={canSimplify} installingBackend={quadriflow.installing}
+          canSimplify={canSimplify}
           onChooseModel={browseModels} onSimplify={simplify} onRun={runMeshOperation}
           onRenderViews={() => startEdit(id => api.createRepartViewsJob(id), 'Could not start rendering the views.')}
-          onInstallBackend={quadriflow.install} openSettings={openSettings} />}
+          openSettings={openSettings} />}
   </InspectorPanel>;
 
   const libraryPanel = sidebar.panel === 'jobs'
     ? <JobsPanel api={api} events={events} jobs={historyJobs} historyPage={historyPage}
-        localActivities={[settingsActivity, imports.activity, quadriflow.activity, files.activity].filter(activity => activity !== null)}
+        localActivities={[settingsActivity, imports.activity, files.activity].filter(activity => activity !== null)}
         focusedJobId={route.focusedJobId} selectedGeneration={selectedPendingJob}
         connection={connection} loaded={jobFeedLoaded} unavailable={jobFeedFailed} resultBlocked={isRunning} retryBlocked={busy || isRunning}
         operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={session.reconnect}
@@ -591,7 +619,7 @@ export function App() {
   return <EngineConnections value={session.connections}>
     {toaster}
     <SettingsPage api={api} section={settingsSection} backendId={route.settingsBackend} runtime={runtime} runtimeFailed={runtimeStatus.failed}
-      connection={connection} busy={busy || isRunning || quadriflow.installing}
+      connection={connection} busy={busy || isRunning}
       jobs={recentJobs} operationLabel={studioOperationLabel} onJobDetails={showDetails}
       theme={theme} onThemeChange={setTheme}
       onVisit={openSettings} onClose={route.closeSettings}
@@ -609,6 +637,9 @@ export function App() {
           tools={<ToolRail current={inspector} onChoose={setInspector} />} content={libraryPanel}>
           <section className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-muted dark:bg-neutral-800"
             aria-label={selectedPendingJob ? 'Pending model preview' : selectedAsset ? 'Selected asset' : 'Start a model'}>
+            {variants.length > 0 && <VariantPicker variants={variants} disabled={busy || isRunning || !connected}
+              shown={variants.find(variant => selectedPendingJob ? variant.id === selectedPendingJob.id : variant.result?.asset_id === selectedId)}
+              onShow={showVariant} onKeep={assetId => void keepVariant(assetId)} />}
             {selectedPendingJob ? <Empty className="m-auto min-h-0 w-full overflow-auto">
               <EmptyHeader>
                 <EmptyMedia variant="icon"><CubeIcon aria-hidden="true" /></EmptyMedia>

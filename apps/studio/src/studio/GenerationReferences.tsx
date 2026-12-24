@@ -5,9 +5,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Field, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { HelpTip } from './HelpTip';
 import { STUDIO_IMAGE_DRAG_TYPE } from './reference-drag';
 import type { Asset, OrbitCamera, PosedGenerationInput, PosedViewMode } from './types';
+import type { BackgroundRemoval } from './useBackgroundRemoval';
 import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 
 type CameraDraft = Record<keyof OrbitCamera, string>;
@@ -99,14 +101,15 @@ function ReferencePreview({ image, load }: { image: Asset; load: LoadReference }
   </figure>;
 }
 
-function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onClear }: {
-  image: ReferenceImage | null; load: LoadReference; disabled: boolean; name?: string;
+function ReferencePicker({ image, load, removal, disabled, name, onPick, onDropImage, onClear }: {
+  image: ReferenceImage | null; load: LoadReference; removal: BackgroundRemoval; disabled: boolean; name?: string;
   onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
   const action = image ? 'Replace reference' : 'Choose reference';
+  const removing = image !== null && removal.imageId === image.id;
   return <div className="grid min-w-0 gap-2 rounded-md border border-dashed border-muted-foreground/40 p-2 data-[over=true]:border-primary data-[over=true]:bg-accent"
     data-over={over} role="group" aria-label={name ? `Drop image for ${name}` : 'Drop a reference image'}
     onDragOver={event => {
@@ -135,13 +138,18 @@ function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onC
       <Button variant="outline" size="sm" aria-label={name ? `${action}: ${name}` : undefined} disabled={disabled} onClick={() => input.current?.click()}>
         <ImageSquareIcon data-icon="inline-start" aria-hidden="true" />{action}
       </Button>
+      {image && !isSavedReference(image) && image.metadata.operation !== 'image.matte' && <Button variant="outline" size="sm"
+        aria-label={name ? `Remove background: ${name}` : undefined} disabled={disabled || removal.imageId !== null}
+        title="Cuts out the object. The original image stays in Inventory." onClick={() => void removal.remove(image)}>
+        {removing && <Spinner aria-hidden="true" />}{removing ? 'Removing background…' : 'Remove background'}
+      </Button>}
       {image && <Button variant="ghost" size="sm" disabled={disabled} onClick={onClear}>Clear</Button>}
     </div>
   </div>;
 }
 
-export function SingleReference({ image, load, disabled, onPick, onDropImage, onClear }: {
-  image: ReferenceImage | null; load: LoadReference; disabled: boolean; onPick: (files: File[]) => void; onClear: () => void;
+export function SingleReference({ image, load, removal, disabled, onPick, onDropImage, onClear }: {
+  image: ReferenceImage | null; load: LoadReference; removal: BackgroundRemoval; disabled: boolean; onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
   return <Card size="sm" role="region" aria-label="Reference image" className="min-w-0 gap-2">
@@ -151,12 +159,12 @@ export function SingleReference({ image, load, disabled, onPick, onDropImage, on
       </CardTitle>
       {!image && <CardDescription>PNG or JPEG</CardDescription>}
     </CardHeader>
-    <CardContent><ReferencePicker image={image} load={load} disabled={disabled} onPick={onPick} onDropImage={onDropImage} onClear={onClear} /></CardContent>
+    <CardContent><ReferencePicker image={image} load={load} removal={removal} disabled={disabled} onPick={onPick} onDropImage={onDropImage} onClear={onClear} /></CardContent>
   </Card>;
 }
 
-export function PosedReferences({ mode, views, maxViews, load, disabled, onPick, onDropImage, onChange }: {
-  mode: PosedViewMode; views: ViewDraft[]; maxViews: number; load: LoadReference; disabled: boolean;
+export function PosedReferences({ mode, views, maxViews, load, removal, disabled, onPick, onDropImage, onChange }: {
+  mode: PosedViewMode; views: ViewDraft[]; maxViews: number; load: LoadReference; removal: BackgroundRemoval; disabled: boolean;
   onPick: (files: File[], index?: number) => void; onChange: (views: ViewDraft[]) => void;
   onDropImage: (id: string, index: number) => void;
 }) {
@@ -186,7 +194,7 @@ export function PosedReferences({ mode, views, maxViews, load, disabled, onPick,
       return <FieldSet className="min-w-0 items-start gap-3 rounded-md border p-3" key={index}>
         <FieldLegend variant="label" className="mb-0 px-1">{label}</FieldLegend>
         <FieldGroup className="gap-3">
-          <ReferencePicker image={view.image} name={label} load={load} disabled={disabled}
+          <ReferencePicker image={view.image} name={label} load={load} removal={removal} disabled={disabled}
             onPick={files => onPick(files, index)} onDropImage={id => onDropImage(id, index)} onClear={() => update(index, { ...view, image: null })} />
           {custom && <FieldGroup className="grid grid-cols-2 gap-2">
             {cameraFields.map(field => {

@@ -1,4 +1,4 @@
-import { isActiveJob, isGenerationOperation } from './api';
+import { isActiveJob, isGenerationOperation } from './api.ts';
 import type { Job } from './types';
 
 export const JOB_PAGE_SIZE = 20;
@@ -18,7 +18,6 @@ const stageLabels: Partial<Record<string, string>> = {
   prepare_source: 'Checking out pinned source',
   install_dependencies: 'Installing model dependencies',
   download_models: 'Downloading pinned model files',
-  convert_models: 'Converting model weights',
   verify_models: 'Verifying model files',
   prepare_uv: 'Preparing uv',
   prepare_python: 'Checking existing Python environment',
@@ -34,6 +33,9 @@ const stageLabels: Partial<Record<string, string>> = {
   verify_weights: 'Verifying model files',
   verify_checkpoint: 'Verifying checkpoint checksum',
   convert_checkpoint: 'Converting checkpoint',
+  load_image: 'Reading the image',
+  find_subject: 'Finding the subject',
+  remove_background: 'Cutting out the subject',
   load_mesh: 'Loading source mesh',
   process_mesh: 'Processing mesh',
   clean_up_mesh: 'Cleaning up faces',
@@ -70,7 +72,14 @@ const stageLabels: Partial<Record<string, string>> = {
   texture_conditioning: 'Preparing textures',
   texture_flow: 'Generating textures',
   texture_decode: 'Decoding textures',
+  background_removal: 'Removing the background',
+  mesh_conditioning: 'Reading the source shape',
+  vertex_flow: 'Generating vertices',
+  vertex_decode: 'Decoding vertices',
+  topology_flow: 'Generating topology',
+  topology_decode: 'Connecting vertices',
   text_conditioning: 'Encoding text prompt',
+  generate_structure: 'Building coarse 3D structure',
   generate_latents: 'Generating shape latents',
   generate_mesh: 'Generating mesh',
   mesh_export: 'Exporting geometry GLB',
@@ -98,13 +107,26 @@ export function jobStage(job: Job): string {
       if (job.operation.includes('install_models')) return 'Checking cache and downloading weights';
       if (job.operation.endsWith('install_multiview')) return 'Checking cache and downloading multiview weights';
       if (job.operation.endsWith('_setup') || job.operation.endsWith('.setup')) return 'Setting up local runtime';
-      if (job.operation.endsWith('convert_naf')) return 'Converting checkpoint';
       return 'Processing model';
   }
 }
 
 export function lastGenerationStage(job: Job): string | undefined {
   return isGenerationOperation(job.operation) && job.stage ? jobStepLabel(job.stage) : undefined;
+}
+
+/** How far the current stage is, from 0 to 100, for a stage that counts its steps. */
+export function stagePercent(job: Job): number | null {
+  const progress = job.state === 'running' ? job.stage_progress : null;
+  return progress && progress.total > 0 ? Math.min(100, Math.round(progress.done / progress.total * 100)) : null;
+}
+
+/** The time that a running job still needs, from earlier jobs of its kind. */
+export function remainingTime(job: Job, now: number): string | null {
+  if (job.state !== 'running' || job.expected_end === undefined) return null;
+  const left = job.expected_end - now;
+  if (left < 5000) return 'Almost done';
+  return left < 60_000 ? 'Less than a minute left' : `About ${Math.round(left / 60_000)} min left`;
 }
 
 function timestamp(value: string | null | undefined): number | null {

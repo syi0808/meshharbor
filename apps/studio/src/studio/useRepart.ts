@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { engineProblem, type MeshHarborApi } from './api';
-import { NOTHING_SELECTED, type PartSelection } from './repart';
+import { NOTHING_SELECTED, repartParameters, type PartSelection } from './repart';
 import type { RepartViews } from './types';
 
 /** The rendered views of a model and the part selected in them. Without `check`, the views are left alone. */
@@ -33,6 +33,8 @@ export function useRepart(api: MeshHarborApi, assetId: string | null, check: boo
     select(selection: PartSelection) { if (assetId !== null) setSelected({ assetId, selection }); },
     loadView: useCallback((view: number, signal: AbortSignal) => assetId === null
       ? Promise.reject(new Error('Choose a 3D model first.')) : api.repartView(assetId, view, signal), [api, assetId]),
+    loadPreview: useCallback((selection: PartSelection, signal: AbortSignal) => assetId === null
+      ? Promise.reject(new Error('Choose a 3D model first.')) : api.previewRepart(assetId, repartParameters(selection), signal), [api, assetId]),
   };
 }
 

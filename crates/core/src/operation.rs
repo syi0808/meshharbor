@@ -3,7 +3,7 @@ mod mesh_operation;
 mod prepare;
 
 pub use mesh::DEFAULT_SIMPLIFY_MAX_ERROR;
-pub(crate) use mesh::mesh_source_artifact;
+pub(crate) use mesh::{mesh_source_artifact, parse_options};
 pub use mesh_operation::MeshOperation;
 pub use prepare::MAX_LODS;
 
@@ -17,15 +17,17 @@ use serde_json::{Value, json};
 
 use crate::{
     Asset, AssetKind, AtlasBakeError, CoreError, CoreResult, GenerationInput, GenerationInputMode,
-    GenerationOptions, GenerationResult, HuggingFaceAccess, HuggingFaceConnection,
-    IMAGE_GENERATION_OPERATION, MODEL_GENERATION_OPERATION, Pixal3dCudaRuntimeManager,
-    Pixal3dMlxRuntime, Pixal3dProfile, Pixal3dRuntimeManager, QuadriFlowBackendStatus,
-    QuadriFlowInstallResult, RuntimeSetupReport, Store, external_generation, geosam2_install,
-    inspect_asset, install_bundled_quadriflow_sidecar,
+    GenerationOptions, GenerationResult, IMAGE_GENERATION_OPERATION, IMAGE_MATTE_OPERATION,
+    MESH_COMPARE_OPERATION, MODEL_GENERATION_OPERATION, ModelCatalogEntry, OptionalPackage,
+    RuntimeJobKind, Store,
+    backend::{
+        BACKENDS, Backend, BackendStatus, Family, ManagedRuntime, account::sign_in_required, status,
+    },
+    generation::require_ready,
+    inspect_asset,
     job_execution::JobExecution,
-    lato2::{self, Lato2Runtime},
     model_environment::{ModelEnvironment, ModelEnvironmentStatus},
-    model_storage::model_path,
+    repart_session::RepartSession,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -43,17 +45,20 @@ pub struct RuntimeDoctor {
     pub platform: String,
     pub environment: ModelEnvironmentStatus,
     pub operations: Vec<String>,
-    pub model_backends: Vec<Value>,
-    pub model_catalog: Vec<Value>,
-    pub quadriflow_backend: QuadriFlowBackendStatus,
+    pub model_backends: Vec<BackendStatus>,
+    pub model_catalog: Vec<ModelCatalogEntry>,
     pub notes: Vec<String>,
 }
 
+/// A host executable must run the QuadriFlow solver when it is started with
+/// [`QUADRIFLOW_WORKER_ARG`](crate::QUADRIFLOW_WORKER_ARG), as MeshHarbor does.
 #[derive(Clone)]
 pub struct OperationCore {
     store: Arc<Store>,
-    linked_quadriflow_worker: Option<PathBuf>,
+    // Found once, so that replacing a running executable does not break retopology.
+    quadriflow_worker: PathBuf,
     pub(crate) mlx_samples: Arc<crate::generation::MlxSampleCache>,
+    pub(crate) repart_session: Arc<RepartSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,53 +69,16 @@ pub struct MeshOperationResult {
 
 impl OperationCore {
     pub fn open(root: impl AsRef<Path>) -> CoreResult<Self> {
-        Ok(Self::with_store(Arc::new(Store::open(root)?)))
-    }
-
-    pub fn with_store(store: Arc<Store>) -> Self {
-        Self {
-            store,
-            linked_quadriflow_worker: None,
+        Ok(Self {
+            store: Arc::new(Store::open(root)?),
+            quadriflow_worker: std::env::current_exe()?,
             mlx_samples: Arc::default(),
-        }
-    }
-
-    /// Enable the linked solver in a host executable implementing the private worker entry point.
-    pub fn with_linked_quadriflow_worker(mut self) -> CoreResult<Self> {
-        self.linked_quadriflow_worker = Some(std::env::current_exe()?);
-        Ok(self)
+            repart_session: Arc::default(),
+        })
     }
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
-    }
-
-    pub fn quadriflow_backend_status(&self) -> QuadriFlowBackendStatus {
-        if self.linked_quadriflow_worker.is_some() {
-            return QuadriFlowBackendStatus {
-                backend_id: "quadriflow".into(),
-                status: "ready".into(),
-                available: true,
-                managed: false,
-                sidecar_source: None,
-                install_available: false,
-                message: "QuadriFlow is built into this MeshHarbor executable.".into(),
-                next_step: "No separate installation is needed.".into(),
-            };
-        }
-        crate::quadriflow_installer::quadriflow_backend_status(self.store.data_root())
-    }
-
-    pub fn install_quadriflow_backend(&self) -> CoreResult<QuadriFlowInstallResult> {
-        let status = self.quadriflow_backend_status();
-        if !status.install_available {
-            return Err(CoreError::OperationUnavailable(format!(
-                "{} {}",
-                status.message, status.next_step
-            )));
-        }
-        install_bundled_quadriflow_sidecar(self.store.data_root())
-            .map_err(|error| CoreError::OperationUnavailable(error.to_string()))
     }
 
     pub fn import_asset(&self, name: &str, bytes: &[u8]) -> CoreResult<Asset> {
@@ -132,12 +100,7 @@ impl OperationCore {
                 profile.id
             )));
         }
-        if lato2::is_backend(profile.id) {
-            Lato2Runtime::require_image(self.store.root(), profile.id)?;
-        } else if let Some(external) = external_generation::ExternalProfile::find(profile.id) {
-            external.require_ready(self.store.root())?;
-        }
-        Ok(())
+        require_ready(self.store.root(), profile.backend, options).map(drop)
     }
 
     pub fn check_model_generation(
@@ -163,12 +126,7 @@ impl OperationCore {
                 }
             }
         }
-        if lato2::is_backend(profile.id) {
-            Lato2Runtime::require_image(self.store.root(), profile.id)?;
-        } else if let Some(external) = external_generation::ExternalProfile::find(profile.id) {
-            external.require_ready(self.store.root())?;
-        }
-        Ok(())
+        require_ready(self.store.root(), profile.backend, options).map(drop)
     }
 
     pub fn generate_model(
@@ -266,10 +224,6 @@ impl OperationCore {
         )
     }
 
-    pub fn setup_pixal3d_mlx_environment(&self) -> CoreResult<RuntimeSetupReport> {
-        Pixal3dRuntimeManager::new(self.store.root()).setup_environment()
-    }
-
     pub fn setup_model_environment(&self) -> CoreResult<ModelEnvironmentStatus> {
         ModelEnvironment::prepare(self.store.root(), JobExecution::default())
     }
@@ -278,211 +232,89 @@ impl OperationCore {
         ModelEnvironment::detect(self.store.root())
     }
 
-    pub fn validate_runtime_job(&self, kind: crate::RuntimeJobKind) -> CoreResult<()> {
-        if matches!(kind, crate::RuntimeJobKind::EnvironmentSetup) {
+    pub fn validate_runtime_job(&self, kind: RuntimeJobKind) -> CoreResult<()> {
+        if kind == RuntimeJobKind::EnvironmentSetup {
             return Ok(());
         }
         let root = self.store.root();
         ModelEnvironment::require(root)?;
-        if kind.downloads_weights() {
-            let token = Pixal3dProfile::for_accelerator(kind.backend_id()).hf_token(root);
-            if !token
-                .metadata()
-                .is_ok_and(|file| file.is_file() && file.len() > 0)
-            {
-                return Err(huggingface_sign_in_required());
-            }
+        let backend = Backend::require(kind.backend_id())?;
+        if !backend.accelerator.has_token(root) {
+            return Err(sign_in_required());
         }
         Ok(())
     }
 
-    pub fn run_runtime_job(&self, kind: crate::RuntimeJobKind, job_id: &str) -> CoreResult<Value> {
-        use crate::RuntimeJobKind;
+    pub fn run_runtime_job(&self, kind: RuntimeJobKind, job_id: &str) -> CoreResult<Value> {
         let root = self.store.root();
         let execution = JobExecution::for_job(&self.store, job_id);
         self.validate_runtime_job(kind)?;
-        if kind.downloads_weights() {
-            execution.stage("check_huggingface_login")?;
-            let connection = match Pixal3dProfile::for_accelerator(kind.backend_id()) {
-                Pixal3dProfile::Mlx => {
-                    Pixal3dRuntimeManager::new(root).huggingface_connection(None)
-                }
-                Pixal3dProfile::Cuda => {
-                    Pixal3dCudaRuntimeManager::new(root).huggingface_connection(None)
-                }
-            }?;
-            if connection != HuggingFaceConnection::Connected {
-                return Err(huggingface_sign_in_required());
-            }
+        if kind == RuntimeJobKind::EnvironmentSetup {
+            let environment = ModelEnvironment::prepare(root, execution)?;
+            return Ok(serde_json::to_value(environment)?);
         }
-        let report = match kind {
-            RuntimeJobKind::EnvironmentSetup => {
-                return Ok(serde_json::to_value(ModelEnvironment::prepare(
-                    root, execution,
-                )?)?);
+        let backend = Backend::require(kind.backend_id())?;
+        execution.stage("check_huggingface_login")?;
+        backend.accelerator.require_connection(root)?;
+        self.repart_session.stop();
+        let runtime = ManagedRuntime::new(root, backend);
+        match kind {
+            RuntimeJobKind::InstallPackage(_, package) => {
+                runtime.install_package(package, execution)?;
             }
-            RuntimeJobKind::CudaInstallMultiview => Pixal3dCudaRuntimeManager::new(root)
-                .install_multiview_models_tracked(true, execution),
-            RuntimeJobKind::InstallCatalogModel(backend) => {
-                if let Ok(profile) = Pixal3dProfile::from_backend(backend) {
-                    return Ok(serde_json::to_value(
-                        self.install_pixal3d_catalog(profile, execution)?,
-                    )?);
-                }
-                if let Some(profile) = geosam2_install::Profile::find(backend) {
-                    return profile.install(root, execution);
-                }
-                return external_generation::ExternalProfile::find(backend)
-                    .ok_or_else(|| CoreError::InvalidInput("Unknown model backend.".into()))?
-                    .install(root, execution);
-            }
-        }?;
-        Ok(serde_json::to_value(report)?)
+            _ => runtime.install(execution)?,
+        }
+        Ok(json!({
+            "backend_id": backend.id,
+            "status": "ready",
+            "runtime_root": runtime.root(),
+        }))
     }
 
-    fn install_pixal3d_catalog(
-        &self,
-        profile: Pixal3dProfile,
-        execution: JobExecution<'_>,
-    ) -> CoreResult<RuntimeSetupReport> {
-        let root = self.store.root();
-        execution.stage("check_model_access")?;
-        let access = match profile {
-            Pixal3dProfile::Mlx => Pixal3dRuntimeManager::new(root).huggingface_model_access(),
-            Pixal3dProfile::Cuda => Pixal3dCudaRuntimeManager::new(root).huggingface_model_access(),
-        }?;
-        if access != HuggingFaceAccess::Verified {
-            return Err(CoreError::OperationUnavailable(
-                "Verify Hugging Face access to DINOv3 before installing Pixal3D.".into(),
-            ));
-        }
-        match profile {
-            Pixal3dProfile::Mlx => {
-                let manager = Pixal3dRuntimeManager::new(root);
-                manager.setup_environment_tracked(execution)?;
-                manager.install_models_tracked(true, true, execution)
-            }
-            Pixal3dProfile::Cuda => {
-                let manager = Pixal3dCudaRuntimeManager::new(root);
-                if !manager.readiness().environment_ready {
-                    manager.setup_environment_tracked(execution)?;
-                }
-                manager.install_models_tracked(true, true, execution)
-            }
-        }
-    }
-
+    /// The job that installs a backend, if this computer can run it.
     pub fn catalog_install_job(
         &self,
         backend: &str,
         confirm_gated_access: bool,
-    ) -> CoreResult<crate::RuntimeJobKind> {
-        if let Ok(profile) = Pixal3dProfile::from_backend(backend) {
-            if !confirm_gated_access {
-                return Err(CoreError::InvalidInput(
-                    "Confirm access to DINOv3 before installing Pixal3D.".into(),
-                ));
-            }
-            let supported = match profile {
-                Pixal3dProfile::Mlx => cfg!(all(target_os = "macos", target_arch = "aarch64")),
-                Pixal3dProfile::Cuda => {
-                    Pixal3dCudaRuntimeManager::new(self.store.root()).host_supported()
-                }
-            };
-            if !supported {
-                return Err(CoreError::OperationUnavailable(format!(
-                    "{backend} is not supported on this host."
-                )));
-            }
-            return Ok(crate::RuntimeJobKind::InstallCatalogModel(
-                profile.backend(),
-            ));
-        }
-        if let Some(profile) = geosam2_install::Profile::find(backend) {
-            profile.require_supported(self.store.root())?;
-            return Ok(crate::RuntimeJobKind::InstallCatalogModel(profile.id()));
-        }
-        let profile = external_generation::ExternalProfile::find(backend)
-            .ok_or_else(|| CoreError::InvalidInput("Unknown model backend.".into()))?;
-        if profile.needs_dinov3() && !confirm_gated_access {
-            return Err(CoreError::InvalidInput(
-                "Confirm access to DINOv3 before installing TRELLIS.2.".into(),
-            ));
-        }
-        if !profile.host_supported()
-            || (profile.id.ends_with("-cuda")
-                && !Pixal3dCudaRuntimeManager::new(self.store.root()).host_supported())
-        {
-            return Err(CoreError::OperationUnavailable(format!(
-                "{} is not supported on this host.",
-                profile.accelerator
+    ) -> CoreResult<RuntimeJobKind> {
+        let backend = Backend::require(backend)?;
+        if backend.family.needs_dinov3() && !confirm_gated_access {
+            return Err(CoreError::InvalidInput(format!(
+                "Confirm access to DINOv3 before installing {}.",
+                backend.id
             )));
         }
-        Ok(crate::RuntimeJobKind::InstallCatalogModel(profile.id))
+        backend.accelerator.require_host()?;
+        Ok(RuntimeJobKind::InstallModel(backend.id))
+    }
+
+    /// The job that adds optional model files to an installed backend.
+    pub fn package_install_job(
+        &self,
+        backend: &str,
+        package: OptionalPackage,
+    ) -> CoreResult<RuntimeJobKind> {
+        let backend = Backend::require(backend)?;
+        if !backend.supports(package) {
+            return Err(CoreError::InvalidInput(format!(
+                "{} does not have this optional package.",
+                backend.id
+            )));
+        }
+        backend.accelerator.require_host()?;
+        Ok(RuntimeJobKind::InstallPackage(backend.id, package))
     }
 
     pub fn remove_model_files(&self, backend: &str) -> CoreResult<()> {
-        let root = self.store.root();
-        if geosam2_install::Profile::find(backend).is_some() {
-            return geosam2_install::remove_weights(root);
-        }
-        if let Some(profile) = external_generation::ExternalProfile::find(backend) {
-            return profile.remove_models(root);
-        }
-        Pixal3dProfile::from_backend(backend)?.remove_models(root)
-    }
-
-    pub fn install_pixal3d_mlx_models(
-        &self,
-        confirm_large_download: bool,
-        confirm_gated_access: bool,
-    ) -> CoreResult<RuntimeSetupReport> {
-        Pixal3dRuntimeManager::new(self.store.root())
-            .install_models(confirm_large_download, confirm_gated_access)
-    }
-
-    pub fn convert_pixal3d_mlx_naf(&self) -> CoreResult<RuntimeSetupReport> {
-        Pixal3dRuntimeManager::new(self.store.root()).convert_naf()
-    }
-
-    pub fn login_pixal3d_mlx_huggingface(&self) -> CoreResult<()> {
-        Pixal3dRuntimeManager::new(self.store.root()).login_huggingface()
-    }
-
-    pub fn setup_pixal3d_cuda_environment(&self) -> CoreResult<RuntimeSetupReport> {
-        Pixal3dCudaRuntimeManager::new(self.store.root()).setup_environment()
-    }
-
-    pub fn install_pixal3d_cuda_models(
-        &self,
-        confirm_large_download: bool,
-        confirm_gated_access: bool,
-    ) -> CoreResult<RuntimeSetupReport> {
-        Pixal3dCudaRuntimeManager::new(self.store.root())
-            .install_models(confirm_large_download, confirm_gated_access)
-    }
-
-    pub fn login_pixal3d_cuda_huggingface(&self) -> CoreResult<()> {
-        Pixal3dCudaRuntimeManager::new(self.store.root()).login_huggingface()
-    }
-
-    fn quadriflow_ready(&self) -> bool {
-        self.linked_quadriflow_worker.is_some()
-            || crate::quadriflow::quadriflow_sidecar_available_at(self.store.data_root())
+        self.repart_session.stop();
+        ManagedRuntime::new(self.store.root(), Backend::require(backend)?).remove_model_files()
     }
 
     pub fn list_operations(&self) -> Vec<OperationDescriptor> {
-        let root = self.store.root();
-        let generation_ready = Pixal3dMlxRuntime::discover(root).readiness().ready
-            || Pixal3dCudaRuntimeManager::new(root).readiness().ready
-            || external_generation::PROFILES.iter().any(|profile| {
-                crate::generation_catalog::generation_profile(profile.id).is_some()
-                    && if lato2::is_backend(profile.id) {
-                        Lato2Runtime::image_ready(root, profile.id)
-                    } else {
-                        profile.is_ready(root)
-                    }
-            });
+        let generation_ready = BACKENDS
+            .iter()
+            .filter(|backend| backend.family.input_mode().is_some())
+            .any(|backend| ManagedRuntime::new(self.store.root(), backend).is_ready());
         self.operation_descriptors(generation_ready)
     }
 
@@ -493,187 +325,42 @@ impl OperationCore {
             OperationDescriptor { id: MODEL_GENERATION_OPERATION.into(), title: "Generate 3D model".into(), category: "generation".into(), summary: "Generate a local GLB with a ready backend that supports the requested input. Inference does not install packages or download weights.".into(), implemented: generation_ready },
         ];
         operations.extend(self.mesh_operation_descriptors());
+        operations.push(OperationDescriptor { id: MESH_COMPARE_OPERATION.into(), title: "Compare models".into(), category: "mesh".into(), summary: "Measure the surface distance, normal agreement and size of a model against another model or version. Changes nothing.".into(), implemented: true });
+        operations.push(OperationDescriptor { id: IMAGE_MATTE_OPERATION.into(), title: "Remove background".into(), category: "image".into(), summary: "Save a copy of an image in which everything but its subject is transparent, optionally cropped to it. Runs a small bundled model on the CPU.".into(), implemented: true });
         operations.push(OperationDescriptor { id: "texture.bake".into(), title: "Texture bake".into(), category: "texture".into(), summary: "Generic high-to-low and arbitrary texture baking is not implemented; uv.unwrap only rebakes supported same-mesh embedded base-color and metallic/roughness PNG maps.".into(), implemented: false });
         operations
     }
 
     pub fn runtime_doctor(&self) -> RuntimeDoctor {
         let environment = ModelEnvironment::status(self.store.root());
-        let cuda_manager = Pixal3dCudaRuntimeManager::new(self.store.root());
-        let (cuda_supported, cuda) = cuda_manager.readiness_with_host();
-        let cuda = Some(cuda);
-        let mlx_runtime = Pixal3dMlxRuntime::discover(self.store.root());
-        let mlx = Some(mlx_runtime.readiness());
-        let shared_cache = crate::huggingface_download::shared_hub_cache();
-        let mut model_backends = Vec::new();
-        if let Some(readiness) = &cuda {
-            model_backends.push(json!({
-                "id": readiness.backend_id,
-                "generation": crate::generation_catalog::generation_profile(&readiness.backend_id),
-                "local_files": Pixal3dProfile::Cuda.local_files(self.store.root()),
-                "account_tools_ready": cuda_supported && (environment.ready || readiness.environment_ready || crate::huggingface_browser::access_python(cuda_manager.runtime_root()).is_some()),
-                "pixal3d_cache": crate::huggingface_download::pixal_cache_status(&cuda_manager.home_path(), shared_cache.as_deref()),
-                "multiview_ready": readiness.ready && crate::huggingface_download::multiview_files_present(&cuda_manager.home_path()),
-                "optional_packages": ["multiview"],
-                "ready": readiness.ready,
-                "status": if readiness.ready { "ready_paths_unverified" }
-                    else if !cuda_supported { "unsupported_host_or_nvidia_gpu_missing" }
-                    else if !readiness.environment_ready { "environment_setup_required" }
-                    else if readiness.models_downloaded { "model_files_present_environment_unverified" }
-                    else { "model_download_required" },
-                "validation_level": readiness.validation_level,
-                "installable": cuda_supported,
-                "weights_included": false,
-                "downloads_enabled": cuda_supported && !readiness.ready,
-                "managed_install": true,
-                "managed_ready": readiness.ready,
-                "environment_ready": readiness.environment_ready,
-                "model_files_ready": readiness.model_files_ready,
-                "models_downloaded": readiness.models_downloaded,
-                "gated_model_access_required": readiness.gated_model_access_required,
-                "runtime_root": readiness.runtime_root,
-                "model_paths": [model_path(cuda_manager.home_path().join(".cache/huggingface/hub"))],
-                "python": readiness.python,
-                "missing": readiness.missing,
-                "license_notice": "MeshHarbor's Elastic License 2.0 covers its own code. Upstream runtime and checkpoint terms remain separate and pending review. User confirmation and gated access are required before model downloads.",
-            }));
-        }
-        if let Some(readiness) = &mlx {
-            model_backends.push(json!({
-                "id": readiness.backend_id,
-                "generation": crate::generation_catalog::generation_profile(&readiness.backend_id),
-                "local_files": Pixal3dProfile::Mlx.local_files(self.store.root()),
-                "account_tools_ready": cfg!(all(target_os = "macos", target_arch = "aarch64")) && (environment.ready || readiness.environment_ready || crate::huggingface_browser::access_python(Pixal3dRuntimeManager::new(self.store.root()).runtime_root()).is_some()),
-                "pixal3d_cache": crate::huggingface_download::pixal_cache_status(&mlx_runtime.home, shared_cache.as_deref()),
-                "ready": readiness.ready,
-                "status": if readiness.ready {
-                    "ready_paths_unverified"
-                } else if readiness.environment_ready {
-                    if readiness.naf_conversion_required {
-                        "naf_conversion_required"
-                    } else if readiness.models_downloaded {
-                        "model_files_present_environment_unverified"
-                    } else {
-                        "model_download_required"
-                    }
-                } else {
-                    "environment_setup_required"
-                },
-                "validation_level": readiness.validation_level,
-                "installable": cfg!(all(target_os = "macos", target_arch = "aarch64")),
-                "weights_included": false,
-                "downloads_enabled": cfg!(all(target_os = "macos", target_arch = "aarch64")) && !readiness.ready,
-                "managed_install": true,
-                "managed_ready": readiness.ready,
-                "environment_ready": readiness.environment_ready,
-                "model_files_ready": readiness.model_files_ready,
-                "models_downloaded": readiness.models_downloaded,
-                "naf_conversion_required": readiness.naf_conversion_required,
-                "conversion_enabled": readiness.conversion_enabled,
-                "runtime_root": readiness.runtime_root,
-                "model_paths": [model_path(mlx_runtime.weights.clone()), model_path(mlx_runtime.home.join(".cache/huggingface/hub"))],
-                "python": readiness.python,
-                "gated_model_access_required": readiness.gated_model_access_required,
-                "missing": readiness.missing,
-            }));
-        }
-        model_backends.extend(external_generation::PROFILES.iter().map(|profile| {
-            let mut status = profile.status(self.store.root(), cuda_supported);
-            if lato2::is_backend(profile.id) {
-                let mesh_ready = Lato2Runtime::discover(self.store.root(), profile.id).is_some();
-                let image_ready = Lato2Runtime::image_ready(self.store.root(), profile.id);
-                status["mesh_to_mesh_ready"] = json!(mesh_ready);
-                status["ready"] = json!(image_ready);
-                if image_ready && status["managed_ready"] != true {
-                    status["status"] = json!("ready_paths_unverified");
-                }
-            }
-            status
-        }));
-        model_backends.extend(
-            geosam2_install::PROFILES
-                .into_iter()
-                .map(|profile| profile.status(self.store.root(), cuda_supported)),
-        );
-        for backend in &mut model_backends {
-            backend["requires_huggingface_login"] = json!(true);
-        }
-        let generation_ready = model_backends.iter().any(|backend| {
-            backend["ready"] == true
-                && backend["id"]
-                    .as_str()
-                    .and_then(crate::generation_catalog::generation_profile)
-                    .is_some()
-        });
+        let model_backends = status::all(self.store.root());
+        let generation_ready = model_backends
+            .iter()
+            .any(|backend| backend.ready && backend.generation.is_some());
         let supported = self
             .operation_descriptors(generation_ready)
             .into_iter()
             .filter(|item| item.implemented)
             .map(|item| item.id)
             .collect();
-        let pixal3d: Value =
-            serde_json::from_str(include_str!("../../../registry/models/pixal3d.json"))
-                .expect("bundled Pixal3D registry must be valid JSON");
-        let pixal3d_backends = pixal3d["backends"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|backend| backend["id"].as_str())
-            .map(|profile| format!("pixal3d-{profile}"))
-            .collect::<Vec<_>>();
         RuntimeDoctor {
             status: "ready_for_mesh_operations".into(),
             platform: std::env::consts::OS.to_string(),
             environment,
             operations: supported,
             model_backends,
-            model_catalog: vec![
-                json!({
-                    "id": pixal3d["id"],
-                    "title": pixal3d["title"],
-                    "status": pixal3d["status"],
-                    "category": "generation",
-                    "backend_ids": pixal3d_backends,
-                }),
-                json!({
-                    "id": "trellis2", "title": "TRELLIS.2", "status": "experimental_opt_in",
-                    "category": "generation", "backend_ids": ["trellis2-mlx", "trellis2-cuda"], "output": "textured_glb",
-                }),
-                json!({
-                    "id": "triposg", "title": "TripoSG", "status": "experimental_opt_in",
-                    "category": "generation", "backend_ids": ["triposg-mlx", "triposg-cuda"], "output": "geometry_glb",
-                }),
-                json!({
-                    "id": "lato2", "title": "LATO.2", "status": "experimental_opt_in",
-                    "category": "generation", "backend_ids": lato2::BACKENDS, "output": "geometry_glb",
-                }),
-                json!({
-                    "id": "trellis-text", "title": "TRELLIS Text Large", "status": "experimental_opt_in",
-                    "backend_ids": [external_generation::TRELLIS_TEXT_MLX_ID, external_generation::TRELLIS_TEXT_CUDA_ID],
-                    "category": "generation", "output": "geometry_glb",
-                }),
-                json!({
-                    "id": "geosam2", "title": "GeoSAM2", "status": "experimental_opt_in",
-                    "category": "repart", "backend_ids": geosam2_install::PROFILES.map(geosam2_install::Profile::id),
-                }),
-            ],
-            quadriflow_backend: self.quadriflow_backend_status(),
+            model_catalog: Family::ALL.map(Family::catalog_entry).into(),
             notes: vec![
                 "Managed model installation requires the shared Python and uv environment and a verified Hugging Face login. In Studio, set up Environment, sign in under Connections, then choose Install model. Existing offline generation is not gated on sign-in.".into(),
                 "The Rust core includes CPU mesh simplification, conservative cleanup, xatlas UV atlas rebaking, render cache/overdraw optimization, and required KHR_meshopt_compression output; this does not yet constitute a full cross-platform Studio or one-file distribution.".into(),
-                "QuadriFlow retopology is unavailable in this build: adjacent executables are ignored, and the in-process signature/provenance verifier has no approved sidecar to accept because the trusted manifest is empty. Backend status and an install request are exposed, but readiness and installation stay fail-closed until a verified managed release is available. It accepts one closed static triangle mesh; textured input needs POSITION, TEXCOORD_0, optional NORMAL, and the supported embedded base-color/metallic-roughness PNG maps. Supported maps are projected with distance, facing-normal, coverage, and opposing-shell ambiguity gates into the triangulated GLB preview only; the separate OBJ retains quad topology without UVs or appearance. Other maps/attributes are rejected, and self-intersection freedom or measured surface-error tolerance is not certified.".into(),
+                "QuadriFlow retopology is built in and runs in a separate process. It accepts one closed static triangle mesh; textured input needs POSITION, TEXCOORD_0, optional NORMAL, and the supported embedded base-color/metallic-roughness PNG maps. Supported maps are projected with distance, facing-normal, coverage, and opposing-shell ambiguity gates into the triangulated GLB preview only; the separate OBJ retains quad topology without UVs or appearance. Other maps/attributes are rejected, and self-intersection freedom or measured surface-error tolerance is not certified.".into(),
                 "xatlas UV rebaking is limited to one static mesh/primitive/material with embedded PNG base-color and metallic/roughness maps; it repacks the same mesh's existing appearance and is not high-to-low projection. Unsupported tangents, extensions, external images, and other material maps are rejected.".into(),
-                "Pixal3D CUDA setup is Linux x86_64/NVIDIA only, runs a PyTorch CUDA/SDPA preflight, and resolves upstream's unpinned ranges into an app-private per-install uv.lock; this is not a repository-wide reproducibility guarantee. The combined Studio install may download 25–30 GB. Pixal3D MLX remains Apple Silicon only. Neither backend readiness proves output quality or general GPU memory fit; the latest CUDA source has not been revalidated end-to-end on a GPU.".into(),
-                "TRELLIS Text, TRELLIS.2, and TripoSG are opt-in installs in Studio. The engine provisions an isolated environment and downloads pinned snapshots after explicit consent. Existing operator-provisioned runtimes are kept separately; readiness does not prove license compliance, memory fit, or inference quality.".into(),
-                "GeoSAM2 installs its backend and the shared checkpoint in one opt-in job. Repart also needs Blender 4.2 or later to render the views in which a part is selected, and a C++ compiler for a small upstream extension.".into(),
+                "MLX backends need Apple Silicon with macOS 15 or later. CUDA backends need Linux x86_64 with an NVIDIA GPU. Readiness means that the pinned packages and model files are in place; it does not prove output quality, memory fit, or license compliance.".into(),
+                "Repart also needs Blender 4.2 or later to render the views in which a part is selected.".into(),
                 "MeshHarbor's Elastic License 2.0 covers its own code. Third-party runtime and model terms, including DINOv3 and NAF, remain separate; gated access is user-controlled. See THIRD-PARTY-NOTICES.md.".into(),
             ],
         }
     }
-}
-
-fn huggingface_sign_in_required() -> CoreError {
-    CoreError::OperationUnavailable("Sign in to Hugging Face in Studio → Settings → Connections before installing model weights.".into())
 }
 
 pub(crate) fn map_atlas_bake_error(error: AtlasBakeError) -> CoreError {
@@ -707,6 +394,8 @@ mod tests {
         assert!(doctor.operations.contains(&"mesh.voxel_remesh".to_string()));
         assert!(doctor.operations.contains(&"render.optimize".to_string()));
         assert!(doctor.operations.contains(&"mesh.compress".to_string()));
+        assert!(doctor.operations.contains(&"mesh.compare".to_string()));
+        assert!(doctor.operations.contains(&"image.matte".to_string()));
         assert!(
             !core
                 .list_operations()
@@ -714,30 +403,7 @@ mod tests {
                 .any(|operation| operation.id == "mesh.separate_parts")
         );
         assert!(doctor.operations.contains(&"uv.unwrap".to_string()));
-        assert_eq!(
-            doctor.operations.contains(&"mesh.retopology".to_string()),
-            crate::quadriflow::quadriflow_sidecar_available_at(core.store.data_root())
-        );
-        assert_eq!(
-            core.list_operations()
-                .iter()
-                .find(|operation| operation.id == "mesh.retopology")
-                .unwrap()
-                .implemented,
-            crate::quadriflow::quadriflow_sidecar_available_at(core.store.data_root())
-        );
-        assert_eq!(
-            doctor.quadriflow_backend.available,
-            crate::quadriflow::quadriflow_sidecar_available_at(core.store.data_root())
-        );
-        assert!(!doctor.quadriflow_backend.available);
-        if !doctor.quadriflow_backend.install_available {
-            assert!(matches!(
-                core.install_quadriflow_backend(),
-                Err(CoreError::OperationUnavailable(_))
-            ));
-            assert!(!root.join("backends").exists());
-        }
+        assert!(doctor.operations.contains(&"mesh.retopology".to_string()));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

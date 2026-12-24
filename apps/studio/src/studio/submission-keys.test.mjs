@@ -31,7 +31,7 @@ test('generation sends one key per submission and leaves other requests without 
     return answer();
   };
   const api = new MeshHarborApi();
-  const generate = prompt => api.createModelGenerationJob({ kind: 'text', prompt }, 'tripo-h35', {});
+  const generate = prompt => api.createModelGenerationJobs({ kind: 'text', prompt }, 'tripo-h35', {});
 
   await assert.rejects(generate('A cup'), TypeError);
   answer = () => Promise.resolve(Response.json({ id: 'job' }, { status: 202 }));

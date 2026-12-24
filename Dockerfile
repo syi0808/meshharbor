@@ -6,7 +6,9 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release --package meshharbor --bin meshharbor
+RUN cargo build --locked --release --package meshharbor --bin meshharbor \
+    && find runtimes \( -path '*/licenses/*' -o -name README.md \) -type f -print0 \
+        | tar --create --null --files-from=- | tar --extract --one-top-level=/runtime-notices
 
 FROM debian:bookworm-slim
 
@@ -21,8 +23,14 @@ COPY --from=build /src/target/release/meshharbor /usr/local/bin/meshharbor
 COPY --from=build /src/LICENSE /src/THIRD-PARTY-NOTICES.md /usr/share/doc/meshharbor/
 COPY --from=build /src/docs/licenses/meshharbor-mit.txt /usr/share/doc/meshharbor/docs/licenses/
 COPY --from=build /src/apps/studio/THIRD-PARTY-NOTICES.md /src/apps/studio/THIRD-PARTY-LICENSES.txt /usr/share/doc/meshharbor/apps/studio/
-COPY --from=build /src/runtimes/pixal3d/THIRD-PARTY-NOTICES.md /usr/share/doc/meshharbor/runtimes/pixal3d/
-COPY --from=build /src/runtimes/pixal3d/THIRD-PARTY-LICENSES/ /usr/share/doc/meshharbor/runtimes/pixal3d/THIRD-PARTY-LICENSES/
+COPY --from=build /src/crates/core/models/u2netp/README.md /src/crates/core/models/u2netp/LICENSE /src/crates/core/models/u2netp/LICENSE-rembg /usr/share/doc/meshharbor/crates/core/models/u2netp/
+COPY --from=build /src/crates/quadriflow-sys/THIRD_PARTY_NOTICES.md /usr/share/doc/meshharbor/crates/quadriflow-sys/
+COPY --from=build /src/crates/quadriflow-sys/src/BOOST-LICENSE_1_0.txt /usr/share/doc/meshharbor/crates/quadriflow-sys/src/
+COPY --from=build /src/crates/quadriflow-sys/vendor/eigen/COPYING.* /usr/share/doc/meshharbor/crates/quadriflow-sys/vendor/eigen/
+COPY --from=build /src/crates/quadriflow-sys/vendor/lemon/LICENSE /usr/share/doc/meshharbor/crates/quadriflow-sys/vendor/lemon/
+COPY --from=build /src/crates/quadriflow-sys/vendor/pcg32/LICENSE /usr/share/doc/meshharbor/crates/quadriflow-sys/vendor/pcg32/
+COPY --from=build /src/crates/quadriflow-sys/vendor/quadriflow/LICENSE.txt /usr/share/doc/meshharbor/crates/quadriflow-sys/vendor/quadriflow/
+COPY --from=build /runtime-notices/ /usr/share/doc/meshharbor/
 
 ENV MESHHARBOR_HOME=/data
 USER meshharbor:meshharbor

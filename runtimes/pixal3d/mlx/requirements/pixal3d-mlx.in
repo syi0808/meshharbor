@@ -1,0 +1,9 @@
+mlx==0.33.0
+numpy
+scipy
+pillow
+opencv-python-headless
+safetensors
+trimesh
+xatlas
+fast-simplification

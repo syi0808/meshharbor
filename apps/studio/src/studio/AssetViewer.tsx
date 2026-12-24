@@ -16,6 +16,7 @@ import { notify } from './notify';
 import { OperationReport } from './OperationReport';
 import type { createPreviewLoader } from './preview-requests';
 import { PreviewSurface } from './PreviewSurface';
+import { ShapeDifference } from './ShapeDifference';
 import type { StudioTheme } from './theme';
 import type { Asset, Job } from './types';
 import type { AssetExport } from './useAssetExport';
@@ -79,7 +80,10 @@ export function AssetViewer({
       tabIndex={pair ? 0 : undefined} className="flex min-h-0 flex-1 flex-col">
       <PreviewSurface asset={asset} comparison={comparison?.preview ?? null} loadModel={loadPreview} onError={reportPreviewError} theme={theme} />
     </div>
-    {comparison && <ComparisonStats source={comparison.preview.sourceAsset} result={comparison.result} />}
+    {comparison && <ComparisonStats source={comparison.preview.sourceAsset} result={comparison.result}>
+      <ShapeDifference key={`${comparison.preview.sourceAsset.id}:${comparison.result.id}`} api={api} sourceId={comparison.preview.sourceAsset.id} resultId={comparison.result.id}
+        disabled={!connected} />
+    </ComparisonStats>}
     <AssetFacts asset={asset} />
     {report && <OperationReport report={report} />}
     <FileActions api={api} asset={asset} files={files} connected={connected} busy={busy} loading={loadingSide !== null}
@@ -87,14 +91,14 @@ export function AssetViewer({
   </div>;
 }
 
-function ComparisonStats({ source, result }: { source: Asset; result: Asset }) {
+function ComparisonStats({ source, result, children }: { source: Asset; result: Asset; children: ReactNode }) {
   const before = source.metadata.triangles;
   const after = result.metadata.triangles;
   const sizes = formatVersionSizes(source.byte_size, result.byte_size);
-  if (typeof before !== 'number' && !sizes) return null;
   return <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t bg-card px-3 py-2 text-xs tabular-nums text-muted-foreground [&_strong]:font-medium [&_strong]:text-foreground" role="group" aria-label="Original to result comparison">
     {typeof before === 'number' && typeof after === 'number' && <span>Triangles <strong>{before.toLocaleString()} → {after.toLocaleString()}</strong></span>}
     {sizes && <span>GLB size <strong>{sizes}</strong></span>}
+    {children}
   </div>;
 }
 

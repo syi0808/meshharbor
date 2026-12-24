@@ -1,8 +1,7 @@
 import { expect } from '@playwright/test';
+import { backend, catalogModel, modelEnvironment, runtimeReport } from './runtime-fixture.mjs';
 import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
-
-const readyEnvironment = { ready: true, python_versions: ['3.10', '3.12'] };
 
 test('the desktop library opens on first visit and remembers a collapsed dock', async ({ page, studioOrigin }) => {
   await page.goto(studioOrigin);
@@ -51,12 +50,10 @@ test('Jobs and model logs show saved failures in a details popup', async ({ page
     id: 'failed-download', operation: 'runtime.pixal3d.install_models', state: 'failed', progress: 0,
     created_at: '1', updated_at: '2', error: { message: 'Local cache is unavailable.' },
   };
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos',
-    environment: readyEnvironment,
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', backend_ids: ['pixal3d-mlx'] }],
-    model_backends: [{ id: 'pixal3d-mlx', installable: true }],
-  } }));
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx'])],
+    model_backends: [backend('pixal3d-mlx')],
+  }) }));
   await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill({ json: [recorded] }));
   await page.route('**/api/v1/runtime/pixal3d-mlx/jobs', route => route.fulfill({ json: [recorded] }));
   await page.goto(studioOrigin);
@@ -74,9 +71,9 @@ test('Jobs and model logs show saved failures in a details popup', async ({ page
   await page.keyboard.press('Escape');
   await expect(detailsButton).toBeFocused();
   await page.goto(studioOrigin + '/settings/storage');
-  const backend = page.getByRole('article', { name: 'Pixal3D · Apple MLX' });
-  await backend.getByRole('button', { name: 'Recent logs' }).click();
-  const activityRow = backend.getByRole('listitem');
+  const card = page.getByRole('article', { name: 'Pixal3D · Apple MLX' });
+  await card.getByRole('button', { name: 'Recent logs' }).click();
+  const activityRow = card.getByRole('listitem');
   await expect(activityRow).toHaveAttribute('data-slot', 'item');
   await expect(activityRow.getByText('Download MLX models')).toBeVisible();
   await expect(activityRow.getByText(recorded.error.message)).toHaveCount(0);
@@ -103,17 +100,14 @@ test('Models aligns accelerator cards and installs a catalog model after consent
     unsupportedLogRequests++;
     return route.fulfill({ json: [unsupportedJob] });
   });
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos',
-    environment: readyEnvironment,
-    model_catalog: [{ id: 'trellis-text', title: 'TRELLIS Text Large', backend_ids: ['trellis-text-cuda', 'trellis-text-mlx'] }],
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('trellis-text', 'TRELLIS Text Large', ['trellis-text-cuda', 'trellis-text-mlx'])],
     model_backends: [
-      { id: 'trellis-text-mlx', model_paths: paths, managed_install: true, installable: true, downloads_enabled: !installed, ready: installed,
-        license_notice: notice, source: { repository: 'https://github.com/example/text-model', revision: 'fixed-revision' },
-        local_files: { remove_models_available: installed, model_files_managed: true } },
-      { id: 'trellis-text-cuda', model_paths: ['/local/meshharbor/trellis-text-cuda/weights'], managed_install: true, installable: false },
+      backend('trellis-text-mlx', { model_paths: paths, ready: installed, license_notice: notice,
+        local_files: { remove_models_available: installed } }),
+      backend('trellis-text-cuda', { model_paths: ['/local/meshharbor/trellis-text-cuda/weights'], installable: false, status: 'unsupported_host' }),
     ],
-  } }));
+  }) }));
   await page.route('**/api/v1/runtime/trellis-text-mlx/install', route => {
     expect(route.request().method()).toBe('POST');
     expect(route.request().postDataJSON()).toEqual({ confirmed: true, confirm_gated_access: false, package: 'base' });
@@ -129,7 +123,7 @@ test('Models aligns accelerator cards and installs a catalog model after consent
   await logsLoaded;
   const mlx = page.getByRole('article', { name: 'TRELLIS Text Large · Apple MLX' });
   const cuda = page.getByRole('article', { name: 'TRELLIS Text Large · NVIDIA CUDA' });
-  await expect(mlx.getByText('Available to download')).toBeVisible();
+  await expect(mlx.getByText('Available to install')).toBeVisible();
   await expect(mlx.getByText('Model file locations', { exact: true })).toHaveCount(0);
   await expect(mlx.getByText(notice)).toHaveCount(0);
   await expect(mlx.getByRole('checkbox')).toHaveCount(0);
@@ -152,7 +146,6 @@ test('Models aligns accelerator cards and installs a catalog model after consent
   const confirm = installDialog.getByRole('button', { name: 'Install model' });
   await expect(installDialog).toContainText('TRELLIS Text Large · Apple MLX');
   await expect(installDialog).toContainText(notice);
-  await expect(installDialog.getByRole('link', { name: 'Review upstream source and terms' })).toHaveAttribute('href', 'https://github.com/example/text-model/tree/fixed-revision');
   await expect(confirm).toBeDisabled();
   await consent.check();
   await expect(confirm).toBeEnabled();
@@ -177,17 +170,14 @@ test('Models aligns accelerator cards and installs a catalog model after consent
   await expect(cuda.getByRole('button', { name: 'Recent logs' })).toHaveCount(0);
 });
 
-test('Pixal3D offers one install for runtime, weights, and MLX conversion', async ({ page, studioOrigin }) => {
+test('Pixal3D offers one install for runtime and weights', async ({ page, studioOrigin }) => {
   const job = { id: 'pixal-install', operation: 'runtime.models.install', state: 'queued', progress: 0,
     parameters: { backend_id: 'pixal3d-mlx' }, created_at: '1', updated_at: '1' };
   const submitted = [];
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos', environment: readyEnvironment,
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', backend_ids: ['pixal3d-mlx'] }],
-    model_backends: [{ id: 'pixal3d-mlx', installable: true, downloads_enabled: true,
-      gated_model_access_required: true, requires_huggingface_login: true,
-      huggingface: { account: 'connected', model_access: 'verified' } }],
-  } }));
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx'])],
+    model_backends: [backend('pixal3d-mlx', { gated_model_access_required: true })],
+  }) }));
   await page.route('**/api/v1/runtime/pixal3d-mlx/*', route => {
     if (route.request().method() !== 'POST') return route.fallback();
     submitted.push(new URL(route.request().url()).pathname);
@@ -202,7 +192,6 @@ test('Pixal3D offers one install for runtime, weights, and MLX conversion', asyn
   await profile.getByRole('button', { name: 'Install model', exact: true }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Install model?' });
   const confirm = dialog.getByRole('button', { name: 'Install model', exact: true });
-  await expect(dialog).toContainText('Includes NAF conversion.');
   await expect(confirm).toBeDisabled();
   expect(submitted).toEqual([]);
   await dialog.getByRole('checkbox').check();
@@ -220,19 +209,17 @@ test('Repart installs the GeoSAM2 backend and weights in one job', async ({ page
     id: 'geosam2-install', operation: 'runtime.models.install', state: 'queued', progress: 0,
     parameters: { backend_id: 'geosam2-mlx' }, created_at: '1', updated_at: '1',
   };
-  const runtime = () => ({
-    platform: 'macos',
-    environment: readyEnvironment,
+  const runtime = () => runtimeReport({
     model_catalog: [
-      { id: 'pixal3d', title: 'Pixal3D', category: 'generation', backend_ids: ['pixal3d-mlx'] },
-      { id: 'geosam2', title: 'GeoSAM2', category: 'repart', backend_ids: ['geosam2-mlx', 'geosam2-cuda'], status: 'experimental_opt_in' },
+      catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx']),
+      catalogModel('geosam2', 'GeoSAM2', ['geosam2-mlx', 'geosam2-cuda'], 'repart'),
     ],
     model_backends: [
-      { id: 'pixal3d-mlx', installable: false },
-      { id: 'geosam2-mlx', ready: backendInstalled && weightsDownloaded, installable: true, environment_ready: backendInstalled,
+      backend('pixal3d-mlx', { installable: false }),
+      backend('geosam2-mlx', { ready: backendInstalled && weightsDownloaded, environment_ready: backendInstalled,
         models_downloaded: weightsDownloaded, model_paths: weightsDownloaded ? [checkpoint] : [],
-        local_files: { remove_models_available: weightsDownloaded } },
-      { id: 'geosam2-cuda', ready: false, installable: false },
+        local_files: { remove_models_available: weightsDownloaded } }),
+      backend('geosam2-cuda', { installable: false }),
     ],
   });
   await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtime() }));
@@ -286,7 +273,7 @@ test('Repart installs the GeoSAM2 backend and weights in one job', async ({ page
   const remove = page.getByRole('alertdialog', { name: 'Remove model files?' });
   await expect(remove).toContainText('weights shared by MLX and CUDA');
   await remove.getByRole('button', { name: 'Remove files' }).click();
-  await expect(mlx.getByText('Backend installed')).toBeVisible();
+  await expect(mlx.getByText('Model files needed')).toBeVisible();
   await expect(install).toBeEnabled();
 });
 
@@ -298,15 +285,10 @@ test('a gated catalog install reads server access state and supports an explicit
     id: 'gated-install', operation: 'runtime.models.install', state: 'queued', progress: 0,
     parameters: { backend_id: 'trellis2-mlx' }, created_at: '1', updated_at: '1',
   };
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos',
-    environment: readyEnvironment,
-    model_catalog: [{ id: 'trellis2', title: 'TRELLIS.2', backend_ids: ['trellis2-mlx'] }],
-    model_backends: [
-      { id: 'trellis2-mlx', managed_install: true, installable: true, downloads_enabled: true, gated_model_access_required: true },
-      { id: 'pixal3d-mlx', installable: true, huggingface: { account: 'connected', model_access: modelAccess } },
-    ],
-  } }));
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('trellis2', 'TRELLIS.2', ['trellis2-mlx'])],
+    model_backends: [backend('trellis2-mlx', { gated_model_access_required: true, huggingface: { model_access: modelAccess } })],
+  }) }));
   await page.route('**/api/v1/connections/huggingface/mlx/model-access', async route => {
     expect(route.request().method()).toBe('POST');
     ++checks;
@@ -531,6 +513,7 @@ test('on a narrow viewport setup is accessible without an asset and never starts
   let tokenSaved = false;
   let downloads = 0;
   let modelAccessChecks = 0;
+  const account = () => ({ account: tokenSaved ? 'connected' : 'not_connected', model_access: tokenSaved ? 'verified' : 'not_connected' });
   const createdAt = String(Date.now());
   const setupJob = {
     id: 'setup-mlx',
@@ -540,35 +523,21 @@ test('on a narrow viewport setup is accessible without an asset and never starts
     created_at: createdAt,
     updated_at: createdAt,
   };
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos',
-    status: 'ready_for_mesh_operations',
-    environment: { ...readyEnvironment, ready: finishSetup, uv_found: true, python_versions_found: ['3.12'] },
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    environment: modelEnvironment({ ready: finishSetup }),
     model_catalog: [
-      { id: 'pixal3d', title: 'Pixal3D', status: 'experimental_opt_in', backend_ids: ['pixal3d-mlx', 'pixal3d-cuda'] },
-      { id: 'geosam2', title: 'GeoSAM2', category: 'repart', backend_ids: ['geosam2-mlx'] },
+      catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx', 'pixal3d-cuda']),
+      catalogModel('geosam2', 'GeoSAM2', ['geosam2-mlx'], 'repart'),
     ],
-    model_backends: [{
-      id: 'pixal3d-mlx',
-      installable: true,
-      ready: false,
-      account_tools_ready: finishSetup,
-      downloads_enabled: true,
-      requires_huggingface_login: true,
-      gated_model_access_required: true,
-      weights_included: false,
-      models_downloaded: false,
-      local_files: { token_saved: tokenSaved, credentials_managed: true },
-      huggingface: { account: tokenSaved ? 'connected' : 'not_connected', model_access: tokenSaved ? 'verified' : 'not_connected' },
-      pixal3d_cache: { local_checkpoints: 0, reusable_checkpoints: 7, total_checkpoints: 7 },
-    }, {
-      id: 'pixal3d-cuda',
-      installable: false,
-      weights_included: false,
-    }, {
-      id: 'geosam2-mlx', installable: true, ready: false, requires_huggingface_login: true,
-    }],
-  } }));
+    model_backends: [
+      backend('pixal3d-mlx', {
+        gated_model_access_required: true, local_files: { token_saved: tokenSaved }, huggingface: account(),
+        model_cache: { reusable_checkpoints: 7, total_checkpoints: 7 },
+      }),
+      backend('pixal3d-cuda', { installable: false, huggingface: account() }),
+      backend('geosam2-mlx', { huggingface: account() }),
+    ],
+  }) }));
   await page.route('**/api/v1/runtime/environment/setup', route => {
     expect(route.request().method()).toBe('POST');
     expect(route.request().postDataJSON()).toEqual({ confirmed: true });
@@ -626,8 +595,8 @@ test('on a narrow viewport setup is accessible without an asset and never starts
   await expect(page).toHaveURL(/\/settings\/environment$/);
   const environment = page.getByRole('main', { name: 'Environment' });
   const setup = environment.getByRole('button', { name: 'Set up environment' });
-  await expect(environment).toContainText('Python 3.10 and 3.12');
-  await expect(environment.getByText('Detected: uv, Python 3.12')).toBeVisible();
+  await expect(environment).toContainText('Python 3.13, uv');
+  await expect(environment.getByText('Detected: uv, Python 3.13')).toBeVisible();
   await setup.click();
   const setupDialog = page.getByRole('alertdialog', { name: 'Set up environment?' });
   const confirmSetup = setupDialog.getByRole('button', { name: 'Set up environment' });
@@ -692,18 +661,14 @@ test('a browser sign-in updates settings and DINOv3 can be rechecked manually', 
   let approved = false;
   let tokenSaved = false;
   let modelAccessChecks = 0;
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos',
-    status: 'ready_for_mesh_operations',
-    environment: readyEnvironment,
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', status: 'experimental_opt_in', backend_ids: ['pixal3d-mlx'] }],
-    model_backends: [{
-      id: 'pixal3d-mlx', installable: true, environment_ready: true, downloads_enabled: true,
-      gated_model_access_required: true, requires_huggingface_login: true,
-      local_files: { token_saved: tokenSaved, disconnect_available: tokenSaved, credentials_managed: true },
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx'])],
+    model_backends: [backend('pixal3d-mlx', {
+      gated_model_access_required: true,
+      local_files: { token_saved: tokenSaved, disconnect_available: tokenSaved },
       huggingface: { account: tokenSaved ? 'connected' : 'not_connected', model_access: !tokenSaved ? 'not_connected' : modelAccessChecks ? 'verified' : 'access_denied' },
-    }],
-  } }));
+    })],
+  }) }));
   await page.route('**/api/v1/connections/huggingface/mlx/sessions', route => {
     expect(route.request().method()).toBe('POST');
     cancelled = false;
@@ -748,7 +713,7 @@ test('a browser sign-in updates settings and DINOv3 can be rechecked manually', 
   await expect(connections).not.toContainText('DINOv3');
   await page.getByRole('button', { name: 'Models', exact: true }).click();
   const storage = page.getByRole('article', { name: 'Pixal3D · Apple MLX' });
-  await expect(storage.getByText('Available to download')).toBeVisible();
+  await expect(storage.getByText('Available to install')).toBeVisible();
   expect(modelAccessChecks).toBe(0);
   await storage.getByRole('button', { name: 'Install model' }).click();
   const downloadDialog = page.getByRole('alertdialog', { name: 'Install model?' });
@@ -766,19 +731,16 @@ test('settings deep links and confirmations manage one local profile at a time',
   const modelPath = '/meshharbor/runtimes/pixal3d-mlx/home/.cache/huggingface/hub/models--fixture--a-long-model-directory';
   const calls = [];
   let finishModelRemoval;
-  const runtime = () => ({
-    platform: 'macos',
-    status: 'ready_for_mesh_operations',
-    environment: readyEnvironment,
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', status: 'experimental_opt_in', backend_ids: ['pixal3d-mlx', 'pixal3d-cuda'] }],
-    model_backends: [{
-      id: 'pixal3d-mlx', installable: true, ready: modelsInstalled,
-      gated_model_access_required: true, requires_huggingface_login: true,
-      environment_ready: true, downloads_enabled: !modelsInstalled, models_downloaded: modelsInstalled,
-      model_paths: [modelPath],
-      local_files: { token_saved: tokenSaved, disconnect_available: tokenSaved, remove_models_available: modelsInstalled, credentials_managed: true, model_files_managed: true },
-      huggingface: { account: tokenSaved ? 'unavailable' : 'not_connected', model_access: tokenSaved ? 'verified' : 'not_connected' },
-    }, { id: 'pixal3d-cuda', installable: false }],
+  const runtime = () => runtimeReport({
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx', 'pixal3d-cuda'])],
+    model_backends: [
+      backend('pixal3d-mlx', {
+        ready: modelsInstalled, environment_ready: true, gated_model_access_required: true, model_paths: [modelPath],
+        local_files: { token_saved: tokenSaved, disconnect_available: tokenSaved, remove_models_available: modelsInstalled },
+        huggingface: { account: tokenSaved ? 'unavailable' : 'not_connected', model_access: tokenSaved ? 'verified' : 'not_connected' },
+      }),
+      backend('pixal3d-cuda', { installable: false }),
+    ],
   });
   await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtime() }));
   await page.route('**/api/v1/connections/huggingface/mlx/model-access', route => route.fulfill({ json: 'verified' }));
@@ -850,10 +812,9 @@ test('settings deep links and confirmations manage one local profile at a time',
 
 test('startup tool discovery is provisional and refreshes without a settings action', async ({ page, studioOrigin }) => {
   let detecting = true;
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos', model_backends: [], model_catalog: [], operations: [],
-    environment: { ...readyEnvironment, detecting, ready: false },
-  } }));
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    environment: modelEnvironment({ detecting, ready: false }),
+  }) }));
   await page.goto(studioOrigin + '/settings/environment');
   await expect(page.getByRole('status').filter({ hasText: 'Checking local Python and uv tools…' })).toBeVisible();
   const setup = page.getByRole('button', { name: 'Set up environment' });

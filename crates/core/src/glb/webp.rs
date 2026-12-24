@@ -1,10 +1,23 @@
 //! A safe door to the libwebp encoder.
 
 use super::textures::{Pixels, Role};
-use crate::CoreError;
+use crate::{CoreError, parallel::Stop};
 use libwebp_sys as sys;
+use std::ffi::c_int;
 
-pub(super) fn encode(pixels: &Pixels, role: Role, quality: u8) -> Result<Vec<u8>, CoreError> {
+/// A lossless image can take many seconds, so libwebp asks whether to go on.
+unsafe extern "C" fn go_on(_percent: c_int, picture: *const sys::WebPPicture) -> c_int {
+    // SAFETY: `encode` points this at a `Stop` that outlives the encoder call.
+    let stop = unsafe { &*(*picture).user_data.cast::<Stop>() };
+    stop.check().is_ok().into()
+}
+
+pub(super) fn encode(
+    pixels: &Pixels,
+    role: Role,
+    quality: u8,
+    stop: &Stop,
+) -> Result<Vec<u8>, CoreError> {
     let failed =
         |reason: &str| CoreError::OperationUnavailable(format!("WebP encoding failed ({reason})"));
     let (Ok(width), Ok(height), Ok(stride)) = (
@@ -37,10 +50,12 @@ pub(super) fn encode(pixels: &Pixels, role: Role, quality: u8) -> Result<Vec<u8>
     picture.use_argb = 1;
     picture.width = width;
     picture.height = height;
+    picture.progress_hook = Some(go_on);
+    picture.user_data = std::ptr::from_ref(stop).cast_mut().cast();
     // SAFETY: the buffer holds `height` rows of `stride` bytes, checked above.
     // libwebp only writes to the picture and the writer, which outlive the calls
     // and are released exactly once below.
-    unsafe {
+    let encoded = unsafe {
         let mut writer = std::mem::zeroed::<sys::WebPMemoryWriter>();
         sys::WebPMemoryWriterInit(&mut writer);
         picture.writer = Some(sys::WebPMemoryWrite);
@@ -55,5 +70,7 @@ pub(super) fn encode(pixels: &Pixels, role: Role, quality: u8) -> Result<Vec<u8>
         sys::WebPPictureFree(&mut picture);
         sys::WebPMemoryWriterClear(&mut writer);
         output
-    }
+    };
+    stop.check()?;
+    encoded
 }

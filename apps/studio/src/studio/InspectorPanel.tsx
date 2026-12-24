@@ -22,7 +22,6 @@ export function InspectorPanel({ tool, connected, runtime, operations, footer, c
   const meshTool = meshOperationOptions.find(option => option.id === tool);
   const title = meshTool?.title ?? (tool === 'generation' ? 'Generate model' : 'Optimize mesh');
   const usesModels = tool === 'generation' || tool === 'mesh.retopology_lato2';
-  const needsRuntime = usesModels || tool === 'mesh.retopology';
   return <aside className="flex h-full min-h-0 min-w-0 flex-col" id="workbench-inspector" data-tool={tool}
     aria-labelledby="workbench-inspector-title">
     <SidebarHeader className="shrink-0 flex-row items-center gap-1 border-b px-4 py-2 font-heading text-sm font-medium">
@@ -32,7 +31,7 @@ export function InspectorPanel({ tool, connected, runtime, operations, footer, c
     <ScrollArea key={tool} type="auto" className="min-h-0 min-w-0 flex-1"
       viewportProps={{ tabIndex: 0, role: 'region', 'aria-label': `${title} content`, className: 'overscroll-contain [&>div]:block!' }}>
       {connected && usesModels && runtime.value?.environment?.detecting === true && <p role="status" className="p-4 text-xs">Checking local Python and uv tools…</p>}
-      {connected && needsRuntime && !runtime.value && <div className="grid gap-2 p-4 text-xs" role="status">
+      {connected && usesModels && !runtime.value && <div className="grid gap-2 p-4 text-xs" role="status">
         {runtime.failed ? <>
           Runtime status unavailable. Existing GLBs can still be opened and exported.
           <Button size="sm" variant="outline" onClick={() => void runtime.refresh()}>Retry runtime status</Button>

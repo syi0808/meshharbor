@@ -98,17 +98,9 @@ function announceCompletion(latest: Job, operationLabel: (operation: string) => 
           : 'Model installed and ready for offline generation.')
         : latest.operation === 'runtime.environment.setup'
         ? 'Shared environment is ready. Sign in to Hugging Face in Connections to install models.'
-        : latest.operation === 'runtime.pixal3d.setup'
-        ? 'The isolated Python environment is ready. Connect Hugging Face in Settings before downloading model files.'
-        : latest.operation === 'runtime.pixal3d.install_models'
-          ? 'Pinned model files are ready. MeshHarbor completed the one-time NAF conversion in an isolated tool environment.'
-          : latest.operation === 'runtime.pixal3d.cuda_setup'
-            ? 'The isolated CUDA environment and GPU preflight are ready. Connect Hugging Face in Settings before downloading model files.'
-            : latest.operation === 'runtime.pixal3d.cuda_install_multiview'
-              ? 'Pixal3D multiview weights are ready.'
-            : latest.operation === 'runtime.pixal3d.cuda_install_models'
-              ? 'Pinned CUDA model files are ready. Generation can now run offline on this NVIDIA host.'
-              : 'The NAF checkpoint is converted and the Pixal3D runtime is ready.');
+        : latest.operation === 'runtime.pixal3d.install_camera'
+        ? 'Camera estimation is ready. Set Camera to auto to use it.'
+        : 'Pixal3D multiview weights are ready.');
       return;
     }
     const resultReport = latest.result?.report ?? {};

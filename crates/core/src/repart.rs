@@ -9,18 +9,20 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Artifact, Asset, CoreError, CoreResult, MeshOperation, OperationCore, blender_command,
-    find_blender,
-    geosam2_install::{MANAGED, Runtime, StagedDirectory, ensure_owned},
+    Artifact, Asset, CoreError, CoreResult, MeshOperation, OperationCore,
+    backend::{Family, ManagedRuntime},
+    blender_command, find_blender,
     glb::{prepare_blender_glb, read_single_mesh},
-    job_execution::{CommandOutput, JobExecution},
-    model_storage::managed_directory,
-    operation::mesh_source_artifact,
+    job_execution::{JobExecution, finished},
+    model_storage::{StagedDirectory, managed_directory},
+    operation::{mesh_source_artifact, parse_options},
+    repart_session::RepartSession,
 };
 
 pub const REPART_VIEWS_OPERATION: &str = "mesh.repart_views";
@@ -35,10 +37,13 @@ const MAX_TRIANGLES: usize = 500_000;
 const MAX_VERTICES: usize = 3 * MAX_TRIANGLES;
 
 const RENDER_SCRIPT: &str = include_str!("../../../runtimes/geosam2/render_views.py");
+/// Shared by the backends of GeoSAM2.
+const DIRECTORY: &str = "runtimes/geosam2-managed";
 /// Rename this when the script renders something else than before.
 const VIEWS_DIRECTORY: &str = "views-v1";
 /// Views of one model take about 15 MB.
 const KEPT_MODELS: usize = 4;
+const SEPARATION_LIMIT: Duration = Duration::from_secs(900);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,8 +80,8 @@ impl RepartOptions {
         Ok(())
     }
 
-    pub(crate) fn require_backend(&self, root: &Path) -> CoreResult<Runtime> {
-        Runtime::require(root, &self.backend_id)
+    pub(crate) fn require_backend(&self, root: &Path) -> CoreResult<ManagedRuntime> {
+        ManagedRuntime::select(root, Family::GeoSam2, &self.backend_id)
     }
 
     /// Refuse a selection of empty space, if the views are there to tell.
@@ -100,6 +105,16 @@ impl RepartOptions {
             ));
         }
         Ok(())
+    }
+
+    /// The selection as a worker that is already running expects it.
+    fn request(&self, views: &Path) -> Value {
+        json!({
+            "views": views.to_string_lossy(),
+            "view": self.view,
+            "include": self.include,
+            "exclude": self.exclude,
+        })
     }
 }
 
@@ -209,7 +224,41 @@ impl OperationCore {
     /// Check everything known before the views are rendered.
     pub fn check_repart_views(&self, asset_id: &str) -> CoreResult<()> {
         self.repart_model(asset_id)?;
-        Runtime::require(self.store().root(), "auto").map(drop)
+        ManagedRuntime::select(self.store().root(), Family::GeoSam2, "auto").map(drop)
+    }
+
+    /// The pixels that clicks select in a view, as a PNG file that is white there
+    /// and transparent elsewhere. Takes the parameters of the Repart operation.
+    pub fn preview_repart(&self, asset_id: &str, parameters: Value) -> CoreResult<Vec<u8>> {
+        let options: RepartOptions = parse_options(MeshOperation::Repart, parameters)?;
+        options.validate()?;
+        let model = self.repart_model(asset_id)?;
+        let root = self.store().root();
+        let runtime = options.require_backend(root)?;
+        let views = rendered_views(root, &model.sha256)?.ok_or_else(|| {
+            CoreError::NotFound(
+                "The views of this model are not rendered yet. Render them first.".into(),
+            )
+        })?;
+        options.check_clicks(root, &model.sha256)?;
+        let answer = self
+            .repart_session
+            .preview(&runtime, &options.request(&views))?;
+        if let Some(error) = answer["error"].as_str() {
+            return Err(CoreError::OperationUnavailable(error.into()));
+        }
+        answer["mask"]
+            .as_str()
+            .and_then(|mask| BASE64_STANDARD.decode(mask).ok())
+            .filter(|mask| mask.starts_with(b"\x89PNG"))
+            .ok_or_else(|| {
+                CoreError::OperationUnavailable("GeoSAM2 did not answer with a mask.".into())
+            })
+    }
+
+    /// End the worker that previews keep running, for example at shutdown.
+    pub fn stop_repart_session(&self) {
+        self.repart_session.stop();
     }
 
     pub fn render_repart_views_for_job(&self, asset_id: &str, job_id: &str) -> CoreResult<Value> {
@@ -233,6 +282,7 @@ impl OperationCore {
 /// Separate the selected part. Renders the views first if they are missing.
 pub(crate) fn separate_part(
     root: &Path,
+    session: &RepartSession,
     sha256: &str,
     bytes: &[u8],
     options: &RepartOptions,
@@ -242,30 +292,22 @@ pub(crate) fn separate_part(
     let views = ensure_views(root, sha256, bytes, execution)?;
     options.check_clicks(root, sha256)?;
     execution.stage("separate_part")?;
-    let work = StagedDirectory::create(&root.join(MANAGED), ".work-")?;
+    let work = StagedDirectory::create(&root.join(DIRECTORY), ".work-")?;
     let output = work.0.join("split.glb");
-    let mut command = runtime.worker_command(&work.0)?;
-    command
-        .arg("--views")
-        .arg(views)
-        .args(["--view", &options.view.to_string()]);
-    for (flag, clicks) in [
-        ("--point", &options.include),
-        ("--exclude", &options.exclude),
-    ] {
-        for [x, y] in clicks {
-            command.args([flag, &x.to_string(), &y.to_string()]);
-        }
-    }
-    command.arg("--output").arg(&output);
     let failed = |reason: &str| {
         CoreError::OperationUnavailable(format!("GeoSAM2 could not separate this part. {reason}"))
     };
-    let CommandOutput { stdout, .. } = execution
-        .with_timeout(Duration::from_secs(900))
-        .run(&mut command, true, None, &mut |_| Ok(()))?
-        .ok_or_else(|| failed("It ran out of time."))?;
-    let (unobserved_triangles, triangles_per_part) = match read_report(&stdout) {
+    // The previews may have loaded the model already.
+    let mut turn = session.take_over();
+    let request = json!({"separate": options.request(&views), "output": output.to_string_lossy()});
+    let report = match turn.ask(&runtime, &request, SEPARATION_LIMIT, || {
+        execution.checkpoint()
+    })? {
+        Some(answer) => serde_json::from_value(answer).ok(),
+        None => run_worker(&runtime, &work.0, &views, options, &output, execution)?,
+    };
+    drop(turn);
+    let (unobserved_triangles, triangles_per_part) = match report {
         Some(WorkerReport::Separated {
             unobserved_triangles,
             triangles_per_part,
@@ -282,7 +324,7 @@ pub(crate) fn separate_part(
     Ok((
         glb,
         RepartReport {
-            backend_id: runtime.id(),
+            backend_id: runtime.backend.id,
             view: options.view,
             clicks: options.include.len() + options.exclude.len(),
             part_triangles: count("1"),
@@ -293,6 +335,37 @@ pub(crate) fn separate_part(
     ))
 }
 
+/// Start a worker for this separation only.
+fn run_worker(
+    runtime: &ManagedRuntime,
+    work: &Path,
+    views: &Path,
+    options: &RepartOptions,
+    output: &Path,
+    execution: JobExecution<'_>,
+) -> CoreResult<Option<WorkerReport>> {
+    let mut command = runtime.worker(work)?;
+    command
+        .arg(runtime.backend.id)
+        .arg("--checkpoint")
+        .arg(runtime.geosam2_checkpoint())
+        .arg("--views")
+        .arg(views)
+        .args(["--view", &options.view.to_string()]);
+    for (flag, clicks) in [
+        ("--point", &options.include),
+        ("--exclude", &options.exclude),
+    ] {
+        for [x, y] in clicks {
+            command.args([flag, &x.to_string(), &y.to_string()]);
+        }
+    }
+    command.arg("--output").arg(output);
+    let execution = execution.with_timeout(SEPARATION_LIMIT);
+    let output = finished(execution.run(&mut command, true, None, &mut |_| Ok(()))?)?;
+    Ok(read_report(&output.stdout))
+}
+
 fn read_report(stdout: &[u8]) -> Option<WorkerReport> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -301,7 +374,7 @@ fn read_report(stdout: &[u8]) -> Option<WorkerReport> {
 }
 
 fn rendered_views(root: &Path, sha256: &str) -> CoreResult<Option<PathBuf>> {
-    let relative = format!("{MANAGED}/{VIEWS_DIRECTORY}/{sha256}");
+    let relative = format!("{DIRECTORY}/{VIEWS_DIRECTORY}/{sha256}");
     Ok(managed_directory(root, &relative)?.then(|| root.join(relative)))
 }
 
@@ -325,9 +398,9 @@ fn ensure_views(
         )
     })?;
     execution.stage("render_views")?;
-    ensure_owned(root)?;
-    managed_directory(root, &format!("{MANAGED}/{VIEWS_DIRECTORY}"))?;
-    let directory = root.join(MANAGED).join(VIEWS_DIRECTORY);
+    ManagedRuntime::claim_family(root, Family::GeoSam2)?;
+    managed_directory(root, &format!("{DIRECTORY}/{VIEWS_DIRECTORY}"))?;
+    let directory = root.join(DIRECTORY).join(VIEWS_DIRECTORY);
     fs::create_dir_all(&directory)?;
     let staged = StagedDirectory::create(&directory, ".rendering-")?;
     let views = staged.0.join("views");
@@ -386,10 +459,12 @@ pub(crate) fn forget_views(root: &Path, sha256: &str) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
-    use crate::{LibraryAction, geosam2_install::fake_installation, glb::encode_position_only_glb};
+    use crate::{
+        LibraryAction,
+        backend::{Accelerator, Backend, testing::install_fake},
+        glb::encode_position_only_glb,
+    };
 
     fn tetrahedron() -> Vec<u8> {
         encode_position_only_glb(
@@ -409,8 +484,8 @@ mod tests {
         }
 
         fn add_views(&self, sha256: &str) {
-            ensure_owned(&self.1).unwrap();
-            let views = self.1.join(MANAGED).join(VIEWS_DIRECTORY).join(sha256);
+            ManagedRuntime::claim_family(&self.1, Family::GeoSam2).unwrap();
+            let views = self.1.join(DIRECTORY).join(VIEWS_DIRECTORY).join(sha256);
             fs::create_dir_all(&views).unwrap();
             // A model that fills all but the upper left quarter.
             let picture = image::RgbaImage::from_fn(REPART_VIEW_SIZE, REPART_VIEW_SIZE, |x, y| {
@@ -420,10 +495,9 @@ mod tests {
         }
 
         /// GeoSAM2 with a shell script instead of Python.
-        fn install(&self, python: &str) {
-            let program = fake_installation(&self.1);
-            fs::write(&program, format!("#!/bin/sh\n{python}")).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        fn install(&self, python: &str) -> ManagedRuntime {
+            let backend = Backend::of(Family::GeoSam2, Accelerator::default_for_host());
+            install_fake(&self.1, backend, python)
         }
     }
 
@@ -448,17 +522,15 @@ mod tests {
 
         library.add_views(&model.sha256);
         // The last argument is the output. Everything the worker needs is passed on.
-        library.install(
+        let runtime = library.install(
             r#"for output; do :; done
 echo "$@" > "$HOME/arguments"
-[ -f "$PWD/repart_glb.py" ] || exit 1
 cp "$HOME/result.glb" "$output"
 echo "Exported something else"
 echo '{"backend": "mlx", "unobserved_triangles": 1, "triangles": 4, "parts": 2, "triangles_per_part": {"0": 3, "1": 1}}'
 "#,
         );
-        let home = root.join(MANAGED).join("geosam2-cuda/home");
-        fs::create_dir_all(&home).unwrap();
+        let home = runtime.home();
         let split =
             encode_position_only_glb(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], &[0, 2, 1])
                 .unwrap();
@@ -476,7 +548,7 @@ echo '{"backend": "mlx", "unobserved_triangles": 1, "triangles": 4, "parts": 2, 
         assert!(arguments.contains("--view 3 --point 512 400.5 --exclude 7 8 --output"));
         // Neither the inputs nor the worker stay behind.
         assert!(
-            fs::read_dir(root.join(MANAGED))
+            fs::read_dir(root.join(DIRECTORY))
                 .unwrap()
                 .flatten()
                 .all(|entry| !entry.file_name().to_string_lossy().starts_with(".work-"))
@@ -495,6 +567,60 @@ echo '{"backend": "mlx", "unobserved_triangles": 1, "triangles": 4, "parts": 2, 
         ));
         library.install("exit 1");
         assert!(separate().is_err());
+    }
+
+    #[test]
+    fn clicks_are_previewed_and_the_loaded_model_separates_the_part() {
+        let library = Library::create();
+        let Library(core, _) = &library;
+        let model = core.import_asset("model.glb", &tetrahedron()).unwrap();
+        let selection = json!({"view": 3, "include": [[600, 600]]});
+        let preview = |options: &Value| core.preview_repart(&model.id, options.clone());
+        assert!(matches!(
+            preview(&selection),
+            Err(CoreError::OperationUnavailable(message)) if message.contains("not installed")
+        ));
+        let runtime = library.install(
+            r#"echo "$*" >> "$HOME/starts"
+while read -r request; do
+  output=$(echo "$request" | sed 's/.*"output":"\([^"]*\)".*/\1/')
+  case "$request" in
+    *'"exclude":[[1.0'*) echo '{"error": "No part was found there."}' ;;
+    *preview*) echo '{"mask": "iVBORw0KGgo="}' ;;
+    *) cp "$HOME/result.glb" "$output"
+       echo '{"unobserved_triangles": 0, "triangles_per_part": {"0": 3, "1": 1}}' ;;
+  esac
+done
+"#,
+        );
+        assert!(matches!(
+            preview(&selection),
+            Err(CoreError::NotFound(message)) if message.contains("not rendered")
+        ));
+        library.add_views(&model.sha256);
+        for refused in [
+            json!({"view": 3, "include": [[10, 10]]}),
+            json!({"view": 12, "include": [[600, 600]]}),
+            json!({"view": 3, "clicks": []}),
+        ] {
+            assert!(matches!(preview(&refused), Err(CoreError::InvalidInput(_))));
+        }
+        assert_eq!(preview(&selection).unwrap(), b"\x89PNG\r\n\x1a\n");
+        let unclear = json!({"view": 3, "include": [[600, 600]], "exclude": [[1, 1]]});
+        assert!(matches!(
+            preview(&unclear),
+            Err(CoreError::OperationUnavailable(message)) if message == "No part was found there."
+        ));
+
+        fs::write(runtime.home().join("result.glb"), tetrahedron()).unwrap();
+        let result = core
+            .process_mesh_asset(&model.id, MeshOperation::Repart, selection.clone())
+            .unwrap();
+        assert_eq!(result.report["part_triangles"], 1);
+        preview(&selection).unwrap();
+        let starts = fs::read_to_string(runtime.home().join("starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+        assert!(starts.trim_end().ends_with("--serve"));
     }
 
     #[test]
@@ -561,7 +687,7 @@ echo '{"backend": "mlx", "unobserved_triangles": 1, "triangles": 4, "parts": 2, 
             library.add_views(&format!("model{index}"));
             std::thread::sleep(Duration::from_millis(5));
         }
-        let directory = library.1.join(MANAGED).join(VIEWS_DIRECTORY);
+        let directory = library.1.join(DIRECTORY).join(VIEWS_DIRECTORY);
         forget_older_views(&directory);
         let mut left = fs::read_dir(&directory)
             .unwrap()

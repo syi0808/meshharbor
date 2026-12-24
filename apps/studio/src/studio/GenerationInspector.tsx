@@ -7,9 +7,12 @@ import { Textarea } from '@/components/ui/textarea';
 import { CloudNotice } from './CloudNotice';
 import { PosedReferences, SingleReference } from './GenerationReferences';
 import { GenerationParameterFields } from './GenerationSettings';
+import { HelpTip } from './HelpTip';
 import type { SettingsSection } from './SettingsPage';
 import type { GenerationInputMode, GenerationViewMode, PosedViewMode } from './types';
+import type { BackgroundRemoval } from './useBackgroundRemoval';
 import { MAX_PROMPT_BYTES, type GenerationForm } from './useGenerationForm';
+import { MAX_VARIANTS } from './variants';
 
 export type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
 
@@ -21,9 +24,10 @@ const generationModelGroups = [
   { provider: 'meshy', label: 'Meshy (cloud)' },
 ] as const;
 
-export function GenerationInspector({ form, load, disabled, unavailable, cloudAvailable, onImport, onDropImage, openSettings }: {
+export function GenerationInspector({ form, load, removal, disabled, unavailable, cloudAvailable, onImport, onDropImage, openSettings }: {
   form: GenerationForm;
   load: ComponentProps<typeof SingleReference>['load'];
+  removal: BackgroundRemoval;
   disabled: boolean;
   /** The engine answered, but no operation can run the chosen model. */
   unavailable: boolean;
@@ -34,7 +38,8 @@ export function GenerationInspector({ form, load, disabled, unavailable, cloudAv
   openSettings: (section: SettingsSection, backendId?: string) => void;
 }) {
   const { profiles, hasCloud, profile, cloudModel, inputMode, viewMode } = form;
-  const singleReference = <SingleReference image={form.source} load={load} disabled={disabled}
+  const multiviewReady = profile?.installedPackages.includes('multiview') === true;
+  const singleReference = <SingleReference image={form.source} load={load} removal={removal} disabled={disabled}
     onPick={files => onImport(files, 'reference')} onDropImage={onDropImage} onClear={() => form.setSource(null)} />;
 
   return (
@@ -84,11 +89,10 @@ export function GenerationInspector({ form, load, disabled, unavailable, cloudAv
               if (next) form.setViewMode(next);
             }}>
             {profile.view_modes.map(mode => <NativeSelectOption key={mode} value={mode}
-              disabled={mode !== 'single' && !profile.multiviewReady}>{viewLabels[mode]}</NativeSelectOption>)}
+              disabled={mode !== 'single' && !multiviewReady}>{viewLabels[mode]}</NativeSelectOption>)}
           </NativeSelect>
-          {!profile.multiviewReady && profile.multiviewInstallable && <>
-            <Button variant="outline" size="sm" className="self-start" onClick={() => openSettings('models', profile.id)}>Set up multiview</Button>
-          </>}
+          {!multiviewReady && profile.optionalPackages.includes('multiview')
+            && <Button variant="outline" size="sm" className="self-start" onClick={() => openSettings('models', profile.id)}>Set up multiview</Button>}
         </Field>}
         {inputMode === 'text' ? <Field>
           <FieldLabel htmlFor="generation-prompt">Text prompt</FieldLabel>
@@ -97,10 +101,22 @@ export function GenerationInspector({ form, load, disabled, unavailable, cloudAv
           {form.invalidPrompt && <p role="alert">Use at most {cloudModel ? `${cloudModel.prompt_max_chars} characters` : `${MAX_PROMPT_BYTES} UTF-8 bytes`} and no NUL characters.</p>}
         </Field> : viewMode === 'single'
           ? singleReference
-          : <PosedReferences mode={viewMode} views={form.views} maxViews={profile.max_views} load={load} disabled={disabled}
+          : <PosedReferences mode={viewMode} views={form.views} maxViews={profile.max_views} load={load} removal={removal} disabled={disabled}
             onPick={(files, index) => onImport(files, { mode: viewMode, maxViews: profile.max_views, index })}
             onDropImage={onDropImage}
             onChange={views => form.setViews(viewMode, () => views)} />}
+        {!cloudModel && profile.ready && <Field>
+          <div className="flex items-center gap-1"><FieldLabel htmlFor="generation-variants">Number of models</FieldLabel>
+            <HelpTip label="About several models">Generates one model after another with different seeds. Compare them above the preview and keep the best one.</HelpTip></div>
+          <NativeSelect className="w-full" id="generation-variants" value={form.count} disabled={disabled}
+            onChange={event => form.setCount(Number(event.target.value))}>
+            {Array.from({ length: MAX_VARIANTS }, (_, index) => <NativeSelectOption key={index} value={index + 1}>{index + 1}</NativeSelectOption>)}
+          </NativeSelect>
+        </Field>}
+        {form.missingPackage && <div className="grid gap-2">
+          <p role="status" className="text-muted-foreground">Automatic camera needs the camera estimation model.</p>
+          <Button variant="outline" size="sm" className="justify-self-start" onClick={() => openSettings('models', profile.id)}>Set up camera estimation</Button>
+        </div>}
         {form.fields.length > 0 && <section className="grid gap-3" aria-label="Model settings">
           <h3 className="font-medium">Model settings</h3>
           <GenerationParameterFields key={form.parametersKey} parameters={form.fields} cloud={!!cloudModel}

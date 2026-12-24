@@ -17,18 +17,18 @@ use tokio::{net::TcpListener, task};
 
 use crate::{
     access::{self, ApiAccess, ApiToken, authenticate},
-    asset_export, blender_bridge, browser_login, cloud_generation, data_dir_lock,
+    asset_export, blender_bridge, browser_login, cloud_generation, compare_api, data_dir_lock,
     huggingface_status::HuggingFaceStatuses,
     job_api::{
-        api_cancel_job, api_events, api_generate_model, api_generation_queue, api_get_job,
-        api_job_steps, api_list_jobs, api_retry_job, api_swap_generation_queue,
+        api_cancel_job, api_events, api_generate_model, api_generate_variants,
+        api_generation_queue, api_get_job, api_job_steps, api_list_jobs, api_retry_job,
+        api_swap_generation_queue,
     },
     job_scheduler::JobScheduler,
-    library, mesh_api, openapi, repart_api,
+    library, matte_api, mesh_api, openapi, repart_api,
     runtime_api::{
         acquire_runtime_write_lock, api_check_huggingface_connection, api_disconnect_huggingface,
-        api_huggingface_connection, api_install_quadriflow_backend, api_model_access,
-        api_operations, api_quadriflow_backend_status, api_remove_model_files,
+        api_huggingface_connection, api_model_access, api_operations, api_remove_model_files,
         api_retopology_preflight, api_runtime, api_runtime_jobs, api_start_catalog_install,
         api_start_model_environment,
     },
@@ -121,7 +121,7 @@ pub(crate) async fn open_job_service(
             Err(error) => return Err(error.into()),
         }
     };
-    let core = open_operation_core(root)?;
+    let core = OperationCore::open(root)?;
     for saved in core.store().active_job_owners()? {
         let owner = uuid::Uuid::parse_str(&saved)?;
         match DataDirLock::try_acquire_for_job_owner(root, owner) {
@@ -216,13 +216,6 @@ fn stop_jobs(state: &AppState) {
     }
 }
 
-pub(crate) fn open_operation_core(root: &std::path::Path) -> Result<OperationCore, CoreError> {
-    let core = OperationCore::open(root)?;
-    #[cfg(feature = "bundled-quadriflow")]
-    let core = core.with_linked_quadriflow_worker()?;
-    Ok(core)
-}
-
 pub(crate) async fn serve(
     root: &std::path::Path,
     listen: SocketAddr,
@@ -264,6 +257,8 @@ pub(crate) async fn serve(
         .await;
     stop_jobs(state);
     state.scheduler.drain().await;
+    let core = state.core.clone();
+    let _ = task::spawn_blocking(move || core.stop_repart_session()).await;
     discovery.wait().await;
     served?;
     Ok(())
@@ -331,6 +326,8 @@ fn api_router_with_statuses(
         .merge(blender_bridge::routes(listen))
         .merge(mesh_api::routes())
         .merge(repart_api::routes())
+        .merge(compare_api::routes())
+        .merge(matte_api::routes())
         .merge(openapi::routes())
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/runtime", get(api_runtime))
@@ -341,14 +338,6 @@ fn api_router_with_statuses(
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/v1/runtime/{backend}/jobs", get(api_runtime_jobs))
-        .route(
-            "/api/v1/runtime/quadriflow",
-            get(api_quadriflow_backend_status),
-        )
-        .route(
-            "/api/v1/runtime/quadriflow/install",
-            post(api_install_quadriflow_backend),
-        )
         .route("/api/v1/operations", get(api_operations))
         .route("/api/v1/library", get(library::status))
         .route("/api/v1/library/empty-trash", post(library::empty_trash))
@@ -381,6 +370,7 @@ fn api_router_with_statuses(
             post(api_retopology_preflight).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/v1/generation", post(api_generate_model))
+        .route("/api/v1/generation/variants", post(api_generate_variants))
         .route("/api/v1/events", get(api_events))
         .route("/api/v1/jobs", get(api_list_jobs))
         .route(

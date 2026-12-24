@@ -1,56 +1,24 @@
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, fs, path::PathBuf};
 
 #[path = "build_support/runtime_bundle.rs"]
 mod runtime_bundle;
 
-const EXPECTED_RUNTIME_BUNDLE_MANIFEST_SHA256: &str =
-    "b73a504990314aeaee8285c2a5d45b3e890fd300e4762ec8c4d8e38c651ab8d1";
-const EXPECTED_RUNTIME_BUNDLE_FILE_COUNT: usize = 209;
-
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let workspace_root = manifest_dir.join("../..");
-    let manifest_path = manifest_dir.join("runtime_bundle_manifest.json");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // A relative path keeps the generated file and Cargo's records independent
+    // of where the checkout is.
+    let runtimes = PathBuf::from("../../runtimes");
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/runtime_bundle.rs");
+    println!("cargo:rerun-if-changed={}", runtimes.display());
 
-    let prepared = runtime_bundle::prepare_bundle(
-        &workspace_root,
-        &manifest_path,
-        &out_dir,
-        Some(EXPECTED_RUNTIME_BUNDLE_MANIFEST_SHA256),
-        Some(EXPECTED_RUNTIME_BUNDLE_FILE_COUNT),
-    )
-    .unwrap_or_else(|error| panic!("runtime bundle verification failed: {error}"));
-
-    for directory in prepared.watched_directories {
-        emit_rerun_if_changed(&manifest_dir, &directory);
-    }
-    for file in prepared.watched_files {
-        emit_rerun_if_changed(&manifest_dir, &file);
-    }
-
+    let bundles = runtime_bundle::collect(&runtimes)
+        .unwrap_or_else(|error| panic!("could not bundle the model runtimes: {error}"));
     fs::write(
-        out_dir.join("pixal3d_runtime_bundle.rs"),
-        prepared.generated_source,
+        out_dir.join("runtime_bundles.rs"),
+        runtime_bundle::source(&bundles, &manifest_dir),
     )
-    .expect("write verified embedded runtime manifest");
-}
-
-fn emit_rerun_if_changed(manifest_dir: &Path, path: &Path) {
-    let relative = path
-        .strip_prefix(manifest_dir)
-        .expect("runtime bundle watch path is under the crate manifest directory");
-    let relative = relative
-        .to_str()
-        .expect("runtime bundle watch paths must be UTF-8");
-    if relative.chars().any(char::is_control) {
-        panic!("runtime bundle watch path contains a control character");
-    }
-    println!("cargo:rerun-if-changed={relative}");
+    .expect("write the runtime bundle table");
 }

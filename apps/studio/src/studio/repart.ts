@@ -1,4 +1,4 @@
-import type { Click, RepartViews } from './types';
+import type { Click, RepartParameters, RepartViews } from './types';
 
 export const MAX_REPART_CLICKS = 16;
 
@@ -10,9 +10,20 @@ export interface PartSelection {
 
 export const NOTHING_SELECTED: PartSelection = { view: 0, clicks: [] };
 
-export function repartParameters({ view, clicks }: PartSelection): { view: number; include: Click[]; exclude: Click[] } {
+export function repartParameters({ view, clicks }: PartSelection): RepartParameters {
   const marked = (include: boolean) => clicks.filter(click => click.include === include).map(click => click.at);
   return { view, include: marked(true), exclude: marked(false) };
+}
+
+/** One line that says how far the selection is, for the eye and for screen readers. */
+export function selectionStatus(
+  { clicks }: PartSelection,
+  preview: { updating: boolean; problem: string | null },
+): string {
+  if (!clicks.length) return 'No points yet';
+  const points = `${clicks.length} of ${MAX_REPART_CLICKS} points`;
+  if (preview.updating) return `${points}. Updating the preview…`;
+  return preview.problem ? `${points}. No preview: ${preview.problem}` : points;
 }
 
 /** The pixel of a view at a position in its picture on screen, however large that is shown. */

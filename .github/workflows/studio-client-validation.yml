@@ -37,6 +37,12 @@ jobs:
       - name: Run Studio API and security tests
         run: pnpm test
         working-directory: apps/studio
+      - name: Verify the API types match the engine's OpenAPI document
+        # A Rust test compares that document with the engine.
+        run: |
+          pnpm run api-types
+          git diff --exit-code -- src/studio/api-schema.ts
+        working-directory: apps/studio
       - name: Rebuild Studio bundle
         run: pnpm build
         working-directory: apps/studio

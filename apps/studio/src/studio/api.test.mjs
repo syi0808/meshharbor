@@ -414,27 +414,6 @@ test('cancelJob preserves the server error when the job is still queued', async 
   }
 });
 
-test('QuadriFlow installer surface stays guarded when no reviewed release is available', async () => {
-  const originalFetch = globalThis.fetch;
-  const calls = [];
-  globalThis.fetch = async (path, init = {}) => {
-    calls.push({ path, init });
-    if (path === '/api/v1/runtime/quadriflow/install') {
-      return Response.json({ error: 'This build does not include an approved QuadriFlow release artifact.' }, { status: 422 });
-    }
-    throw new Error('Unexpected request: ' + path);
-  };
-  try {
-    const api = new MeshHarborApi();
-    await assert.rejects(api.installQuadriflowBackend(), /does not include an approved QuadriFlow release artifact/);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].init.method, 'POST');
-    assert.equal(new Headers(calls[0].init.headers).get('X-MeshHarbor-Dashboard'), 'local-ui-v1');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test('Studio backend setup and image-generation flow downloads the generated GLB', async () => {
   const sourceAsset = { id: 'image-1', artifacts: [{ id: 'source-1', kind: 'source' }] };
   const generatedAsset = { id: 'mesh-1', artifacts: [{ id: 'generated-1', kind: 'derived' }] };
@@ -481,7 +460,8 @@ test('Studio backend setup and image-generation flow downloads the generated GLB
     const imported = await api.importImage(image);
     assert.equal(imported.id, 'image-1');
 
-    const submitted = await api.createModelGenerationJob({ kind: 'image', asset_id: imported.id }, 'pixal3d-cuda', { texture_size: 1024, target_faces: 50_000 });
+    const [submitted, ...others] = await api.createModelGenerationJobs({ kind: 'image', asset_id: imported.id }, 'pixal3d-cuda', { texture_size: 1024, target_faces: 50_000 });
+    assert.deepEqual(others, []);
     assert.equal(submitted.id, 'job-1');
     assert.equal((await api.job(submitted.id)).state, 'succeeded');
     const mesh = await api.derivedAsset('mesh-1');
@@ -520,6 +500,44 @@ test('Studio backend setup and image-generation flow downloads the generated GLB
   }
 });
 
+test('several variants are one request with one key, which a retry repeats', async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    calls.push({ path: String(input), init });
+    if (calls.length === 1) throw new TypeError('The connection was lost.');
+    return Response.json([{ id: 'job-1', state: 'queued' }, { id: 'job-2', state: 'queued' }], { status: 202 });
+  };
+  try {
+    const api = new MeshHarborApi();
+    const submit = () => api.createModelGenerationJobs({ kind: 'text', prompt: 'A cup' }, 'trellis-text-mlx', { seed: 7 }, 2);
+    await assert.rejects(submit());
+    assert.deepEqual((await submit()).map(job => job.id), ['job-1', 'job-2']);
+    const [lost, repeated] = calls.map(({ init }) => new Headers(init.headers).get('Idempotency-Key'));
+    assert.match(lost, /^[0-9a-f-]{36}$/);
+    assert.equal(repeated, lost);
+    assert.equal(calls[1].path, '/api/v1/generation/variants');
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      input: { kind: 'text', prompt: 'A cup' },
+      parameters: { seed: 7, backend_id: 'trellis-text-mlx' },
+      count: 2,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('the end of a running job is counted from the moment its remaining time arrives', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ id: 'job-1', state: 'running', remaining_ms: 60_000 });
+  try {
+    const before = Date.now();
+    const job = await new MeshHarborApi().job('job-1');
+    assert.ok(job.expected_end >= before + 60_000 && job.expected_end <= Date.now() + 60_000);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('Studio starts a derived local mesh-processing job with explicit operation parameters', async () => {
   const calls = [];
@@ -889,6 +907,32 @@ test('completed results retry only transient reads and stop after three attempts
     globalThis.fetch = async () => Response.json({ id: 'other' });
     await assert.rejects(api.jobResultAsset('output'), /did not match/);
     await assert.rejects(api.jobResultAsset('output', AbortSignal.abort()), { name: 'AbortError' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a preview sends the selection, returns the picture, and can be cancelled', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let answer = () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { headers: { 'Content-Type': 'image/png' } });
+  globalThis.fetch = async (input, init = {}) => {
+    calls.push({ path: String(input), init });
+    init.signal?.throwIfAborted();
+    return answer();
+  };
+  try {
+    const api = new MeshHarborApi();
+    const selection = { view: 3, include: [[512, 400]], exclude: [[7, 8]] };
+    const picture = await api.previewRepart('mesh/1', selection);
+    assert.equal(picture.type, 'image/png');
+    assert.equal(calls[0].path, '/api/v1/assets/mesh%2F1/repart/preview');
+    assert.equal(calls[0].init.method, 'POST');
+    assert.deepEqual(JSON.parse(calls[0].init.body), selection);
+
+    await assert.rejects(api.previewRepart('mesh/1', selection, AbortSignal.abort()), { name: 'AbortError' });
+    answer = () => Response.json({ error: 'operation unavailable: No part was found there.' }, { status: 422 });
+    await assert.rejects(api.previewRepart('mesh/1', selection), /No part was found there\./);
   } finally {
     globalThis.fetch = originalFetch;
   }

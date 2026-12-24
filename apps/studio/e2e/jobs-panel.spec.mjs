@@ -181,7 +181,7 @@ test('job details expand saved commands and update logs without closing the step
   };
   const steps = [
     { id: 1, state: 'running', stage: null, at: timestamp, message: null, commands: [] },
-    { id: 2, state: 'running', stage: 'prepare_python', at: timestamp, message: 'Reusing the existing private Python 3.12 environment.', commands: [] },
+    { id: 2, state: 'running', stage: 'prepare_python', at: timestamp, message: 'Reusing the existing private Python 3.13 environment.', commands: [] },
     { id: 3, state: 'running', stage: 'sync_dependencies', at: timestamp, message: null, commands: [command] },
   ];
   await page.setViewportSize({ width: 390, height: 844 });
@@ -194,7 +194,7 @@ test('job details expand saved commands and update logs without closing the step
   const step = text => dialog.locator('summary').filter({ hasText: text });
   await expect(dialog.getByText('uv sync --locked')).toBeHidden();
   await step('Checking existing Python environment').click();
-  await expect(dialog.getByText('Reusing the existing private Python 3.12 environment.')).toBeVisible();
+  await expect(dialog.getByText('Reusing the existing private Python 3.13 environment.')).toBeVisible();
   await step('Synchronizing dependencies').click();
   await expect(dialog.getByText('uv sync --locked')).toBeVisible();
   await expect(dialog.getByText('Starting sync')).toBeVisible();

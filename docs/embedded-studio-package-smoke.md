@@ -36,7 +36,7 @@ cd meshharbor-x86_64-unknown-linux-gnu
 
 On macOS, use the matching Darwin archive and replace `sha256sum -c` with `shasum -a 256 -c`. On Windows, use `Get-FileHash -Algorithm SHA256` to compare the ZIP's hash to the companion file, extract the ZIP, then run `.\meshharbor.exe serve --listen 127.0.0.1:7432` from the extracted directory. Open **http://127.0.0.1:7432**. The checksum detects corruption; it is not a signature.
 
-These are unsigned CI candidates with the checked-in notices, not official releases or installers. They do not bundle model weights or the optional linked QuadriFlow solver. Building and starting the app does not establish compatibility for GPU inference backends. See the [release checklist](releasing.md) before redistributing an executable.
+These are unsigned CI candidates with the checked-in notices, not official releases or installers. They do not bundle weights of generation models. Building and starting the app does not establish compatibility for GPU inference backends. See the [release checklist](releasing.md) before redistributing an executable.
 
 ## Run the smoke from source
 
@@ -61,4 +61,4 @@ The script starts the built binary on a temporary loopback port and in a fresh t
 
 The HTTP smoke does not exercise browser rendering. The Linux x64 GNU job also runs a separate [Chromium regression](../apps/studio/README.md#browser-regression) against the same built binary. It uses a generated textured GLB to exercise import, Optimize, Original/Result comparison, and export, checking both rendered texture patches and the downloaded GLB.
 
-These checks do not code-sign an executable, build an installer, validate real-asset PBR fidelity, or exercise image-to-3D inference. This workflow does not invoke the separate QuadriFlow source or candidate workflows.
+These checks do not code-sign an executable, build an installer, validate real-asset PBR fidelity, or exercise image-to-3D inference. The Rust workflow tests [quad retopology](retopology-candidate.md#tests).

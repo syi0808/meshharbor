@@ -107,11 +107,24 @@ fn project(report: &Value, mlx: bool) -> Option<Value> {
             "lr_steps",
             "hr_steps",
             "texture_steps",
+            "lr_sample_ms",
+            "hr_sample_ms",
+            "texture_sample_ms",
+            "mesh_extract_ms",
+            "mesh_cleanup_ms",
+            "uv_unwrap_ms",
+            "mesh_wait_ms",
         ] {
             if let Some(value) = report["job"][key].as_u64() {
                 result[key] = json!(value);
             }
         }
+    }
+    if let Some(degrees) = report["job"]["estimated_fov_degrees"]
+        .as_f64()
+        .filter(|degrees| (0. ..180.).contains(degrees))
+    {
+        result["estimated_fov_degrees"] = json!(degrees);
     }
     Some(result)
 }

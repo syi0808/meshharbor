@@ -1,5 +1,6 @@
 import { expect } from '@playwright/test';
 import { PNG } from 'pngjs';
+import { backend, catalogModel, runtimeReport } from './runtime-fixture.mjs';
 import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
@@ -18,18 +19,18 @@ async function chooseFile(page, button, name, mimeType, buffer) {
 
 function lato2Runtime(ready, platform = 'linux') {
   const backends = ['lato2-cuda', 'lato2-mlx'];
-  return {
-    status: 'ready_for_mesh_operations', platform,
+  return runtimeReport({
+    platform,
     operations: ready ? ['model.generate', 'mesh.retopology_lato2'] : [],
-    model_catalog: [{ id: 'lato2', title: 'LATO.2', backend_ids: backends, output: 'geometry_glb' }],
-    model_backends: backends.map(backend => ({
-      id: backend, mesh_to_mesh_ready: ready, ready, missing: ['Local LATO.2 checkpoints are required.'],
+    model_catalog: [{ ...catalogModel('lato2', 'LATO.2', backends), output: 'geometry_glb' }],
+    model_backends: backends.map(id => backend(id, {
+      mesh_to_mesh_ready: ready, ready, missing: ready ? [] : ['Local LATO.2 checkpoints are required.'],
       generation: {
-        id: backend, input_modes: ['image'], view_modes: ['single'],
+        id, input_modes: ['image'], view_modes: ['single'],
         parameters: [{ id: 'target_vertices', label: 'Target vertices', kind: 'integer', default: 2000, min: 200, max: 5000 }],
       },
     })),
-  };
+  });
 }
 
 test('LATO.2 is visible but cannot run without an installed backend', async ({ page, studioOrigin }) => {
@@ -166,20 +167,19 @@ test('the tool panel stays docked on desktop and stacks on mobile while inventor
 });
 
 test('a backend can advertise text input without requiring an image asset', async ({ page, studioOrigin }) => {
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos', status: 'ready_for_mesh_operations',
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
     model_catalog: [
-      { id: 'image-fixture', title: 'Image fixture', backend_ids: ['image-fixture'] },
-      { id: 'dual-fixture', title: 'Dual fixture', backend_ids: ['dual-fixture'] },
-      { id: 'trellis-text', title: 'TRELLIS Text Large', backend_ids: ['trellis-text-mlx', 'trellis-text-cuda'], output: 'geometry_glb' },
+      catalogModel('image-fixture', 'Image fixture', ['image-fixture']),
+      catalogModel('dual-fixture', 'Dual fixture', ['dual-fixture']),
+      { ...catalogModel('trellis-text', 'TRELLIS Text Large', ['trellis-text-mlx', 'trellis-text-cuda']), output: 'geometry_glb' },
     ],
     model_backends: [
-      { id: 'image-fixture', ready: true, generation: { id: 'image-fixture', input_modes: ['image'], parameters: [] } },
-      { id: 'dual-fixture', ready: true, generation: { id: 'dual-fixture', input_modes: ['image', 'text'], parameters: [] } },
-      { id: 'trellis-text-mlx', ready: true, generation: { id: 'trellis-text-mlx', input_modes: ['text'], parameters: [] } },
-      { id: 'trellis-text-cuda', ready: false, generation: { id: 'trellis-text-cuda', input_modes: ['text'], parameters: [] } },
+      backend('image-fixture', { ready: true, generation: { id: 'image-fixture', input_modes: ['image'], parameters: [] } }),
+      backend('dual-fixture', { ready: true, generation: { id: 'dual-fixture', input_modes: ['image', 'text'], parameters: [] } }),
+      backend('trellis-text-mlx', { ready: true, generation: { id: 'trellis-text-mlx', input_modes: ['text'], parameters: [] } }),
+      backend('trellis-text-cuda', { installable: false, generation: { id: 'trellis-text-cuda', input_modes: ['text'], parameters: [] } }),
     ],
-  } }));
+  }) }));
   await page.route('**/api/v1/operations', route => route.fulfill({ json: [{ id: 'model.generate', implemented: true }] }));
   await page.route('**/api/v1/generation', route => {
     expect(route.request().postDataJSON()).toEqual({
@@ -236,34 +236,33 @@ test('generation uses its explicit reference and opens and selects the new inven
     { id: 'seed', kind: 'integer', label: 'Seed', description: 'Repeatable sampling.', default: seedDefault, min: 0 },
   ];
   await page.route('**/api/v1/runtime', route => route.fulfill({
-    json: {
-      platform: 'macos', status: 'ready_for_mesh_operations',
+    json: runtimeReport({
       model_catalog: [
-        { id: 'pixal3d', title: 'Pixal3D', backend_ids: ['pixal3d-mlx', 'pixal3d-cuda'] },
-        { id: 'second-model', title: 'Second model', backend_ids: ['pixal3d-cuda'] },
-        { id: 'unready', title: 'Unavailable model', backend_ids: ['unready'] },
+        catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx', 'pixal3d-cuda']),
+        catalogModel('second-model', 'Second model', ['pixal3d-cuda']),
+        catalogModel('unready', 'Unavailable model', ['unready']),
       ],
       model_backends: [
-        { id: 'pixal3d-mlx', status: 'ready', installable: true, ready: true,
+        backend('pixal3d-mlx', { ready: true,
           generation: { id: 'pixal3d-mlx', label: 'Apple MLX', parameters: [
             ...parameters([512, 1024], 42),
             ...['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps'].map(id => ({
               id, kind: 'integer', tuning: true, section: 'Sampling', label: id, min: 1, max: 100, default: 12,
             })),
+            { id: 'guidance_reuse', kind: 'integer', tuning: true, section: 'Sampling', label: 'guidance_reuse', min: 1, max: 4, default: 1 },
             { id: 'ss_precision', kind: 'choice', tuning: true, section: 'Performance', label: 'Structure precision', values: ['float32', 'mixed'], default: 'float32' },
             ...Object.entries({ memory_budget_gb: 10, model_cache_gb: 2, feature_cache_mb: 256 }).map(([id, value]) => ({
               id, kind: 'number', tuning: true, section: 'Performance', label: id, default: value,
             })),
-          ] } },
-        { id: 'pixal3d-cuda', status: 'ready', installable: true, ready: true,
+          ] } }),
+        backend('pixal3d-cuda', { ready: true,
           generation: { id: 'pixal3d-cuda', label: 'NVIDIA CUDA', parameters: [
             ...parameters([1024, 2048], 7),
             { id: 'texture_steps', kind: 'integer', tuning: true, section: 'Sampling', label: 'Texture sampling steps', min: 1, max: 100, default: 12 },
-          ] } },
-        { id: 'unready', status: 'setup_required', ready: false,
-          generation: { id: 'unready', label: 'Unready', parameters: [] } },
+          ] } }),
+        backend('unready', { generation: { id: 'unready', label: 'Unready', parameters: [] } }),
       ],
-    },
+    }),
   }));
   await page.route('**/api/v1/operations', route => route.fulfill({
     json: [{ id: 'model.generate', implemented: true }, { id: 'mesh.simplify', implemented: true }],
@@ -304,8 +303,8 @@ test('generation uses its explicit reference and opens and selects the new inven
   const preset = generate.getByLabel('Sampling preset', { exact: true });
   await expect(preset).toHaveValue('standard');
   await preset.selectOption('draft');
-  for (const id of ['ss_steps', 'lr_steps', 'hr_steps', 'texture_steps']) {
-    await expect(generate.getByLabel(id, { exact: true })).toHaveValue('8');
+  for (const [id, steps] of Object.entries({ ss_steps: '8', lr_steps: '8', hr_steps: '8', texture_steps: '6', guidance_reuse: '2' })) {
+    await expect(generate.getByLabel(id, { exact: true })).toHaveValue(steps);
   }
   await generate.getByLabel('hr_steps', { exact: true }).fill('11');
   await expect(preset).toHaveValue('custom');
@@ -430,11 +429,10 @@ test('generation can be queued, reordered and selected before its preview is rea
   const steps = [];
   let order = [];
   const references = new Map();
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
-    platform: 'macos', status: 'ready_for_mesh_operations',
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', backend_ids: ['pixal3d-mlx'] }],
-    model_backends: [{ id: 'pixal3d-mlx', ready: true, installable: true, generation: { id: 'pixal3d-mlx', parameters: [] } }],
-  } }));
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-mlx'])],
+    model_backends: [backend('pixal3d-mlx', { ready: true, generation: { id: 'pixal3d-mlx', parameters: [] } })],
+  }) }));
   await page.route('**/api/v1/operations', route => route.fulfill({ json: [{ id: 'model.generate', implemented: true }] }));
   await page.route('**/api/v1/jobs?limit=20&include_active=true', route => route.fulfill({ json: jobs }));
   await page.route('**/api/v1/jobs/generation-2/steps', route => route.fulfill({ json: steps }));
@@ -530,15 +528,11 @@ test('generation can be queued, reordered and selected before its preview is rea
 
 test('generation switches between posed presets and maps each custom image to its camera', async ({ page, studioOrigin }) => {
   let multiviewInstalled = false;
-  await page.route('**/api/v1/runtime', route => route.fulfill({ json: {
+  await page.route('**/api/v1/runtime', route => route.fulfill({ json: runtimeReport({
     platform: 'linux',
-    status: 'ready_for_mesh_operations',
-    environment: { ready: true, python_versions: ['3.10', '3.12'] },
-    model_catalog: [{ id: 'pixal3d', title: 'Pixal3D', backend_ids: ['pixal3d-cuda'] }],
-    model_backends: [{
-      id: 'pixal3d-cuda', installable: true, ready: true, multiview_ready: multiviewInstalled,
-      optional_packages: ['multiview'],
-      requires_huggingface_login: true, huggingface: { account: 'connected', model_access: 'verified' },
+    model_catalog: [catalogModel('pixal3d', 'Pixal3D', ['pixal3d-cuda'])],
+    model_backends: [backend('pixal3d-cuda', {
+      ready: true, optional_packages: ['multiview'], installed_packages: multiviewInstalled ? ['multiview'] : [],
       generation: {
         id: 'pixal3d-cuda', view_modes: ['single', 'four', 'six', 'custom'], max_views: 8,
         parameters: [
@@ -546,8 +540,8 @@ test('generation switches between posed presets and maps each custom image to it
           { id: 'structure_steps', kind: 'integer', tuning: true, label: 'Structure sampling steps', min: 1, max: 100, default: 12 },
         ],
       },
-    }],
-  } }));
+    })],
+  }) }));
   const installJob = {
     id: 'fixture-multiview-install', operation: 'runtime.pixal3d.cuda_install_multiview',
     state: 'queued', progress: 0, created_at: '0', updated_at: '0',

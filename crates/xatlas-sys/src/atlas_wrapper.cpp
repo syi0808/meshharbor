@@ -868,8 +868,17 @@ extern "C" int meshharbor_atlas_bake(
         Image source_mr = projected && normal_rays && mr_png_len == 0 ? Image{} : decode_png(mr_png, mr_png_len);
         std::unique_ptr<xatlas::Atlas, void (*)(xatlas::Atlas *)> atlas(xatlas::Create(), xatlas::Destroy);
         if (!atlas) throw std::runtime_error("could not allocate xatlas context");
+        // The frame for normal rays is one unit large. xatlas gives no chart to
+        // triangles below a fixed area, which there is that of a small sliver.
+        const float *chart_positions = positions;
+        std::vector<float> enlarged;
+        if (normal_rays) {
+            enlarged.assign(positions, positions + vertex_count * 3ull);
+            for (float &value : enlarged) value *= 1024.0f;
+            chart_positions = enlarged.data();
+        }
         xatlas::MeshDecl declaration;
-        declaration.vertexPositionData = positions;
+        declaration.vertexPositionData = chart_positions;
         declaration.vertexPositionStride = sizeof(float) * 3;
         declaration.vertexNormalData = normals;
         declaration.vertexNormalStride = normals ? sizeof(float) * 3 : 0;
@@ -897,7 +906,7 @@ extern "C" int meshharbor_atlas_bake(
             double area = 0.0;
             auto position_at = [&](uint32_t vertex) {
                 const size_t offset = size_t(vertex) * 3;
-                return Vec3{positions[offset], positions[offset + 1], positions[offset + 2]};
+                return Vec3{chart_positions[offset], chart_positions[offset + 1], chart_positions[offset + 2]};
             };
             for (uint32_t face = 0; face < index_count; face += 3) {
                 const Vec3 origin = position_at(indices[face]);
@@ -1044,3 +1053,31 @@ extern "C" int meshharbor_atlas_project_point(
         return 2;
     }
 }
+
+// The same tree, kept for many nearest-surface queries. It borrows the mesh, and
+// queries only read it, so threads may share one.
+extern "C" int meshharbor_surface_new(
+    const float *positions, const uint32_t *indices, uint32_t index_count,
+    void **output, char *error, size_t error_capacity) {
+    try {
+        *output = new ProjectionBvh(positions, indices, index_count);
+        return 0;
+    } catch (const std::exception &exception) {
+        fail(error, error_capacity, exception.what());
+        return 1;
+    } catch (...) {
+        fail(error, error_capacity, "unknown native surface error");
+        return 2;
+    }
+}
+
+extern "C" void meshharbor_surface_nearest(
+    const void *surface, const float *point, const float *normal, float *distance, float *normal_dot) {
+    const auto hit = static_cast<const ProjectionBvh *>(surface)->query(
+        {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]},
+        std::numeric_limits<float>::infinity(), 0.0f).nearest;
+    *distance = std::sqrt(hit.distance2);
+    *normal_dot = hit.normal_dot;
+}
+
+extern "C" void meshharbor_surface_free(void *surface) { delete static_cast<ProjectionBvh *>(surface); }

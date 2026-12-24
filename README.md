@@ -8,6 +8,7 @@
 MeshHarbor keeps imported and generated GLBs in the same local inventory. You don't need a generation runtime to work with existing assets.
 
 - **Refine and export GLBs.** Inspect, simplify, clean, or compress meshes, shrink their textures, or prepare them for the web or a game engine in one step. Compare revisions, download them, or send them to an open Blender scene without overwriting the original. Supported textured meshes can get a new UV atlas with a same-mesh rebake. With GeoSAM2 installed, point at a part to [separate it](runtimes/geosam2/README.md) (experimental).
+- **Cut out reference images.** Remove the background of a PNG or JPEG with a small bundled model that runs on any CPU, in Studio or [through the CLI, REST API, or MCP](docs/rest-api.md#remove-the-background-of-an-image).
 - **Generate with local models.** Studio manages installation for Pixal3D, TRELLIS.2, and TripoSG from images, or TRELLIS Text Large from prompts, on Apple Silicon (MLX) and Linux with NVIDIA (CUDA).
 - **Or connect a cloud model.** Use your own Tripo or Meshy API key to generate from an image or prompt without installing a local model. Results are saved in the same local inventory. [Recover missing files](docs/rest-api.md#recover-an-existing-cloud-result) without submitting another paid task.
 - **Organize and protect your library.** Rename models, move entire version histories to Trash and restore them from **Inventory → Manage**. Make a [verified backup](docs/cli.md#library-maintenance) before moving to another machine.
@@ -17,7 +18,7 @@ MeshHarbor keeps imported and generated GLBs in the same local inventory. You do
 
 *The Studio generation screen with an imported example GLB.*
 
-**Status:** Early source build. No official installer, binary release, or bundled model weights. Some checkpoints require gated access and have separate usage terms. Generic high-to-low baking is not available. Experimental QuadriFlow retopology is available in an [opt-in linked build](docs/retopology-candidate.md#linked-development-build).
+**Status:** Early source build. No official installer, binary release, or bundled weights of generation models. Some checkpoints require gated access and have separate usage terms. Generic high-to-low baking is not available. [Quad retopology](docs/retopology-candidate.md) with the built-in QuadriFlow solver is experimental.
 
 ## Quick start
 
@@ -68,7 +69,7 @@ Open **http://127.0.0.1:7432**. The named volume keeps imported assets, jobs, an
 
 MeshHarbor still listens only on loopback, so use [host networking](https://docs.docker.com/engine/network/drivers/host/) rather than `-p`. On Docker Desktop 4.34 or later, enable **Settings → Resources → Network → Enable host networking**, then apply and restart. Do not expose Studio through a public proxy.
 
-The image includes Studio, the API, and CPU mesh editing. It does not include GPU generation runtimes or model weights; use the native setup guides for MLX or CUDA generation.
+The image includes Studio, the API, and CPU mesh editing. It does not include GPU generation runtimes or model weights; [install a model runtime](docs/model-runtimes.md) on the computer itself for those.
 
 ### Send to Blender
 
@@ -76,7 +77,7 @@ The image includes Studio, the API, and CPU mesh editing. It does not include GP
 2. With Blender 4.2 or newer closed, click **Install locally**. MeshHarbor installs and enables its add-on for the next launch. If Blender is running, MeshHarbor leaves its settings untouched and asks you to quit Blender and retry.
 3. Open Blender, press **N** in the 3D Viewport, and choose **MeshHarbor → Start Bridge**. Back in Studio, click **Send to Blender** again to add the model to the open scene without saving or replacing it.
 
-The bridge works locally with both regular and MeshHarbor meshopt-compressed GLBs. The stored GLB stays unchanged, and the bridge packs embedded textures in Blender. You can also install the add-on and send models from the [CLI](docs/cli.md#send-to-blender) or [MCP](docs/mcp-workflow.md#send-to-blender) without a Studio tab. If automatic installation is unavailable or you're using Docker, follow the [manual add-on installation steps](apps/studio/README.md#send-a-model-to-blender).
+The bridge works locally with both regular and MeshHarbor meshopt-compressed GLBs. The stored GLB stays unchanged, and the bridge packs embedded textures in Blender. You can also install the add-on and send models from the [CLI](docs/cli.md#send-to-blender) or [MCP](docs/mcp-workflow.md#exports-and-blender) without a Studio tab. If automatic installation is unavailable or you're using Docker, follow the [manual add-on installation steps](apps/studio/README.md#send-a-model-to-blender).
 
 ## Documentation
 
@@ -85,7 +86,7 @@ The bridge works locally with both regular and MeshHarbor meshopt-compressed GLB
 | Use Studio, version history, or job controls | [Studio guide](apps/studio/README.md) |
 | Process assets from a terminal | [CLI guide](docs/cli.md) |
 | Integrate with the local API or an MCP client | [REST API](docs/rest-api.md) · [Swagger UI on the running server](http://127.0.0.1:7432/docs) · [MCP workflow](docs/mcp-workflow.md) |
-| Set up a generation model | [Pixal3D MLX](docs/pixal3d-mlx-manual-runtime.md) · [Pixal3D CUDA](docs/pixal3d-cuda-managed-runtime.md) · [TRELLIS.2 and TripoSG](docs/external-generation-runtimes.md) · TRELLIS Text [MLX](docs/trellis-text-mlx.md) / [CUDA](docs/trellis-text-cuda.md) |
+| Set up a model that runs on this computer | [Model runtimes](docs/model-runtimes.md) |
 | Understand format limits or work on the project | [Architecture](docs/architecture.md) · [Documentation index](docs/README.md) · [Contributing](CONTRIBUTING.md) |
 
 ## Contributing

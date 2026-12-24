@@ -5,7 +5,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as FmtWrite,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -20,9 +19,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    CoreError, CoreResult, RemeshRequest, RetopologyOptions,
+    CoreError, CoreResult, RemeshRequest,
     glb::extract_retopology_geometry,
     job_execution::JobExecution,
+    retopology::{REMESH_PROTOCOL_VERSION, RetopologyOptions},
     topology::{EdgeUses, vertices_are_manifold},
     validate_remesh_request,
 };
@@ -35,23 +35,13 @@ const MAX_QUADS: usize = 500_000;
 const MAX_PREVIEW_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-pub struct QuadMesh {
+pub(crate) struct QuadMesh {
     positions: Vec<[f32; 3]>,
     quads: Vec<[u32; 4]>,
 }
 
-impl QuadMesh {
-    pub fn vertex_count(&self) -> usize {
-        self.positions.len()
-    }
-
-    pub fn quad_count(&self) -> usize {
-        self.quads.len()
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
-pub struct QuadMeshReport {
+pub(crate) struct QuadMeshReport {
     pub output_vertices: u64,
     pub output_quads: u64,
     pub preview_triangles: u64,
@@ -64,12 +54,12 @@ struct QuadPreviewGeometry {
     indices: Vec<u32>,
 }
 
-/// Parses only the geometry-only OBJ emitted by the pinned QuadriFlow CLI.
+/// Parses only the geometry-only OBJ that the QuadriFlow solver writes.
 ///
 /// It rejects materials, UVs, normals, groups, negative indices, non-quad faces,
 /// open/non-manifold topology, degenerate faces, and outputs outside a broad
 /// source-bounds envelope. It does not certify self-intersection or surface error.
-pub fn parse_quad_obj_output(
+pub(crate) fn parse_quad_obj_output(
     bytes: &[u8],
     source_positions: &[[f32; 3]],
 ) -> CoreResult<(QuadMesh, QuadMeshReport)> {
@@ -183,7 +173,7 @@ pub fn parse_quad_obj_output(
 ///
 /// This does not replace the original OBJ artifact: glTF/GLB has no quad-face
 /// primitive mode, so the editable quad topology would otherwise be lost.
-pub fn quad_mesh_preview_glb(mesh: &QuadMesh) -> CoreResult<Vec<u8>> {
+pub(crate) fn quad_mesh_preview_glb(mesh: &QuadMesh) -> CoreResult<Vec<u8>> {
     let QuadPreviewGeometry {
         positions,
         normals,
@@ -482,10 +472,11 @@ fn output_error(message: impl Into<String>) -> CoreError {
 }
 
 pub(crate) const MAX_QUADRIFLOW_INPUT_GLB_BYTES: usize = 64 * 1024 * 1024;
-const MAX_INPUT_OBJ_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_QUAD_TARGET: u32 = 50_000;
-pub const LINKED_QUADRIFLOW_WORKER_ARG: &str = "--internal-quadriflow-worker";
-pub const MAX_LINKED_QUADRIFLOW_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// The engine starts its own executable with this argument to run the solver in a
+/// separate process, so that a native crash or a cancelled job cannot stop the engine.
+pub const QUADRIFLOW_WORKER_ARG: &str = "--internal-quadriflow-worker";
+pub const MAX_QUADRIFLOW_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -557,15 +548,6 @@ fn build_quad_preview(
     Ok((preview, Some(report)))
 }
 
-/// Checks for a signature-verified, manifest-matched managed sidecar without executing it.
-pub fn quadriflow_sidecar_available() -> bool {
-    quadriflow_sidecar_available_at(&crate::quadriflow_installer::default_data_root())
-}
-
-pub(crate) fn quadriflow_sidecar_available_at(data_root: &Path) -> bool {
-    quadriflow_sidecar_path(data_root).is_some()
-}
-
 pub(crate) fn validate_quad_target(target_quads: Option<u32>) -> CoreResult<()> {
     if target_quads.is_some_and(|target| !(4..=MAX_QUAD_TARGET).contains(&target)) {
         return Err(CoreError::InvalidInput(format!(
@@ -575,49 +557,14 @@ pub(crate) fn validate_quad_target(target_quads: Option<u32>) -> CoreResult<()> 
     Ok(())
 }
 
-pub fn quadriflow_retopology_glb(
+pub(crate) fn quadriflow_retopology_glb(
     bytes: &[u8],
     options: QuadRetopologyOptions,
-) -> CoreResult<(Vec<u8>, Vec<u8>, QuadRetopologyReport)> {
-    let data_root = crate::quadriflow_installer::default_data_root();
-    quadriflow_retopology_glb_at(bytes, options, &data_root, None, JobExecution::default())
-}
-
-enum QuadriFlowWorker<'worker> {
-    Linked(&'worker Path),
-    Managed(PathBuf),
-}
-
-pub(crate) fn quadriflow_retopology_glb_at(
-    bytes: &[u8],
-    options: QuadRetopologyOptions,
-    data_root: &Path,
-    linked_worker: Option<&Path>,
+    worker: &Path,
     execution: JobExecution<'_>,
 ) -> CoreResult<(Vec<u8>, Vec<u8>, QuadRetopologyReport)> {
-    quadriflow_retopology_glb_with_runner(bytes, options, || {
-        let worker = match linked_worker {
-            Some(path) => QuadriFlowWorker::Linked(path),
-            None => QuadriFlowWorker::Managed(quadriflow_sidecar_path(data_root)?),
-        };
-        Some(
-            move |request: &RemeshRequest, output_path: &Path, target_quads| match worker {
-                QuadriFlowWorker::Linked(path) => execute_linked_quadriflow_worker(
-                    path,
-                    request,
-                    output_path,
-                    target_quads,
-                    execution,
-                ),
-                QuadriFlowWorker::Managed(path) => execute_managed_quadriflow_job(
-                    &path,
-                    request,
-                    output_path,
-                    target_quads,
-                    execution,
-                ),
-            },
-        )
+    quadriflow_retopology_glb_with_runner(bytes, options, |request, output_path, target_quads| {
+        execute_quadriflow_worker(worker, request, output_path, target_quads, execution)
     })
 }
 
@@ -694,14 +641,13 @@ pub(crate) fn quadriflow_validation_request(
     indices: Vec<u32>,
 ) -> RemeshRequest {
     RemeshRequest {
-        protocol_version: crate::REMESH_PROTOCOL_VERSION,
+        protocol_version: REMESH_PROTOCOL_VERSION,
         positions,
         indices,
         // This conservative validation budget is independent of the QuadriFlow face target.
         // It rejects pathological input surface density before starting a native process.
         options: RetopologyOptions {
             target_edge_ratio: 0.25,
-            iterations: 1,
         },
     }
 }
@@ -756,7 +702,7 @@ fn prepare_quadriflow_input(
 }
 
 /// Validate the same geometry and source appearance rules as the actual
-/// Retopology operation without resolving, starting or installing a backend.
+/// Retopology operation without starting the solver.
 pub fn quadriflow_preflight_glb(
     bytes: &[u8],
     options: QuadRetopologyOptions,
@@ -764,14 +710,11 @@ pub fn quadriflow_preflight_glb(
     Ok(prepare_quadriflow_input(bytes, options)?.report)
 }
 
-fn quadriflow_retopology_glb_with_runner<F>(
+fn quadriflow_retopology_glb_with_runner(
     bytes: &[u8],
     options: QuadRetopologyOptions,
-    resolve_runner: impl FnOnce() -> Option<F>,
-) -> CoreResult<(Vec<u8>, Vec<u8>, QuadRetopologyReport)>
-where
-    F: FnOnce(&RemeshRequest, &Path, Option<u32>) -> CoreResult<()>,
-{
+    run_worker: impl FnOnce(&RemeshRequest, &Path, Option<u32>) -> CoreResult<()>,
+) -> CoreResult<(Vec<u8>, Vec<u8>, QuadRetopologyReport)> {
     let PreparedQuadriFlowInput { validation, report } = prepare_quadriflow_input(bytes, options)?;
     let QuadRetopologyPreflight {
         input_vertices,
@@ -780,12 +723,6 @@ where
         appearance_projection_required: project_appearance,
         ..
     } = report;
-    let run_worker = resolve_runner().ok_or_else(|| {
-        CoreError::OperationUnavailable(
-            "No signature-verified, manifest-matched managed QuadriFlow sidecar is available."
-                .into(),
-        )
-    })?;
     let temp = QuadriflowTempDir::create()?;
     let output_path = temp.0.join("output.obj");
 
@@ -821,8 +758,7 @@ where
         warnings.push("This geometry-only input has no appearance maps to project.".into());
     }
     warnings.extend([
-        "This candidate does not certify self-intersection freedom or a measured surface-error tolerance; inspect the result before production use.".into(),
-        "Native QuadriFlow validation is limited to selected QA fixtures; broad model quality and platform packaging remain unverified.".into(),
+        "The result is not checked for self-intersections or measured against a surface-error tolerance; inspect it before production use.".into(),
     ]);
     if let Some(target_quads) = options.target_quads
         && parsed_report.output_quads != u64::from(target_quads)
@@ -846,61 +782,7 @@ where
     Ok((preview_glb, quad_obj, report))
 }
 
-#[cfg(test)]
-pub(crate) fn execute_archive_rehearsal_cube(
-    worker: &Path,
-    input_path: &Path,
-    output_path: &Path,
-) -> CoreResult<()> {
-    // Reuse production subprocess arguments and environment filtering.
-    execute_quadriflow_worker(
-        worker,
-        input_path,
-        output_path,
-        Some(12),
-        JobExecution::default(),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn rehearse_textured_cube_with_worker(
-    worker: &Path,
-) -> CoreResult<(Vec<u8>, Vec<u8>, QuadRetopologyReport)> {
-    quadriflow_retopology_glb_with_runner(
-        &tests::closed_textured_cube_glb(true),
-        QuadRetopologyOptions {
-            target_quads: Some(384),
-        },
-        || {
-            Some(|request: &RemeshRequest, output: &Path, target| {
-                execute_managed_quadriflow_job(
-                    worker,
-                    request,
-                    output,
-                    target,
-                    JobExecution::default(),
-                )
-            })
-        },
-    )
-}
-
-fn execute_managed_quadriflow_job(
-    worker: &Path,
-    request: &RemeshRequest,
-    output_path: &Path,
-    target_quads: Option<u32>,
-    execution: JobExecution<'_>,
-) -> CoreResult<()> {
-    let input_path = output_path.with_file_name("input.obj");
-    fs::write(
-        &input_path,
-        triangle_geometry_obj(&request.positions, &request.indices)?,
-    )?;
-    execute_quadriflow_worker(worker, &input_path, output_path, target_quads, execution)
-}
-
-fn execute_linked_quadriflow_worker(
+fn execute_quadriflow_worker(
     worker: &Path,
     request: &RemeshRequest,
     output_path: &Path,
@@ -909,14 +791,14 @@ fn execute_linked_quadriflow_worker(
 ) -> CoreResult<()> {
     let input_path = output_path.with_file_name("input.json");
     let bytes = serde_json::to_vec(request)?;
-    if bytes.len() > MAX_LINKED_QUADRIFLOW_REQUEST_BYTES {
+    if bytes.len() > MAX_QUADRIFLOW_REQUEST_BYTES {
         return Err(CoreError::OperationUnavailable(
             "QuadriFlow worker request exceeds 64 MiB.".into(),
         ));
     }
     fs::write(&input_path, bytes)?;
     let mut command = Command::new(worker);
-    command.arg(LINKED_QUADRIFLOW_WORKER_ARG);
+    command.arg(QUADRIFLOW_WORKER_ARG);
     if let Some(target_quads) = target_quads {
         command.arg(target_quads.to_string());
     }
@@ -924,34 +806,6 @@ fn execute_linked_quadriflow_worker(
         .current_dir(output_path.parent().expect("worker output directory"))
         .stdin(fs::File::open(input_path)?);
     wait_for_quadriflow_worker(command, execution)
-}
-
-fn execute_quadriflow_worker(
-    worker: &Path,
-    input_path: &Path,
-    output_path: &Path,
-    target_quads: Option<u32>,
-    execution: JobExecution<'_>,
-) -> CoreResult<()> {
-    wait_for_quadriflow_worker(
-        quadriflow_worker_command(worker, input_path, output_path, target_quads),
-        execution,
-    )
-}
-
-fn quadriflow_worker_command(
-    worker: &Path,
-    input_path: &Path,
-    output_path: &Path,
-    target_quads: Option<u32>,
-) -> Command {
-    let mut command = Command::new(worker);
-    command.arg("-i").arg(input_path).arg("-o").arg(output_path);
-    if let Some(target_quads) = target_quads {
-        command.arg("-f").arg(target_quads.to_string());
-    }
-    command.arg("-seed").arg("0").stdin(Stdio::null());
-    command
 }
 
 fn wait_for_quadriflow_worker(mut command: Command, execution: JobExecution<'_>) -> CoreResult<()> {
@@ -977,15 +831,9 @@ fn wait_for_quadriflow_worker(mut command: Command, execution: JobExecution<'_>)
         Ok(())
     } else {
         Err(CoreError::OperationUnavailable(format!(
-            "QuadriFlow worker exited with {status}."
+            "QuadriFlow could not remesh this model ({status}). Try another quad target or more input detail."
         )))
     }
-}
-
-fn quadriflow_sidecar_path(data_root: &Path) -> Option<PathBuf> {
-    // Never auto-discover or execute an adjacent binary. Managed resolution
-    // requires a private verifier-issued token and a manifest-matched digest.
-    crate::quadriflow_installer::native_installed_sidecar(data_root)
 }
 
 struct QuadriflowTempDir(PathBuf);
@@ -1019,62 +867,6 @@ impl Drop for QuadriflowTempDir {
     }
 }
 
-fn triangle_geometry_obj(positions: &[[f32; 3]], indices: &[u32]) -> CoreResult<String> {
-    if positions.is_empty()
-        || positions.len() > MAX_VERTICES
-        || indices.is_empty()
-        || !indices.len().is_multiple_of(3)
-        || indices.len() / 3 > 200_000
-    {
-        return Err(CoreError::OperationUnavailable(
-            "QuadriFlow input exceeds the static geometry limits.".into(),
-        ));
-    }
-    let mut text = String::new();
-    for position in positions {
-        if position.iter().any(|component| !component.is_finite()) {
-            return Err(CoreError::InvalidInput(
-                "QuadriFlow input positions must be finite.".into(),
-            ));
-        }
-        writeln!(
-            &mut text,
-            "v {} {} {}",
-            position[0], position[1], position[2]
-        )
-        .expect("writing to a String cannot fail");
-        if text.len() > MAX_INPUT_OBJ_BYTES {
-            return Err(CoreError::OperationUnavailable(
-                "Generated QuadriFlow OBJ input exceeds 64 MiB.".into(),
-            ));
-        }
-    }
-    for triangle in indices.as_chunks::<3>().0 {
-        if triangle
-            .iter()
-            .any(|index| *index as usize >= positions.len())
-        {
-            return Err(CoreError::InvalidInput(
-                "QuadriFlow input index references a missing position.".into(),
-            ));
-        }
-        writeln!(
-            &mut text,
-            "f {} {} {}",
-            triangle[0] + 1,
-            triangle[1] + 1,
-            triangle[2] + 1
-        )
-        .expect("writing to a String cannot fail");
-        if text.len() > MAX_INPUT_OBJ_BYTES {
-            return Err(CoreError::OperationUnavailable(
-                "Generated QuadriFlow OBJ input exceeds 64 MiB.".into(),
-            ));
-        }
-    }
-    Ok(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,58 +897,6 @@ f 4 1 5 8\n";
             [1.0, 1.0, 1.0],
             [-1.0, 1.0, 1.0],
         ]
-    }
-
-    #[test]
-    #[ignore = "requires an explicitly selected locally built QuadriFlow executable"]
-    fn validates_locally_built_worker_on_textured_cube() {
-        let worker = PathBuf::from(
-            std::env::var_os("MESHHARBOR_QUADRIFLOW_LOCAL_BINARY")
-                .expect("set the absolute path to the locally built executable"),
-        );
-        let output_dir = PathBuf::from(
-            std::env::var_os("MESHHARBOR_QUADRIFLOW_LOCAL_OUTPUT_DIR")
-                .expect("set the absolute path to a new scratch output directory"),
-        );
-        assert!(worker.is_absolute() && worker.is_file());
-        assert!(output_dir.is_absolute() && !output_dir.exists());
-
-        let (preview_glb, quad_obj, report) = rehearse_textured_cube_with_worker(&worker)
-            .expect("locally built worker must produce textured retopology for the fixture");
-        let (_, obj_report) = parse_quad_obj_output(&quad_obj, &cube_positions())
-            .expect("the separate OBJ must contain only quad geometry");
-        assert!(obj_report.output_quads > 0);
-        assert_eq!(obj_report.output_quads, report.output_quads);
-        assert_eq!(report.preview_triangles, report.output_quads * 2);
-        let preview = meshharbor_atlas_baker::extract_projection_source_mesh(&preview_glb)
-            .expect("the GLB preview must contain both supported embedded PNG bindings");
-        assert_eq!(preview.indices.len() as u64 / 3, report.preview_triangles);
-        let projection = report.appearance_projection.as_ref().unwrap();
-        assert!(projection.projection_coverage >= 0.995);
-        assert_eq!(
-            projection.rebaked_maps,
-            ["baseColorTexture", "metallicRoughnessTexture"]
-        );
-
-        fs::create_dir(&output_dir).expect("create a fresh fixture output directory");
-        fs::write(
-            output_dir.join("textured-cube-source.glb"),
-            closed_textured_cube_glb(true),
-        )
-        .unwrap();
-        fs::write(output_dir.join("textured-cube-preview.glb"), preview_glb).unwrap();
-        fs::write(output_dir.join("textured-cube-quads.obj"), quad_obj).unwrap();
-        fs::write(
-            output_dir.join("retopology-report.json"),
-            serde_json::to_vec_pretty(&report).unwrap(),
-        )
-        .unwrap();
-        println!(
-            "Local source build: {} quad OBJ faces, {} GLB triangles, {:.2}% texture projection coverage",
-            report.output_quads,
-            report.preview_triangles,
-            projection.projection_coverage * 100.0
-        );
     }
 
     fn cube_triangle_glb(open: bool) -> Vec<u8> {
@@ -1199,7 +939,7 @@ f 4 1 5 8\n";
         write_glb(&document, Some(&binary), &[]).unwrap()
     }
 
-    pub(super) fn closed_textured_cube_glb(split_uv_seam: bool) -> Vec<u8> {
+    fn closed_textured_cube_glb(split_uv_seam: bool) -> Vec<u8> {
         let positions = cube_positions();
         let mut position_values: Vec<f32> = positions.into_iter().flatten().collect();
         let mut normal_values: Vec<f32> = cube_positions()
@@ -1368,23 +1108,6 @@ f 4 1 5 8\n";
     }
 
     #[test]
-    fn unmanaged_sidecar_file_is_not_auto_discovered() {
-        let root = std::env::temp_dir().join(format!("meshharbor-qf-unmanaged-{}", Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let original_status = crate::quadriflow_installer::quadriflow_backend_status(&root);
-        let sidecar = root.join(format!("quadriflow{}", std::env::consts::EXE_SUFFIX));
-        fs::write(&sidecar, b"not a trusted executable").unwrap();
-
-        assert!(!quadriflow_sidecar_available_at(&root));
-        let status = crate::quadriflow_installer::quadriflow_backend_status(&root);
-        assert!(!status.available);
-        assert_eq!(status, original_status);
-        assert!(status.sidecar_source.is_none());
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn bounds_quad_target_and_rejects_unknown_parameters() {
         assert!(validate_quad_target(None).is_ok());
         assert!(validate_quad_target(Some(4)).is_ok());
@@ -1432,58 +1155,10 @@ f 4 1 5 8\n";
     }
 
     #[test]
-    fn managed_worker_only_gets_face_flag_for_an_explicit_target() {
-        let automatic = quadriflow_worker_command(
-            Path::new("quadriflow"),
-            Path::new("input.obj"),
-            Path::new("output.obj"),
-            None,
-        );
-        assert!(
-            automatic
-                .get_args()
-                .eq(["-i", "input.obj", "-o", "output.obj", "-seed", "0"])
-        );
-        let manual = quadriflow_worker_command(
-            Path::new("quadriflow"),
-            Path::new("input.obj"),
-            Path::new("output.obj"),
-            Some(432),
-        );
-        assert!(manual.get_args().eq([
-            "-i",
-            "input.obj",
-            "-o",
-            "output.obj",
-            "-f",
-            "432",
-            "-seed",
-            "0"
-        ]));
-    }
-
-    #[test]
-    fn generates_only_geometry_records_for_the_native_input() {
-        let positions = [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ];
-        let indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
-        let obj = triangle_geometry_obj(&positions, &indices).unwrap();
-        assert_eq!(obj.lines().filter(|line| line.starts_with("v ")).count(), 4);
-        assert_eq!(obj.lines().filter(|line| line.starts_with("f ")).count(), 4);
-        assert!(obj.contains("f 1 3 2\n"));
-        assert!(!obj.contains("vt "));
-        assert!(!obj.contains("vn "));
-    }
-
-    #[test]
     fn parses_closed_quad_obj_and_writes_triangle_preview_glb() {
         let (mesh, report) = parse_quad_obj_output(CUBE_OBJ.as_bytes(), &cube_positions()).unwrap();
-        assert_eq!(mesh.vertex_count(), 8);
-        assert_eq!(mesh.quad_count(), 6);
+        assert_eq!(mesh.positions.len(), 8);
+        assert_eq!(mesh.quads.len(), 6);
         assert_eq!(report.preview_triangles, 12);
 
         let preview = quad_mesh_preview_glb(&mesh).unwrap();
@@ -1501,26 +1176,12 @@ f 4 1 5 8\n";
             QuadRetopologyOptions {
                 target_quads: Some(6),
             },
-            || {
-                Some(
-                    |request: &RemeshRequest, output_path: &Path, target_quads| {
-                        assert_eq!(target_quads, Some(6));
-                        let input =
-                            triangle_geometry_obj(&request.positions, &request.indices).unwrap();
-                        assert_eq!(
-                            input.lines().filter(|line| line.starts_with("v ")).count(),
-                            8
-                        );
-                        assert_eq!(
-                            input.lines().filter(|line| line.starts_with("f ")).count(),
-                            12
-                        );
-                        assert!(!input.contains("vt "));
-                        assert!(!input.contains("vn "));
-                        fs::write(output_path, CUBE_OBJ).unwrap();
-                        Ok(())
-                    },
-                )
+            |request, output_path, target_quads| {
+                assert_eq!(target_quads, Some(6));
+                assert_eq!(request.positions.len(), 8);
+                assert_eq!(request.indices.len(), 12 * 3);
+                fs::write(output_path, CUBE_OBJ)?;
+                Ok(())
             },
         )
         .unwrap();
@@ -1545,12 +1206,10 @@ f 4 1 5 8\n";
         let (_, _, report) = quadriflow_retopology_glb_with_runner(
             &cube_triangle_glb(false),
             QuadRetopologyOptions::default(),
-            || {
-                Some(|_: &RemeshRequest, output_path: &Path, target_quads| {
-                    assert_eq!(target_quads, None);
-                    fs::write(output_path, CUBE_OBJ)?;
-                    Ok(())
-                })
+            |_, output_path, target_quads| {
+                assert_eq!(target_quads, None);
+                fs::write(output_path, CUBE_OBJ)?;
+                Ok(())
             },
         )
         .unwrap();
@@ -1565,7 +1224,7 @@ f 4 1 5 8\n";
     }
 
     #[test]
-    fn preflight_checks_matching_geometry_without_a_backend() {
+    fn preflight_checks_matching_geometry_without_the_solver() {
         let flat =
             quadriflow_preflight_glb(&cube_triangle_glb(false), QuadRetopologyOptions::default())
                 .unwrap();
@@ -1593,7 +1252,7 @@ f 4 1 5 8\n";
     }
 
     #[test]
-    fn preflight_repeats_actual_input_rejection_before_worker_resolution() {
+    fn preflight_repeats_actual_input_rejection_before_the_solver_starts() {
         let open = cube_triangle_glb(true);
         let options = QuadRetopologyOptions {
             target_quads: Some(6),
@@ -1601,28 +1260,13 @@ f 4 1 5 8\n";
         let preflight_error = quadriflow_preflight_glb(&open, options)
             .unwrap_err()
             .to_string();
-        let worker_error = quadriflow_retopology_glb_with_runner::<
-            fn(&RemeshRequest, &Path, Option<u32>) -> CoreResult<()>,
-        >(&open, options, || {
-            panic!("invalid geometry cannot resolve the native worker")
+        let worker_error = quadriflow_retopology_glb_with_runner(&open, options, |_, _, _| {
+            panic!("invalid geometry must not start the solver")
         })
         .unwrap_err()
         .to_string();
         assert_eq!(preflight_error, worker_error);
         assert!(preflight_error.contains("closed, watertight"));
-    }
-
-    #[test]
-    fn open_geometry_only_input_does_not_resolve_a_runner() {
-        let error = quadriflow_retopology_glb_with_runner::<
-            fn(&RemeshRequest, &Path, Option<u32>) -> CoreResult<()>,
-        >(
-            &cube_triangle_glb(true),
-            QuadRetopologyOptions::default(),
-            || panic!("open geometry-only input must not resolve a sidecar"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("closed, watertight"));
     }
 
     #[test]
@@ -1639,19 +1283,12 @@ f 4 1 5 8\n";
             QuadRetopologyOptions {
                 target_quads: Some(6),
             },
-            || {
-                Some(|request: &RemeshRequest, output_path: &Path, _| {
-                    let obj = triangle_geometry_obj(&request.positions, &request.indices).unwrap();
-                    assert_eq!(obj.lines().filter(|line| line.starts_with("v ")).count(), 8);
-                    assert_eq!(
-                        obj.lines().filter(|line| line.starts_with("f ")).count(),
-                        12
-                    );
-                    assert!(obj.contains("f 1 4 3\n"));
-                    assert!(!obj.contains("vt "));
-                    fs::write(output_path, CUBE_OBJ).unwrap();
-                    Ok(())
-                })
+            |request, output_path, _| {
+                assert_eq!(request.positions.len(), 8);
+                assert_eq!(request.indices.len(), 12 * 3);
+                assert_eq!(request.indices[..3], [0, 3, 2]);
+                fs::write(output_path, CUBE_OBJ)?;
+                Ok(())
             },
         )
         .unwrap();
@@ -1675,12 +1312,11 @@ f 4 1 5 8\n";
 
     fn seam_request(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> RemeshRequest {
         RemeshRequest {
-            protocol_version: crate::REMESH_PROTOCOL_VERSION,
+            protocol_version: REMESH_PROTOCOL_VERSION,
             positions,
             indices,
             options: RetopologyOptions {
                 target_edge_ratio: 0.25,
-                iterations: 1,
             },
         }
     }
@@ -1742,14 +1378,10 @@ f 4 1 5 8\n";
             QuadRetopologyOptions {
                 target_quads: Some(6),
             },
-            || {
-                Some(
-                    |_request: &RemeshRequest, output_path: &Path, target_quads| {
-                        assert_eq!(target_quads, Some(6));
-                        fs::write(output_path, CUBE_OBJ).unwrap();
-                        Ok(())
-                    },
-                )
+            |_, output_path, target_quads| {
+                assert_eq!(target_quads, Some(6));
+                fs::write(output_path, CUBE_OBJ)?;
+                Ok(())
             },
         )
         .unwrap();

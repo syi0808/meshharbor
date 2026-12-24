@@ -13,7 +13,9 @@ use crate::{
     huggingface_browser::PACKAGE,
     install_marker::{EnvironmentState, InstallMarker},
     job_execution::{JobExecution, Probe},
-    model_storage::{managed_directory, managed_file_size, symlink_file},
+    model_storage::{
+        managed_directory, managed_file_size, remove_managed_directories, symlink_file,
+    },
     uv_bootstrap::{
         download_uv_tracked, is_executable, local_tool_dirs, managed_executable, uv_candidates,
         uv_executable_name,
@@ -25,9 +27,15 @@ const PROBE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 const DIRECTORY: &str = "model-environment";
 const DOWNLOADS: &str = "model-environment/downloads";
-const MANIFEST: &str = "model-environment/tools-v2.json";
-const LEGACY_MANIFEST: &str = "model-environment/tools-v1.json";
-const PYTHONS: [&str; 2] = ["3.10", "3.12"];
+const MANIFEST: &str = "model-environment/tools-v3.json";
+/// Earlier versions used other Pythons, but the same uv.
+const FORMER_MANIFESTS: [&str; 2] = [
+    "model-environment/tools-v2.json",
+    "model-environment/tools-v1.json",
+];
+/// The Python of every model backend: the newest one for which all of them have
+/// packages. Change it together with the requirements in `runtimes/`.
+pub(crate) const PYTHON: &str = "3.13";
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ModelEnvironmentStatus {
@@ -35,18 +43,16 @@ pub struct ModelEnvironmentStatus {
     #[serde(default)]
     pub detecting: bool,
     pub ready: bool,
-    pub python_versions: Vec<String>,
-    #[serde(default)]
+    /// The Python version that every model backend uses.
+    pub python_version: String,
+    pub python_found: bool,
     pub uv_found: bool,
-    #[serde(default)]
-    pub python_versions_found: Vec<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Tools {
     uv: Option<PathBuf>,
-    python310: Option<PathBuf>,
-    python312: Option<PathBuf>,
+    python: Option<PathBuf>,
     #[serde(default)]
     account_tools_ready: bool,
 }
@@ -62,13 +68,9 @@ impl ModelEnvironment {
         ModelEnvironmentStatus {
             detecting: false,
             ready: tools.ready(&root.join(DIRECTORY)),
-            python_versions: PYTHONS.map(str::to_owned).into(),
+            python_version: PYTHON.into(),
+            python_found: tools.python.is_some(),
             uv_found: tools.uv.is_some(),
-            python_versions_found: PYTHONS
-                .into_iter()
-                .filter(|version| tools.python(version).is_some())
-                .map(str::to_owned)
-                .collect(),
         }
     }
 
@@ -88,11 +90,16 @@ impl ModelEnvironment {
         self.tools.uv.as_deref().expect("prepared uv executable")
     }
 
-    pub(crate) fn python(&self, version: &str) -> &Path {
+    pub(crate) fn python(&self) -> &Path {
         self.tools
-            .python(version)
+            .python
             .as_deref()
             .expect("prepared Python interpreter")
+    }
+
+    /// One cache for all backends, because they share most large packages.
+    pub(crate) fn uv_cache(&self) -> PathBuf {
+        self.directory.join("uv-cache")
     }
 
     pub(crate) fn hf_python(&self) -> PathBuf {
@@ -106,25 +113,22 @@ impl ModelEnvironment {
     pub(crate) fn detect(root: &Path) -> CoreResult<ModelEnvironmentStatus> {
         let root = prepare_directories(root)?;
         let previous = read_selected_tools(&root).unwrap_or_default();
-        let legacy = read_tools(&root, LEGACY_MANIFEST).unwrap_or_default();
+        let former = FORMER_MANIFESTS
+            .iter()
+            .filter_map(|manifest| read_tools(&root, manifest)?.uv);
         let preferred_uv =
             env::var_os("MESHHARBOR_UV").and_then(|path| std::path::absolute(path).ok());
         let uv_sources = preferred_uv
             .into_iter()
             .chain(previous.uv.iter().cloned())
             .chain([managed_executable(&root.join(DOWNLOADS))])
-            .chain(legacy.uv.iter().cloned())
+            .chain(former)
             .chain([managed_executable(&root)])
             .chain(uv_candidates());
         let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
-        detect_tools(
-            &root,
-            uv_sources,
-            &previous,
-            &legacy,
-            execution,
-            |version| python_candidates(&root, version).collect(),
-        )?;
+        detect_tools(&root, uv_sources, &previous, execution, || {
+            python_candidates(&root).collect()
+        })?;
         Ok(Self::status(&root))
     }
 
@@ -154,7 +158,7 @@ impl ModelEnvironment {
     ) -> CoreResult<ModelEnvironmentStatus> {
         let downloads = root.join(DOWNLOADS);
         let directory = root.join(DIRECTORY);
-        if tools.python312.is_none() {
+        if tools.python.is_none() {
             tools.account_tools_ready = false;
         }
         let uv = match &tools.uv {
@@ -162,42 +166,34 @@ impl ModelEnvironment {
             None => download_uv_tracked(&downloads, execution)?,
         };
         tools.uv = Some(uv.clone());
-        let find_downloaded = |version: &str| -> CoreResult<Option<PathBuf>> {
-            let path = find_python(root, &uv, version, true, execution)?;
-            Ok(path.filter(|path| {
-                downloaded_python(&downloads, path) && python_is_usable(root, path, version)
-            }))
+        let find_downloaded = || -> CoreResult<Option<PathBuf>> {
+            let path = find_python(root, &uv, true, execution)?;
+            Ok(path
+                .filter(|path| downloaded_python(&downloads, path) && python_is_usable(root, path)))
         };
         execution.stage("prepare_python")?;
-        for version in PYTHONS {
-            if tools.python(version).is_none() {
-                *tools.python_mut(version) = find_downloaded(version)?;
-            }
+        if tools.python.is_none() {
+            tools.python = find_downloaded()?;
         }
-        let missing = PYTHONS
-            .into_iter()
-            .filter(|version| tools.python(version).is_none())
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
+        if tools.python.is_none() {
             execution.stage("install_python")?;
             let mut install = network_tool_command(root, &uv);
-            install
-                .args(["python", "install", "--no-bin"])
-                .args(&missing);
-            execution.visible(install, "Could not install missing Python interpreters")?;
-            for version in missing {
-                let path = find_downloaded(version)?.ok_or_else(|| {
-                    CoreError::OperationUnavailable(format!(
-                        "uv did not return a usable Python {version} interpreter."
-                    ))
-                })?;
-                *tools.python_mut(version) = Some(path);
+            install.args(["python", "install", "--no-bin", PYTHON]);
+            execution.visible(install, "Could not install Python")?;
+            tools.python = find_downloaded()?;
+            if tools.python.is_none() {
+                return Err(CoreError::OperationUnavailable(format!(
+                    "uv did not return a usable Python {PYTHON} interpreter."
+                )));
             }
         }
         write_tools(root, tools)?;
         if !tools.ready(&directory) {
             let install = || {
                 execution.stage("install_account_tools")?;
+                // It may have been made with another Python.
+                let environment = format!("{DIRECTORY}/huggingface");
+                remove_managed_directories(root, &[&environment])?;
                 let mut venv = tool_command(root, &uv);
                 venv.args([
                     "venv",
@@ -206,12 +202,7 @@ impl ModelEnvironment {
                     "--no-python-downloads",
                     "--python",
                 ])
-                .arg(
-                    tools
-                        .python("3.12")
-                        .as_ref()
-                        .expect("prepared Python interpreter"),
-                )
+                .arg(tools.python.as_ref().expect("prepared Python interpreter"))
                 .arg(directory.join("huggingface"));
                 execution.visible(
                     venv,
@@ -251,28 +242,10 @@ impl ModelEnvironment {
 }
 
 impl Tools {
-    fn python(&self, version: &str) -> &Option<PathBuf> {
-        match version {
-            "3.10" => &self.python310,
-            "3.12" => &self.python312,
-            _ => unreachable!("only configured Python versions can be used"),
-        }
-    }
-
-    fn python_mut(&mut self, version: &str) -> &mut Option<PathBuf> {
-        match version {
-            "3.10" => &mut self.python310,
-            "3.12" => &mut self.python312,
-            _ => unreachable!("only configured Python versions can be used"),
-        }
-    }
-
     fn ready(&self, directory: &Path) -> bool {
         self.account_tools_ready
             && self.uv.is_some()
-            && PYTHONS
-                .into_iter()
-                .all(|version| self.python(version).is_some())
+            && self.python.is_some()
             && hf_python(directory).is_file()
             && hf_cli(directory).is_file()
     }
@@ -285,8 +258,7 @@ impl ModelEnvironment {
             directory: directory.to_path_buf(),
             tools: Tools {
                 uv: Some(directory.join("uv")),
-                python310: Some(directory.join("python3.10")),
-                python312: Some(directory.join("python3.12")),
+                python: Some(directory.join("python")),
                 account_tools_ready: true,
             },
         }
@@ -327,7 +299,7 @@ fn read_selected_tools(root: &Path) -> Option<Tools> {
     if !managed_directory(root, DOWNLOADS).ok()? {
         return Some(Tools::default());
     }
-    for path in [&mut tools.uv, &mut tools.python310, &mut tools.python312] {
+    for path in [&mut tools.uv, &mut tools.python] {
         if path.as_ref().is_some_and(|path| {
             !path.starts_with(&downloads)
                 || path
@@ -380,7 +352,6 @@ fn network_tool_command(root: &Path, program: &Path) -> Command {
 fn find_python(
     root: &Path,
     uv: &Path,
-    version: &str,
     managed: bool,
     execution: JobExecution<'_>,
 ) -> CoreResult<Option<PathBuf>> {
@@ -409,7 +380,7 @@ fn find_python(
     if managed {
         command.arg("--managed-python");
     }
-    command.arg(format!("cpython@{version}"));
+    command.arg(format!("cpython@{PYTHON}"));
     match execution.capture(&mut command, "Could not locate Python") {
         Ok(output) => {
             let path = PathBuf::from(output);
@@ -435,9 +406,8 @@ fn detect_tools(
     root: &Path,
     uv_sources: impl IntoIterator<Item = PathBuf>,
     previous: &Tools,
-    legacy: &Tools,
     execution: JobExecution<'_>,
-    fallback_python: impl Fn(&str) -> Vec<PathBuf>,
+    fallback_python: impl Fn() -> Vec<PathBuf>,
 ) -> CoreResult<()> {
     let downloads = root.join(DOWNLOADS);
     // On a busy machine a probe can run out of time. That must not replace or
@@ -452,59 +422,37 @@ fn detect_tools(
         &downloads.join(uv_executable_name()),
         uv_usable,
     );
+    let alias = downloads.join(python_binary_name(&format!("python{PYTHON}")));
+    let usable = |path: &Path| match probe_python(root, path, execution) {
+        Some(usable) => usable,
+        None => previous.python.as_deref() == Some(path),
+    };
+    let find = |managed| {
+        find_python(root, uv.as_ref()?, managed, execution)
+            .ok()
+            .flatten()
+    };
+    let select = |sources: &mut dyn Iterator<Item = PathBuf>| {
+        select_tool(sources, &downloads, &alias, usable)
+    };
+    let python = select(&mut previous.python.iter().cloned())
+        .or_else(|| {
+            let downloaded = find(true).filter(|path| downloaded_python(&downloads, path));
+            let external = std::iter::once_with(|| find(false)).flatten();
+            select(&mut downloaded.into_iter().chain(external))
+        })
+        .or_else(|| select(&mut fallback_python().into_iter()));
     let mut tools = Tools {
         uv,
-        ..Tools::default()
+        python,
+        account_tools_ready: false,
     };
-    for version in PYTHONS {
-        let alias = downloads.join(python_binary_name(&format!("python{version}")));
-        let usable = |path: &Path| match probe_python(root, path, version, execution) {
-            Some(usable) => usable,
-            None => previous.python(version).as_deref() == Some(path),
-        };
-        let mut sources = previous
-            .python(version)
-            .iter()
-            .chain(legacy.python(version))
-            .cloned();
-        let selected = select_tool(&mut sources, &downloads, &alias, usable)
-            .or_else(|| {
-                let uv = tools.uv.as_ref()?;
-                let downloaded = find_python(root, uv, version, true, execution)
-                    .ok()
-                    .flatten()
-                    .filter(|path| downloaded_python(&downloads, path));
-                let external = std::iter::once_with(|| {
-                    find_python(root, uv, version, false, execution)
-                        .ok()
-                        .flatten()
-                })
-                .flatten();
-                select_tool(
-                    downloaded.into_iter().chain(external),
-                    &downloads,
-                    &alias,
-                    usable,
-                )
-            })
-            .or_else(|| select_tool(fallback_python(version), &downloads, &alias, usable));
-        *tools.python_mut(version) = selected;
-    }
     let directory = root.join(DIRECTORY);
-    let state = account_tools_marker(root).state();
-    tools.account_tools_ready = tools.python("3.12").is_some()
+    tools.account_tools_ready = tools.python.is_some()
         && hf_python(&directory).is_file()
         && hf_cli(&directory).is_file()
-        && state != EnvironmentState::Incomplete
-        && match probe_account_tools(root, execution) {
-            Probe::Passed(_) => true,
-            Probe::Failed => false,
-            Probe::TimedOut => {
-                previous.account_tools_ready
-                    || legacy.uv.is_some()
-                    || state == EnvironmentState::Current
-            }
-        };
+        && account_tools_marker(root).state() == EnvironmentState::Current
+        && probe_account_tools(root, execution) != Probe::Failed;
     write_tools(root, &tools)
 }
 
@@ -546,9 +494,9 @@ fn link_executable(target: &Path, link: &Path) -> io::Result<()> {
     symlink_file(target, link)
 }
 
-fn python_candidates(root: &Path, version: &str) -> impl Iterator<Item = PathBuf> {
+fn python_candidates(root: &Path) -> impl Iterator<Item = PathBuf> {
     let names = [
-        python_binary_name(&format!("python{version}")),
+        python_binary_name(&format!("python{PYTHON}")),
         python_binary_name("python3"),
         python_binary_name("python"),
     ];
@@ -561,11 +509,11 @@ fn python_candidates(root: &Path, version: &str) -> impl Iterator<Item = PathBuf
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
             .map(|directory| directory.join("uv/python")),
     ];
-    let prefix = format!("cpython-{version}.");
+    let prefix = format!("cpython-{PYTHON}.");
     let interpreter = if cfg!(windows) {
         PathBuf::from("python.exe")
     } else {
-        PathBuf::from(format!("bin/python{version}"))
+        PathBuf::from(format!("bin/python{PYTHON}"))
     };
     let managed = install_roots
         .into_iter()
@@ -592,7 +540,7 @@ fn python_candidates(root: &Path, version: &str) -> impl Iterator<Item = PathBuf
                 .map(|base| {
                     PathBuf::from(base).join(format!(
                         "Programs/Python/Python{}/python.exe",
-                        version.replace('.', "")
+                        PYTHON.replace('.', "")
                     ))
                 }),
         );
@@ -625,24 +573,22 @@ fn probe_account_tools(root: &Path, execution: JobExecution<'_>) -> Probe {
     )
 }
 
-/// Records whether the shared Hugging Face tool was installed completely.
+/// Records what the shared Hugging Face tool was installed from.
 fn account_tools_marker(root: &Path) -> InstallMarker {
-    InstallMarker::new(&root.join(DIRECTORY), &[b"huggingface-tools-v1"])
+    InstallMarker::new(
+        &root.join(DIRECTORY),
+        &[PYTHON.as_bytes(), PACKAGE.as_bytes()],
+    )
 }
 
-fn python_is_usable(root: &Path, path: &Path, version: &str) -> bool {
+fn python_is_usable(root: &Path, path: &Path) -> bool {
     let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
-    probe_python(root, path, version, execution) == Some(true)
+    probe_python(root, path, execution) == Some(true)
 }
 
 /// Whether an interpreter has the wanted version and architecture; `None` if it
 /// did not answer in time.
-fn probe_python(
-    root: &Path,
-    path: &Path,
-    version: &str,
-    execution: JobExecution<'_>,
-) -> Option<bool> {
+fn probe_python(root: &Path, path: &Path, execution: JobExecution<'_>) -> Option<bool> {
     let output = match execution.probe(
         tool_command(root, path).args(["-I", "-c",
             "import platform, struct, sys; print(sys.implementation.name, '%d.%d' % sys.version_info[:2], platform.machine().lower(), struct.calcsize('P'), sys.prefix == sys.base_prefix)"]),
@@ -655,7 +601,7 @@ fn probe_python(
     let mut fields = output.split_whitespace();
     Some(
         fields.next() == Some("cpython")
-            && fields.next() == Some(version)
+            && fields.next() == Some(PYTHON)
             && fields.next().is_some_and(|machine| {
                 machine == arch
                     || matches!(
@@ -697,7 +643,7 @@ fn hf_cli(directory: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OperationCore, RuntimeJobKind};
+    use crate::{OperationCore, OptionalPackage, RuntimeJobKind, backend::BACKENDS};
 
     #[cfg(unix)]
     #[test]
@@ -722,10 +668,9 @@ mod tests {
                 std::mem::size_of::<usize>(),
             )
         };
-        let python312 = local.join("python3.12");
-        put_script(&python312, &python_script("3.12"));
-        put_script(&local.join("python3.10"), &python_script("3.13"));
-        put_script(&local.join("downloaded-python3.10"), &python_script("3.10"));
+        let found = local.join("python3.13");
+        put_script(&found, &python_script("3.12"));
+        put_script(&local.join("downloaded-python"), &python_script("3.13"));
         let uv = local.join("uv");
         put_script(
             &uv,
@@ -745,14 +690,14 @@ case "$*" in
         version="${request#cpython@}"
         echo "$local_bin/python$version"
         ;;
-    "python install --no-bin 3.10")
+    "python install --no-bin 3.13")
         echo "$*" >> "$PWD/installs"
-        path="$UV_PYTHON_INSTALL_DIR/cpython-3.10.1-fixture/bin"
+        path="$UV_PYTHON_INSTALL_DIR/cpython-3.13.1-fixture/bin"
         mkdir -p "$path"
-        cp "$local_bin/downloaded-python3.10" "$path/python3.10"
+        cp "$local_bin/downloaded-python" "$path/python3.13"
         ;;
     "venv "*)
-        test "$6" = "$PWD/downloads/python3.12"
+        test ! -e "$7/old"
         mkdir -p "$7/bin"
         cp "$6" "$7/bin/python"
         printf '#!/bin/sh\nexit 0\n' > "$7/bin/hf"
@@ -764,54 +709,43 @@ esac
 "#,
         );
         let detect = || {
-            detect_tools(
-                &root,
-                [uv.clone()],
-                &Tools::default(),
-                &Tools::default(),
-                JobExecution::default().with_timeout(PROBE_TIMEOUT),
-                |_| Vec::new(),
-            )
-            .unwrap();
+            let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
+            detect_tools(&root, [uv.clone()], &Tools::default(), execution, Vec::new).unwrap();
+            ModelEnvironment::status(&root)
         };
-        detect();
-        let status = ModelEnvironment::status(&root);
-        assert!(status.uv_found);
-        assert_eq!(status.python_versions_found, ["3.12"]);
-        assert!(!status.ready);
+        // A Python of another version is not used, whatever its name says.
+        let status = detect();
+        assert!(status.uv_found && !status.python_found && !status.ready);
         assert!(!directory.join("installs").exists());
         assert!(!hf_cli(&directory).exists());
+        assert_eq!(fs::canonicalize(downloads.join("uv")).unwrap(), uv);
 
-        let uv_link = downloads.join("uv");
-        let python_link = downloads.join("python3.12");
-        assert_eq!(fs::canonicalize(&uv_link).unwrap(), uv);
-        assert_eq!(fs::canonicalize(&python_link).unwrap(), python312);
-        assert!(fs::symlink_metadata(&python_link).unwrap().is_symlink());
-
-        put_script(&local.join("python3.10"), &python_script("3.10"));
-        assert_eq!(
-            ModelEnvironment::status(&root).python_versions_found,
-            ["3.12"]
-        );
+        fs::create_dir_all(directory.join("huggingface/old")).unwrap();
         for _ in 0..2 {
-            let status = ModelEnvironment::prepare(&root, Default::default()).unwrap();
-            assert!(status.ready);
-            let environment = ModelEnvironment::require(&root).unwrap();
-            assert_eq!(environment.uv(), uv_link);
-            assert_eq!(environment.python("3.12"), python_link);
             assert!(
-                environment
-                    .python("3.10")
-                    .starts_with(downloads.join("python"))
+                ModelEnvironment::prepare(&root, Default::default())
+                    .unwrap()
+                    .ready
             );
+            let environment = ModelEnvironment::require(&root).unwrap();
+            assert_eq!(environment.uv(), downloads.join("uv"));
+            assert!(environment.python().starts_with(downloads.join("python")));
         }
         assert_eq!(
             fs::read_to_string(directory.join("installs")).unwrap(),
-            "python install --no-bin 3.10\n"
+            "python install --no-bin 3.13\n"
         );
-        fs::remove_file(python312).unwrap();
+
+        // A matching Python that is already there is linked instead.
+        fs::remove_dir_all(downloads.join("python")).unwrap();
+        put_script(&found, &python_script("3.13"));
+        assert!(detect().ready);
+        let link = downloads.join("python3.13");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::canonicalize(&link).unwrap(), found);
+        fs::remove_file(found).unwrap();
         assert!(!ModelEnvironment::status(&root).ready);
-        assert!(fs::symlink_metadata(&python_link).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -821,16 +755,16 @@ esac
         let core = OperationCore::open(&directory).unwrap();
         let root = fs::canonicalize(&directory).unwrap();
         let environment = root.join(DIRECTORY);
-        let jobs = [
-            RuntimeJobKind::InstallCatalogModel("pixal3d-mlx"),
-            RuntimeJobKind::InstallCatalogModel("trellis2-cuda"),
-            RuntimeJobKind::InstallCatalogModel("triposg-mlx"),
-            RuntimeJobKind::InstallCatalogModel("trellis-text-mlx"),
-            RuntimeJobKind::InstallCatalogModel("geosam2-mlx"),
-            RuntimeJobKind::CudaInstallMultiview,
-        ];
+        let jobs = BACKENDS
+            .iter()
+            .map(|backend| RuntimeJobKind::InstallModel(backend.id))
+            .chain([
+                RuntimeJobKind::InstallPackage("pixal3d-cuda", OptionalPackage::Multiview),
+                RuntimeJobKind::InstallPackage("pixal3d-mlx", OptionalPackage::Camera),
+            ])
+            .collect::<Vec<_>>();
         assert!(!ModelEnvironment::status(&root).ready);
-        for job in jobs {
+        for &job in &jobs {
             assert!(
                 core.validate_runtime_job(job)
                     .unwrap_err()
@@ -843,8 +777,7 @@ esac
 
         let tools = Tools {
             uv: Some(root.join(DOWNLOADS).join("uv-fixture")),
-            python310: Some(root.join(DOWNLOADS).join("python/3.10/bin/python")),
-            python312: Some(root.join(DOWNLOADS).join("python/3.12/bin/python")),
+            python: Some(root.join(DOWNLOADS).join("python/3.13/bin/python")),
             account_tools_ready: true,
         };
         let provisioned = ModelEnvironment {
@@ -853,8 +786,7 @@ esac
         };
         for path in [
             provisioned.uv(),
-            provisioned.python("3.10"),
-            provisioned.python("3.12"),
+            provisioned.python(),
             &provisioned.hf_python(),
             &provisioned.hf_cli(),
         ] {
@@ -872,7 +804,7 @@ esac
         )
         .unwrap();
         assert!(ModelEnvironment::status(&root).ready);
-        for job in jobs {
+        for &job in &jobs {
             assert!(
                 core.validate_runtime_job(job)
                     .unwrap_err()
@@ -880,7 +812,7 @@ esac
                     .contains("Sign in to Hugging Face")
             );
         }
-        fs::remove_file(provisioned.python("3.12")).unwrap();
+        fs::remove_file(provisioned.python()).unwrap();
         assert!(!ModelEnvironment::status(&root).ready);
         drop(core);
         fs::remove_dir_all(directory).unwrap();
@@ -911,8 +843,7 @@ esac
         let downloads = root.join(DOWNLOADS);
         let mut selected = Tools {
             uv: Some(downloads.join("uv-fixture")),
-            python310: Some(downloads.join("python/python3.10")),
-            python312: Some(downloads.join("python/python3.12")),
+            python: Some(downloads.join("python/python3.13")),
             account_tools_ready: true,
         };
         // Every tool reads its working directory for a request to be slow.
@@ -926,31 +857,29 @@ esac
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         };
         put_script(selected.uv.as_ref().unwrap(), "uv fixture");
-        for version in PYTHONS {
-            let identity = format!(
-                "cpython {version} {} {} True",
-                env::consts::ARCH,
-                std::mem::size_of::<usize>()
-            );
-            put_script(selected.python(version).as_ref().unwrap(), &identity);
-        }
+        let identity = format!(
+            "cpython {PYTHON} {} {} True",
+            env::consts::ARCH,
+            std::mem::size_of::<usize>()
+        );
+        put_script(selected.python.as_ref().unwrap(), &identity);
         put_script(&hf_python(&directory), "python");
         put_script(&hf_cli(&directory), "hf");
         let detect = |timeout: Duration| {
             let previous = read_selected_tools(&root).unwrap();
-            detect_tools(
-                &root,
-                previous.uv.clone(),
-                &previous,
-                &Tools::default(),
-                JobExecution::default().with_timeout(timeout),
-                |_| Vec::new(),
-            )
-            .unwrap();
+            let execution = JobExecution::default().with_timeout(timeout);
+            detect_tools(&root, previous.uv.clone(), &previous, execution, Vec::new).unwrap();
             ModelEnvironment::status(&root).ready
         };
 
+        let install = || {
+            account_tools_marker(&root)
+                .install(JobExecution::default(), || Ok(()), |()| Ok(()))
+                .unwrap();
+        };
         write_tools(&root, &selected).unwrap();
+        assert!(!detect(PROBE_TIMEOUT), "installed by an earlier version");
+        install();
         assert!(detect(PROBE_TIMEOUT));
         fs::write(directory.join("slow"), "").unwrap();
         assert!(detect(Duration::from_millis(500)));
@@ -965,9 +894,7 @@ esac
         account_tools_marker(&root).invalidate().unwrap();
         assert!(!detect(PROBE_TIMEOUT));
         put_script(&hf_cli(&directory), "hf");
-        account_tools_marker(&root)
-            .install(JobExecution::default(), || Ok(()), |()| Ok(()))
-            .unwrap();
+        install();
         assert!(detect(PROBE_TIMEOUT));
         fs::write(hf_cli(&directory), "#!/bin/sh\nexit 1\n").unwrap();
         assert!(!detect(PROBE_TIMEOUT));

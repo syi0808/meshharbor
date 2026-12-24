@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::{CoreError, CoreResult, command_env::network_variables, job_execution::JobExecution};
 
+pub(crate) const DINO_REPO: &str = "facebook/dinov3-vitl16-pretrain-lvd1689m";
 pub(crate) const DINO_REVISION: &str = "ea8dc2863c51be0a264bab82070e3e8836b02d51";
 const ACCESS_SCRIPT: &str = include_str!("huggingface_access.py");
 
@@ -88,18 +89,6 @@ fn validate_token(token: &str) -> CoreResult<&str> {
         Err(CoreError::InvalidInput(
             "Enter a valid Hugging Face user access token (hf_…).".into(),
         ))
-    }
-}
-
-pub(crate) fn require_access(python: Command, login_command: &str) -> CoreResult<()> {
-    match check_model_access(python)? {
-        HuggingFaceAccess::Verified => Ok(()),
-        HuggingFaceAccess::NotConnected => Err(CoreError::OperationUnavailable(format!(
-            "No Hugging Face token is connected. Connect it in Studio or run `{login_command}`."
-        ))),
-        HuggingFaceAccess::AccessDenied => Err(CoreError::OperationUnavailable(format!(
-            "Hugging Face denied access to the DINOv3 model file. Obtain access on the model page, then connect a token with gated read access in Studio or run `{login_command}`."
-        ))),
     }
 }
 

@@ -3,10 +3,13 @@ import { ArrowCounterClockwiseIcon, MinusIcon, PlusIcon } from '@phosphor-icons/
 import { Button } from '@/components/ui/button';
 import { DialogFooter } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 import { ActionButton } from './ActionButton';
-import { MAX_REPART_CLICKS, moveCrosshair, pixelAt, type PartSelection } from './repart';
+import { MAX_REPART_CLICKS, moveCrosshair, pixelAt, selectionStatus, type PartSelection } from './repart';
 import type { Click, RepartViews } from './types';
+import { usePartPreview, type LoadPreview } from './usePartPreview';
 
 type LoadView = (view: number, signal: AbortSignal) => Promise<Blob>;
 
@@ -47,10 +50,11 @@ function showsModel(picture: HTMLImageElement, [x, y]: Click): boolean {
   return context.getImageData(0, 0, 1, 1).data[3] > 0;
 }
 
-export function PartPicker({ views, selection, loadView, disabled, onSelect, onMissing, onRun }: {
+export function PartPicker({ views, selection, loadView, loadPreview, disabled, onSelect, onMissing, onRun }: {
   views: RepartViews;
   selection: PartSelection;
   loadView: LoadView;
+  loadPreview: LoadPreview;
   disabled: boolean;
   onSelect: (selection: PartSelection) => void;
   /** Called to look again after a view could not be loaded. */
@@ -58,6 +62,7 @@ export function PartPicker({ views, selection, loadView, disabled, onSelect, onM
   onRun: () => void;
 }) {
   const { pictures, problem } = useViewPictures(views.count, loadView);
+  const preview = usePartPreview(selection, loadPreview);
   const picture = useRef<HTMLImageElement>(null);
   const [include, setInclude] = useState(true);
   /** Shown while the picture is used with the keyboard. */
@@ -98,6 +103,8 @@ export function PartPicker({ views, selection, loadView, disabled, onSelect, onM
         onClick={mark} onKeyDown={steer} onBlur={() => setCrosshair(null)}
         onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setCrosshair(center); }}>
         {url ? <img key={url} ref={picture} src={url} alt="" draggable={false} className="size-full" /> : <Skeleton className="size-full" />}
+        {url && preview.url && <span aria-hidden="true" data-preview style={{ maskImage: `url(${preview.url})`, maskSize: '100% 100%' }}
+          className={cn('absolute inset-0 bg-emerald-500/60 transition-opacity', preview.updating && 'opacity-50')} />}
         <svg viewBox={`0 0 ${views.size} ${views.size}`} aria-hidden="true" className="pointer-events-none absolute inset-0 size-full">
           {clicks.map((click, index) => <g key={index} transform={`translate(${click.at[0]} ${click.at[1]})`} data-point={click.include ? 'include' : 'exclude'}
             className={click.include ? 'fill-emerald-600' : 'fill-red-600'}>
@@ -109,6 +116,10 @@ export function PartPicker({ views, selection, loadView, disabled, onSelect, onM
             <path d="M-44 0H-12M12 0H44M0 -44V-12M0 12V44" stroke="white" strokeWidth="5" />
           </g>}
         </svg>
+        {preview.updating && <span aria-hidden="true"
+          className="animate-in fade-in fill-mode-backwards delay-300 absolute bottom-2 left-2 flex items-center gap-1 rounded-md bg-background px-2 py-1 text-xs text-foreground">
+          <Spinner /> Updating…
+        </span>}
       </button>
       <div className="grid min-w-0 content-start gap-3">
         <ToggleGroup type="single" aria-label="View" value={String(view)} spacing={1} className="grid w-full grid-cols-6 sm:grid-cols-3"
@@ -137,7 +148,7 @@ export function PartPicker({ views, selection, loadView, disabled, onSelect, onM
           <ActionButton variant="outline" size="sm" disabled={!clicks.length} onClick={() => { setHint(''); onSelect({ view, clicks: [] }); }}>Clear</ActionButton>
         </div>
         <p role="status" className="text-muted-foreground">
-          {hint || (clicks.length ? `${clicks.length} of ${MAX_REPART_CLICKS} points` : 'No points yet')}
+          {hint || selectionStatus(selection, preview)}
         </p>
         <p id="part-picker-keys" className="text-muted-foreground">With the keyboard, move the crosshair with the arrow keys and press Enter. Shift moves in small steps.</p>
       </div>

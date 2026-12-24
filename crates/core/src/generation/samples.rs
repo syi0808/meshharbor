@@ -78,13 +78,10 @@ fn read_record(path: &Path, index: usize, budget: u64) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_storage::StagedDirectory;
 
-    fn directory() -> super::super::WorkDir {
-        let dir = super::super::WorkDir(
-            std::env::temp_dir().join(format!("meshharbor-ss-{}", uuid::Uuid::new_v4())),
-        );
-        fs::create_dir(&dir.0).unwrap();
-        dir
+    fn directory() -> StagedDirectory {
+        StagedDirectory::create(&std::env::temp_dir(), "meshharbor-ss-").unwrap()
     }
 
     #[test]

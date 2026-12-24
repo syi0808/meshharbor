@@ -348,6 +348,9 @@ test('Studio cleanup reduces a textured GLB without a triangle limit', async ({ 
   await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
   await page.getByRole('button', { name: 'Run Cleanup' }).click();
   await expect(selected.getByTitle(resultName, { exact: true })).toBeVisible();
+  // Cleanup removes faces that lie on others, so the surface stays where it is.
+  await selected.getByRole('button', { name: 'Measure shape difference' }).click();
+  await expect(selected.getByText('Average distance <0.01%')).toBeVisible();
 
   const input = inspectTexturedGlb(source);
   const output = inspectTexturedGlb(await exportSelectedGlb(page, resultName));

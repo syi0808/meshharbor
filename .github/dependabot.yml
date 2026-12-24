@@ -27,8 +27,6 @@ updates:
       studio:
         update-types: [minor, patch]
 
-  # docs/quadriflow-sidecar-packaging.md lists the pinned action versions. Update
-  # it together with these pull requests.
   - package-ecosystem: github-actions
     directory: /
     schedule:

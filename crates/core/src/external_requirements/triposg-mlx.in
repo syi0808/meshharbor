@@ -1,7 +1,0 @@
-# Resolve with MACOSX_DEPLOYMENT_TARGET=14.0, the oldest macOS that MLX supports.
-mlx==0.31.1
-numpy
-pillow
-scikit-image
-trimesh
-fast-simplification

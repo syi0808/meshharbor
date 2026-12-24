@@ -1,0 +1,9 @@
+sam2.1_mlx, https://github.com/eisneim/sam2.1_mlx
+Revision 036f2d02a9069871fd2bf47109ff3b522cd222c4
+
+The project has no license file. Its README.md says:
+
+    This project follows the same license as the original SAM2 (Apache 2.0).
+
+The text of the Apache License 2.0 is in GeoSAM2-LICENSE.txt. SAM 2 is
+Copyright (c) Meta Platforms, Inc. and affiliates.

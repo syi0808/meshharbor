@@ -1,10 +1,3 @@
-# Sigstore verification fixture
+# Test fixtures
 
-`sigstore-conda-attestation.sigstore.json` and
-`sigstore-signed-package-2.1.0-hb0f4dca_0.conda` are copied from the
-`sigstore-verify` test data in [`sigstore/sigstore-rust` at commit
-`fc308a2f0bcef92f10c199c6d75fa72441b329f7`](https://github.com/sigstore/sigstore-rust/tree/fc308a2f0bcef92f10c199c6d75fa72441b329f7/crates/sigstore-verify/test_data/bundles).
-The upstream repository is Apache-2.0 licensed. This small, signed public-good
-fixture exercises the verifier's cryptographic path only. It is a Conda test
-package, not a QuadriFlow release, and its claims must fail MeshHarbor's product
-policy.
+`quadriflow_cube_triangles.obj` is a triangulated cube for the QuadriFlow and voxel remesh tests. `red_ball.png` is a shaded circle on a plain background, drawn by a script for the background removal test.

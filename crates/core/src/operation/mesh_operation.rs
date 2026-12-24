@@ -4,7 +4,8 @@
 use super::{OperationCore, OperationDescriptor};
 use crate::{
     CoreError, CoreResult,
-    lato2::{self, LATO2_OPERATION, Lato2Runtime},
+    backend::{Family, ManagedRuntime},
+    lato2::{self, LATO2_OPERATION},
     voxel_remesh::validate_voxel_source_size,
 };
 
@@ -193,10 +194,11 @@ impl OperationCore {
                 category: definition.category.into(),
                 summary: definition.summary.into(),
                 implemented: match operation {
-                    MeshOperation::Retopology => self.quadriflow_ready(),
-                    MeshOperation::RetopologyLato2 => Lato2Runtime::mesh_ready(self.store.root()),
+                    MeshOperation::RetopologyLato2 => {
+                        ManagedRuntime::any_ready(self.store.root(), Family::Lato2)
+                    }
                     MeshOperation::Repart => {
-                        crate::geosam2_install::Runtime::any_ready(self.store.root())
+                        ManagedRuntime::any_ready(self.store.root(), Family::GeoSam2)
                     }
                     _ => true,
                 },

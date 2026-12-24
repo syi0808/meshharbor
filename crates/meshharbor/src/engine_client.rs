@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use meshharbor_core::{
-    GenerationInput, GenerationOptions, JobState, MAX_ASSET_BYTES, MeshOperation,
+    GenerationInput, GenerationOptions, JobState, MAX_ASSET_BYTES, MatteOptions, MeshOperation,
 };
 
 use crate::{DEFAULT_LISTEN, actions, job_api::MAX_WAIT_SECONDS, mesh_api, server::ApiErrorBody};
@@ -69,6 +69,14 @@ pub(crate) enum Assets {
     #[serde(skip)]
     #[schemars(skip)]
     Import { file: std::path::PathBuf },
+    /// Save a copy of an image with a transparent background.
+    Matte {
+        asset_id: String,
+        /// Trim the picture to the subject, with a small margin.
+        #[arg(long)]
+        #[serde(default)]
+        crop: bool,
+    },
     /// Download an artifact to a new file. MCP destinations must be in MESHHARBOR_EXPORT_DIR.
     Export {
         artifact_id: String,
@@ -167,6 +175,12 @@ pub(crate) enum Mesh {
         #[arg(long)]
         target_quads: Option<u32>,
     },
+    /// Measure how far the surface is from another model or version. Changes nothing.
+    Compare {
+        asset_id: String,
+        #[command(flatten)]
+        options: actions::CompareMeshes,
+    },
     /// Render the 12 views in which a part is selected. This needs Blender.
     RepartViews {
         asset_id: String,
@@ -194,6 +208,9 @@ pub(crate) enum Generation {
         backend: Option<String>,
         #[arg(long, value_parser = parse_generation_options)]
         parameters: Option<GenerationOptions>,
+        /// Generate this many models with different seeds, to pick the best.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(actions::VARIANTS))]
+        variants: Option<u64>,
     },
     /// Generate from a text prompt.
     Text {
@@ -202,6 +219,9 @@ pub(crate) enum Generation {
         backend: Option<String>,
         #[arg(long, value_parser = parse_generation_options)]
         parameters: Option<GenerationOptions>,
+        /// Generate this many models with different seeds, to pick the best.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(actions::VARIANTS))]
+        variants: Option<u64>,
     },
     /// List waiting generation jobs in execution order.
     Queue,
@@ -295,10 +315,6 @@ pub(crate) enum Runtime {
         #[serde(default)]
         confirmed: bool,
     },
-    /// Check the guarded QuadriFlow runtime.
-    Quadriflow,
-    /// Install the verified QuadriFlow sidecar.
-    InstallQuadriflow,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Subcommand)]
@@ -621,6 +637,13 @@ impl Client {
                     .ok_or_else(|| io::Error::other("Use a file with a UTF-8 name."))?;
                 self.import_asset(filename, bytes).await
             }
+            Assets::Matte { asset_id, crop } => {
+                self.post(
+                    &["assets", &asset_id, "matte"],
+                    Some(serde_json::to_value(MatteOptions { crop })?),
+                )
+                .await
+            }
             Assets::Export {
                 artifact_id,
                 output_path,
@@ -784,6 +807,14 @@ impl Client {
                     )
                     .await;
             }
+            Mesh::Compare { asset_id, options } => {
+                return self
+                    .post(
+                        &["assets", &asset_id, "compare"],
+                        Some(serde_json::to_value(options)?),
+                    )
+                    .await;
+            }
             Mesh::Preflight {
                 asset_id,
                 target_quads,
@@ -811,6 +842,17 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn generate_variants(
+        &self,
+        action: actions::GenerateVariants,
+    ) -> Result<Value, crate::BoxError> {
+        self.post(
+            &["generation", "variants"],
+            Some(serde_json::to_value(action)?),
+        )
+        .await
+    }
+
     pub(crate) async fn generation_queue(
         &self,
         action: GenerationQueue,
@@ -828,17 +870,29 @@ impl Client {
     }
 
     async fn generation(&self, action: Generation) -> Result<Value, crate::BoxError> {
-        let (input, backend, parameters) = match action {
+        let (input, backend, parameters, variants) = match action {
             Generation::Image {
                 asset_id,
                 backend,
                 parameters,
-            } => (GenerationInput::Image { asset_id }, backend, parameters),
+                variants,
+            } => (
+                GenerationInput::Image { asset_id },
+                backend,
+                parameters,
+                variants,
+            ),
             Generation::Text {
                 prompt,
                 backend,
                 parameters,
-            } => (GenerationInput::Text { prompt }, backend, parameters),
+                variants,
+            } => (
+                GenerationInput::Text { prompt },
+                backend,
+                parameters,
+                variants,
+            ),
             Generation::Queue => return self.generation_queue(GenerationQueue::List).await,
             Generation::Swap { job_id, swap_with } => {
                 return self
@@ -850,8 +904,20 @@ impl Client {
         if let Some(backend) = backend {
             parameters.backend_id = backend;
         }
-        self.generate(actions::GenerateModel { input, parameters })
-            .await
+        match variants {
+            Some(count) => {
+                self.generate_variants(actions::GenerateVariants {
+                    input,
+                    parameters,
+                    count,
+                })
+                .await
+            }
+            None => {
+                self.generate(actions::GenerateModel { input, parameters })
+                    .await
+            }
+        }
     }
 
     async fn wait_for_job(
@@ -969,10 +1035,6 @@ impl Client {
                     Some(json!({"confirmed": confirmed})),
                 )
                 .await
-            }
-            Runtime::Quadriflow => self.get(&["runtime", "quadriflow"]).await,
-            Runtime::InstallQuadriflow => {
-                self.post(&["runtime", "quadriflow", "install"], None).await
             }
         }
     }
