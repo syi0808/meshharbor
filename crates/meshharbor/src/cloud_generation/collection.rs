@@ -335,7 +335,7 @@ pub(crate) async fn recover(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<(StatusCode, Json<Job>), ApiError> {
-    let saved = crate::read_job_record(&state.core, &id)?;
+    let saved = crate::job_api::read_job_record(&state.core, &id)?;
     let recovery = Recovery::from_job(&saved)?;
     let provider = recovery.model.provider;
     let key = provider
@@ -360,7 +360,7 @@ pub(crate) async fn recover(
             return;
         };
         let result = recovery.run(&client, &state.core, &worker).await;
-        crate::finish_job(&state.core, &worker.id, Ok(result));
+        crate::job_api::finish_job(&state.core, &worker.id, Ok(result));
     });
     Ok((StatusCode::ACCEPTED, Json(job)))
 }

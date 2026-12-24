@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use tokio::{process::Command, task, time::timeout};
 use uuid::Uuid;
 
-use crate::{ApiError, AppState, access::blender_key, data_dir_lock::DataDirLock};
+use crate::{
+    access::blender_key,
+    data_dir_lock::DataDirLock,
+    server::{ApiError, AppState},
+};
 
 const ADDON_FILENAME: &str = "meshharbor_bridge.py";
 const ADDON_SOURCE: &str = include_str!("../blender/meshharbor_bridge.py");
@@ -755,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn bridge_endpoint_requires_native_headers_and_installer_is_studio_only() {
         let root = env::temp_dir().join(format!("meshharbor-bridge-{}", Uuid::new_v4()));
-        let app = crate::api_router(
+        let app = crate::server::api_router(
             AppState {
                 core: OperationCore::open(&root).unwrap(),
                 scheduler: Arc::default(),

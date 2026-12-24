@@ -15,8 +15,8 @@ pub(crate) struct GenerateModel {
 pub(crate) struct SimplifyMesh {
     #[arg(long)]
     pub target_triangles: u64,
-    #[arg(long, default_value_t = crate::default_max_error())]
-    #[serde(default = "crate::default_max_error")]
+    #[arg(long, default_value_t = crate::cli::default_max_error())]
+    #[serde(default = "crate::cli::default_max_error")]
     pub max_error: f32,
 }
 

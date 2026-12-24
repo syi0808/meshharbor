@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    ApiError, AppState,
     cloud_catalog::{MODELS, Model, Options, Parameter, output_format},
     model_format::ModelFormat as OutputFormat,
+    server::{ApiError, AppState},
 };
 
 mod collection;
@@ -1413,7 +1413,7 @@ mod tests {
         let run = client().run(&core, &job.id, model, &input, &mock.options);
         let local = async {
             waiting.notified().await;
-            let local_job = crate::start_mesh_operation_job(
+            let local_job = crate::job_api::start_mesh_operation_job(
                 core.clone(),
                 scheduler.clone(),
                 &source.id,
@@ -1649,7 +1649,7 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0);
         }
-        let app = crate::api_router(
+        let app = crate::server::api_router(
             AppState {
                 core: core.clone(),
                 scheduler: Arc::new(JobScheduler::default()),

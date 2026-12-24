@@ -17,7 +17,11 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::huggingface_status::HuggingFaceStatuses;
-use crate::{ApiError, AppState, acquire_generation_runtime_lock, actions::AccountScope};
+use crate::{
+    actions::AccountScope,
+    runtime_api::acquire_generation_runtime_lock,
+    server::{ApiError, AppState},
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct BrowserLoginSessions(Arc<Mutex<Option<Session>>>);

@@ -341,7 +341,7 @@ pub(crate) fn is_api_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppState, api_router, api_router_with_access};
+    use crate::server::{AppState, api_router, api_router_with_access};
     use axum::body::Body;
     use meshharbor_core::OperationCore;
     use tower::ServiceExt;
