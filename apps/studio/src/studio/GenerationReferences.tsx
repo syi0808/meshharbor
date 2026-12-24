@@ -11,7 +11,10 @@ import type { Asset, OrbitCamera, PosedGenerationInput, PosedViewMode } from './
 import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 
 type CameraDraft = Record<keyof OrbitCamera, string>;
-export type ViewDraft = { image: Asset | null; camera: CameraDraft };
+/** A reference restored after a refresh. The engine has not confirmed it yet. */
+export type SavedReference = { id: string; saved: true };
+export type ReferenceImage = Asset | SavedReference;
+export type ViewDraft = { image: ReferenceImage | null; camera: CameraDraft };
 type LoadReference = (image: Asset, signal: AbortSignal) => Promise<Blob>;
 const cameraFields = [
   { id: 'azimuth_degrees', label: 'Azimuth (°)', min: -360, max: 360 },
@@ -20,6 +23,10 @@ const cameraFields = [
   { id: 'fov_degrees', label: 'FOV (°)', min: 1, max: 179 },
 ] as const;
 const presetLabels = ['Front', 'Right', 'Back', 'Left', 'Top', 'Bottom'];
+
+export function isSavedReference(image: ReferenceImage | null): image is SavedReference {
+  return image !== null && 'saved' in image;
+}
 
 export function newView(index: number): ViewDraft {
   return {
@@ -47,7 +54,7 @@ export function buildPosedInput(mode: PosedViewMode, views: ViewDraft[], maxView
   const references: PosedGenerationInput['references'] = [];
   const ids = new Set<string>();
   for (const view of views) {
-    if (!view.image || ids.has(view.image.id)) return null;
+    if (!view.image || isSavedReference(view.image) || ids.has(view.image.id)) return null;
     ids.add(view.image.id);
     if (mode === 'custom') {
       const azimuth = readCameraNumber(view.camera.azimuth_degrees, -360, 360);
@@ -93,7 +100,7 @@ function ReferencePreview({ image, load }: { image: Asset; load: LoadReference }
 }
 
 function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onClear }: {
-  image: Asset | null; load: LoadReference; disabled: boolean; name?: string;
+  image: ReferenceImage | null; load: LoadReference; disabled: boolean; name?: string;
   onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
@@ -116,7 +123,8 @@ function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onC
       setOver(false);
       if (!disabled) onDropImage(event.dataTransfer.getData(STUDIO_IMAGE_DRAG_TYPE));
     }}>
-    {image && <ReferencePreview image={image} load={load} />}
+    {isSavedReference(image) ? <Skeleton className="h-24 w-full" aria-label="Restoring reference" />
+      : image && <ReferencePreview image={image} load={load} />}
     <div className="flex flex-wrap gap-2">
       <Input ref={input} type="file" hidden className="hidden" accept="image/png,image/jpeg,.png,.jpg,.jpeg"
         onChange={event => {
@@ -133,7 +141,7 @@ function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onC
 }
 
 export function SingleReference({ image, load, disabled, onPick, onDropImage, onClear }: {
-  image: Asset | null; load: LoadReference; disabled: boolean; onPick: (files: File[]) => void; onClear: () => void;
+  image: ReferenceImage | null; load: LoadReference; disabled: boolean; onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
   return <Card size="sm" role="region" aria-label="Reference image" className="min-w-0 gap-2">

@@ -4,8 +4,9 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Spinner } from '@/components/ui/spinner';
 import { Toggle } from '@/components/ui/toggle';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 import { CornersOutIcon } from '@phosphor-icons/react';
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { applyPreviewMaterial, applyPreviewPartIsolation, applyPreviewPartMaterials, restorePreviewMaterials, separatedPartInfo } from './preview-display';
@@ -13,11 +14,12 @@ import { configurePreviewRenderer, createPreviewScene, disposePreviewModel, fram
 import {
   shouldPreserveComparisonCamera,
   shouldPreserveSourceTransition,
+  viewStepForKey,
   type PreviewFrame,
 } from './preview-camera';
 import type { Asset } from './types';
-import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 import type { StudioTheme } from './theme';
+import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 
 const MAX_CANONICAL_SOURCE_FRAMES = 64;
 const PART_CLICK_RADIUS = 4;
@@ -153,6 +155,7 @@ function PreviewLoading({ children }: { children: string }) {
 function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   const invalidate = useRef<(() => void) | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const keyboardHelpId = useId();
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
@@ -483,10 +486,44 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     }
   }
 
+  function moveCamera(event: KeyboardEvent<HTMLDivElement>) {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    // Leave browser shortcuts such as Ctrl+Plus and Alt+Left alone.
+    if (event.ctrlKey || event.metaKey || event.altKey || !camera || !controls) return;
+    const step = viewStepForKey(event.key, event.shiftKey);
+    if (!step) return;
+    event.preventDefault();
+    if (step.kind === 'fit') return fitView();
+    const offset = camera.position.clone().sub(controls.target);
+    if (step.kind === 'pan') {
+      const distance = offset.length();
+      const shift = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0).multiplyScalar(step.right * distance)
+        .addScaledVector(new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1), step.up * distance);
+      camera.position.add(shift);
+      controls.target.add(shift);
+    } else {
+      const orbit = new THREE.Spherical().setFromVector3(offset);
+      if (step.kind === 'orbit') {
+        orbit.theta += step.azimuth;
+        // Stop just short of the poles, where the camera would flip over.
+        orbit.phi = THREE.MathUtils.clamp(orbit.phi + step.polar, 0.01, Math.PI - 0.01);
+      } else {
+        orbit.radius = THREE.MathUtils.clamp(orbit.radius * step.scale, controls.minDistance, controls.maxDistance);
+      }
+      camera.position.copy(controls.target).add(offset.setFromSpherical(orbit));
+    }
+    controls.update();
+    invalidate.current?.();
+  }
+
   return (
     <div className={viewportLayout}>
-      <div className="absolute inset-0 [&>canvas]:block [&>canvas]:size-full data-[picking=true]:cursor-crosshair active:cursor-grabbing"
-        ref={hostRef} aria-label="Interactive 3D model preview" data-picking={partsMode}
+      <div className={cn('absolute inset-0 outline-none [&>canvas]:block [&>canvas]:size-full data-[picking=true]:cursor-crosshair active:cursor-grabbing',
+        // The canvas covers this element, so draw the focus ring above it.
+        "after:pointer-events-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset")}
+        ref={hostRef} role={modelReady ? 'application' : undefined} aria-label="Interactive 3D model preview" data-picking={partsMode}
+        tabIndex={modelReady ? 0 : undefined} aria-describedby={modelReady ? keyboardHelpId : undefined} onKeyDown={moveCamera}
         onPointerDown={beginPartPress} onPointerMove={trackPartPress} onPointerUpCapture={finishPartPress}
         onPointerCancel={() => { partPress.current = null; }}
         onLostPointerCapture={event => { if (partPress.current?.pointerId === event.pointerId) partPress.current = null; }} />
@@ -529,8 +566,11 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
       )}
       {loading && <PreviewLoading>Loading preview…</PreviewLoading>}
       {asset && failedId === asset.id && !rendererUnavailable && <PreviewFailed onRetry={() => setAttempt(count => count + 1)} />}
+      {modelReady && <p id={keyboardHelpId} className="sr-only">
+        Arrow keys orbit, Shift with arrow keys pans, plus and minus zoom, and Home fits the model to the view.
+      </p>}
       {modelReady && <p className="pointer-events-none absolute right-4 bottom-4 hidden text-xs text-muted-foreground lg:block">
-        {partsMode ? 'Click a part · Drag to orbit' : 'Drag to orbit · Scroll to zoom'}
+        {partsMode ? 'Click a part · Drag or arrow keys to orbit' : 'Drag or arrow keys to orbit · Scroll or +/− to zoom'}
       </p>}
     </div>
   );

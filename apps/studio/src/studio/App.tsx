@@ -13,6 +13,7 @@ import {
   generationLabel,
   isActiveJob,
   isGenerationOperation,
+  isMissingResponse,
   jobReportMatchesAsset,
   jobResultCardModel,
   LatestRequestGuard,
@@ -44,6 +45,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Toaster } from '@/components/ui/sonner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { ActionButton } from './ActionButton';
 import { BlenderExport } from './BlenderExport';
 import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
@@ -60,12 +62,14 @@ import { JOB_PAGE_SIZE, generationJobName, jobStage } from './job-activity';
 import { MeshStudy } from './MeshStudy';
 import { GenerationParameterFields, generationParameters, selectableGenerationProfiles, visibleGenerationParameters } from './GenerationSettings';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
-import { buildPosedInput, defaultViews, newView, PosedReferences, SingleReference, type ViewDraft } from './GenerationReferences';
+import { buildPosedInput, defaultViews, isSavedReference, newView, PosedReferences, SingleReference, type ReferenceImage, type ViewDraft } from './GenerationReferences';
+import { loadGenerationDraft, saveGenerationDraft } from './generation-draft';
 import { HelpTip } from './HelpTip';
 import { JobDetails } from './JobDetails';
 import { NotificationHistory } from './NotificationHistory';
 import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
+import { REPEAT_SUBMISSION_MS } from './submission-keys';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
 import { useEngineReconnect } from './useEngineReconnect';
@@ -248,13 +252,24 @@ export function App() {
   const maxError = Number(maxErrorDraft);
   const validMaxError = maxErrorDraft !== '' && Number.isFinite(maxError) && maxError >= 0 && maxError <= 1;
   const [meshParameterDrafts, setMeshParameterDrafts] = useState<Record<string, string>>({});
-  const [generationModelId, setGenerationModelId] = useState('');
-  const [generationDrafts, setGenerationDrafts] = useState<Record<string, Record<string, string>>>({});
-  const [generationSource, setGenerationSource] = useState<Asset | null>(null);
-  const [generationPrompt, setGenerationPrompt] = useState('');
-  const [preferredInputMode, setPreferredInputMode] = useState<GenerationInputMode>('image');
-  const [preferredViewMode, setPreferredViewMode] = useState<GenerationViewMode>('single');
-  const [posedDrafts, setPosedDrafts] = useState<Partial<Record<PosedViewMode, ViewDraft[]>>>({});
+  const [restoredDraft] = useState(loadGenerationDraft);
+  const [generationModelId, setGenerationModelId] = useState(restoredDraft.modelId);
+  const [generationDrafts, setGenerationDrafts] = useState(restoredDraft.parameters);
+  const [generationSource, setGenerationSource] = useState(() => savedReference(restoredDraft.reference));
+  const [generationPrompt, setGenerationPrompt] = useState(restoredDraft.prompt);
+  const [preferredInputMode, setPreferredInputMode] = useState(restoredDraft.inputMode);
+  const [preferredViewMode, setPreferredViewMode] = useState(restoredDraft.viewMode);
+  const [posedDrafts, setPosedDrafts] = useState<Partial<Record<PosedViewMode, ViewDraft[]>>>(() =>
+    mapViews(restoredDraft.views, view => ({ ...view, image: savedReference(view.image) })));
+  useEffect(() => saveGenerationDraft({
+    modelId: generationModelId,
+    inputMode: preferredInputMode,
+    viewMode: preferredViewMode,
+    prompt: generationPrompt,
+    parameters: generationDrafts,
+    reference: generationSource?.id ?? null,
+    views: mapViews(posedDrafts, view => ({ ...view, image: view.image?.id ?? null })),
+  }), [generationDrafts, generationModelId, generationPrompt, generationSource, posedDrafts, preferredInputMode, preferredViewMode]);
   const historySelectionGuard = useRef(new LatestRequestGuard());
   const [job, setJobState] = useState<Job | null>(null);
   const [stopTarget, setStopTarget] = useState<Job | null>(null);
@@ -362,7 +377,7 @@ export function App() {
     && validQuadTarget && editableMesh ? selectedAsset.id : null;
   const { checking: checkingRetopology, report: retopologyCheck } = useRetopologyPreflight(api, retopologyAssetId, requestedQuads);
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
-  if (generationSource) referenceNames.set(generationSource.id, generationSource.name);
+  if (generationSource && !isSavedReference(generationSource)) referenceNames.set(generationSource.id, generationSource.name);
   const visiblePendingGenerationJobs = pendingGenerationJobs.filter(saved => saved.id === selectedPendingJob?.id
     || (assetFilters.origin !== 'original' && generationJobName(saved, referenceNames).toLowerCase().includes(assetFilters.query.toLowerCase())));
   const currentDetails = detailsTarget ? recentJobs.find(saved => saved.id === detailsTarget.id) ?? detailsTarget : null;
@@ -396,7 +411,8 @@ export function App() {
     ? preferredViewMode : 'single';
   const posedViews = viewMode === 'single' ? [] : posedDrafts[viewMode] ?? defaultViews(viewMode);
   const posedInput = viewMode === 'single' ? null : buildPosedInput(viewMode, posedViews, selectedGenerationProfile?.max_views ?? 1);
-  const generationAssetId = viewMode === 'single' ? generationSource?.id : posedInput?.references[0].asset_id;
+  const generationAssetId = viewMode !== 'single' ? posedInput?.references[0].asset_id
+    : isSavedReference(generationSource) ? undefined : generationSource?.id;
   const prompt = generationPrompt.trim();
   const invalidPrompt = generationPrompt.includes('\0') || (cloudModel
     ? Array.from(prompt).length > cloudModel.prompt_max_chars
@@ -412,6 +428,17 @@ export function App() {
     ? visibleGenerationParameters(selectedGenerationProfile, inputMode, generationDraft, viewMode !== 'single') : [];
   const generationPayload = selectedGenerationProfile
     ? generationParameters(generationFields, generationDraft, !!cloudModel) : null;
+  // A fast engine answers before the second half of a double-click, so hold
+  // the button for a moment after a submission. Any edit releases it at once.
+  const generationSubmission = JSON.stringify([selectedGenerationProfile?.id, generationInput, generationPayload, posedInput]);
+  const [submitted, setSubmitted] = useState<string | null>(null);
+  const generateInFlight = useRef(false);
+  const justSubmitted = submitted === generationSubmission;
+  useEffect(() => {
+    if (submitted === null) return;
+    const timer = window.setTimeout(() => setSubmitted(null), REPEAT_SUBMISSION_MS + 100);
+    return () => window.clearTimeout(timer);
+  }, [submitted]);
   function openSettings(section: SettingsSection, backendId?: string) {
     setSettingsBackend(backendId ?? null);
     if (sidebar.narrow && sidebar.open) sidebar.setOpen(false);
@@ -715,6 +742,27 @@ export function App() {
     } else if (sidebar.narrow) sidebar.setOpen(false);
   }
 
+  // Describe references restored from the draft. Replace only the placeholder,
+  // so an image chosen in the meantime is kept.
+  const savedReferenceIds = [...new Set([generationSource, ...Object.values(posedDrafts).flatMap(views => views.map(view => view.image))]
+    .filter(isSavedReference).map(image => image.id))].join(' ');
+  useEffect(() => {
+    if (!savedReferenceIds || connection !== 'connected') return;
+    const controller = new AbortController();
+    void Promise.all(savedReferenceIds.split(' ').map(id => api.derivedAsset(id, controller.signal)
+      .then(asset => [id, asset.kind === 'image' && !asset.trashed ? asset : null] as const)
+      // Keep the reference after a failed read and try again on reconnect.
+      .catch(cause => isMissingResponse(cause) ? [id, null] as const : null))).then(results => {
+      if (controller.signal.aborted) return;
+      const found = new Map(results.filter(result => result !== null));
+      const update = (current: ReferenceImage | null) =>
+        isSavedReference(current) && found.has(current.id) ? found.get(current.id) ?? null : current;
+      setGenerationSource(update);
+      setPosedDrafts(drafts => mapViews(drafts, view => ({ ...view, image: update(view.image) })));
+    });
+    return () => controller.abort();
+  }, [api, connection, savedReferenceIds]);
+
   const pendingPreviewJobId = selectedPendingJob?.id;
   const pendingPreviewAssetId = selectedPendingJob ? savedJobAssetId(selectedPendingJob) : undefined;
   useEffect(() => {
@@ -812,9 +860,7 @@ export function App() {
       setComparisonPair(null);
       setReportJob(null);
       setGenerationSource(source => source?.id === asset.id ? null : source);
-      setPosedDrafts(drafts => Object.fromEntries(Object.entries(drafts).map(([mode, views]) => [
-        mode, views.map(view => view.image?.id === asset.id ? { ...view, image: null } : view),
-      ])));
+      setPosedDrafts(drafts => mapViews(drafts, view => view.image?.id === asset.id ? { ...view, image: null } : view));
     }
     setAssets(current => mergeCachedAssets([asset], current));
     const problem = await requestAssetPage(assetFiltersRef.current, false);
@@ -1022,13 +1068,16 @@ export function App() {
   }
 
   async function generate() {
-    if (!generationInput || !selectedGenerationProfile || !generationPayload || !canGenerate || busy || connection !== 'connected') return;
+    if (!generationInput || !selectedGenerationProfile || !generationPayload || !canGenerate || busy || connection !== 'connected'
+      || justSubmitted || generateInFlight.current) return;
+    generateInFlight.current = true;
     setBusy(true);
     try {
       const nextJob = await api.createModelGenerationJob(generationInput, selectedGenerationProfile.id, {
         ...generationPayload,
         ...(posedInput ? { view_input: posedInput } : {}),
       });
+      setSubmitted(generationSubmission);
       trackGeneration(nextJob);
       selectPendingModel(nextJob, true);
       const label = generationLabel(generationInput.kind);
@@ -1045,6 +1094,7 @@ export function App() {
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'Could not start generation.');
     } finally {
+      generateInFlight.current = false;
       setBusy(false);
     }
   }
@@ -1347,9 +1397,9 @@ export function App() {
             </AccordionContent>
           </AccordionItem>
         </Accordion>
-        <Button className="w-full" disabled={!canSimplify || busy || connection !== 'connected' || isRunning} onClick={() => void simplify()}>
+        <ActionButton className="w-full" disabled={!canSimplify || busy || connection !== 'connected' || isRunning} onClick={() => void simplify()}>
           <SlidersHorizontalIcon aria-hidden="true" /> Optimize mesh
-        </Button>
+        </ActionButton>
       </div>}
 
       {openInspector === 'generation' && <section className="grid gap-4 p-4 text-xs/relaxed" id="model-generation">
@@ -1492,34 +1542,32 @@ export function App() {
                 {retopologyCheck.coincident_boundary_vertices_joined && ' Exact seams can be joined without changing the source.'}
               </HelpTip>}
             </div>}
-            <Button variant="outline" className="w-full"
+            <ActionButton variant="outline" className="w-full"
               disabled={!canPrepareRetopology || !operations.some(operation => operation.id === 'mesh.cleanup' && operation.implemented)}
               onClick={() => void runMeshOperation('mesh.cleanup', { for_retopology: true })}
             >
               Run Cleanup first
-            </Button>
-            <Button variant="outline" className="w-full" aria-describedby="retopology-voxel-hint"
+            </ActionButton>
+            <ActionButton variant="outline" className="w-full" aria-describedby="retopology-voxel-hint"
               disabled={!canPrepareRetopology || !operations.some(operation => operation.id === 'mesh.voxel_remesh' && operation.implemented)}
               onClick={() => void runMeshOperation('mesh.voxel_remesh')}
             >
               Run Voxel Remesh
-            </Button>
+            </ActionButton>
             <p id="retopology-voxel-hint" className="text-muted-foreground">
               Voxel Remesh rebuilds the surface as a geometry-only version at resolution {DEFAULT_VOXEL_RESOLUTION}.
             </p>
           </>}
-          {!processingTool && (
-            <Button
-              className="w-full"
-              disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning
-                || (isRetopology && !retopologyCheck) || (isVoxelRemesh && !validVoxelResolution)
-                || meshParameters.some(field => !field.valid)}
-              onClick={() => void runMeshOperation(meshTool.id, isVoxelRemesh ? { resolution: requestedVoxelResolution }
-                : Object.fromEntries(meshParameters.map(field => [field.name, field.value])))}
-            >
-              Run {meshTool.title}
-            </Button>
-          )}
+          <ActionButton
+            className="w-full"
+            disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning
+              || (isRetopology && !retopologyCheck) || (isVoxelRemesh && !validVoxelResolution)
+              || meshParameters.some(field => !field.valid)}
+            onClick={() => void runMeshOperation(meshTool.id, isVoxelRemesh ? { resolution: requestedVoxelResolution }
+              : Object.fromEntries(meshParameters.map(field => [field.name, field.value])))}
+          >
+            Run {meshTool.title}
+          </ActionButton>
         </div>}
       </section>}
 
@@ -1565,8 +1613,8 @@ export function App() {
       {inspectorBody()}
     </ScrollArea>
     {openInspector === 'generation' && (showGenerateAction || generationResult?.result?.asset_id) && <SidebarFooter className="shrink-0 border-t px-4 py-3">
-      {showGenerateAction && <Button disabled={!generationInput || !generationPayload || busy || connection !== 'connected'}
-        onClick={() => void generate()}>Generate 3D</Button>}
+      {showGenerateAction && <ActionButton disabled={!generationInput || !generationPayload || busy || justSubmitted || connection !== 'connected'}
+        onClick={() => void generate()}>Generate 3D</ActionButton>}
       {generationResult?.result?.asset_id && <Button variant="secondary" disabled={busy || isRunning} onClick={() => void openRecentJob(generationResult.id)}>View generated model</Button>}
     </SidebarFooter>}
   </>;
@@ -1921,6 +1969,16 @@ export function App() {
       </AlertDialog>
     </EngineConnections>
   );
+}
+
+function savedReference(id: string | null): ReferenceImage | null {
+  return id === null ? null : { id, saved: true };
+}
+
+function mapViews<View, Next>(
+  drafts: Partial<Record<PosedViewMode, View[]>>, change: (view: View) => Next,
+): Partial<Record<PosedViewMode, Next[]>> {
+  return Object.fromEntries(Object.entries(drafts).map(([mode, views]) => [mode, views.map(change)]));
 }
 
 function studioOperationLabel(operation: string): string {

@@ -1,21 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
-
-// Use the project's TypeScript compiler when installed (Node 20+), with a
-// native type-stripping fallback for minimal Node 24 test environments.
-let MeshHarborApi, assetComparisonPairFromJob, assetComparisonPairForSelection, assetComparisonTarget, shouldAutoSelectComparisonResult, resolveComparisonAsset, quadTopologyArtifact, cancelJobNotice, isJobCancellable, isActiveJob, canRecoverCloudJob, canInspectJobHistoryRecord, preferTrackedTerminalJob, shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay, importAssetBatch, MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES, MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion, jobResultCardModel, jobReportMatchesAsset;
-try {
-  const ts = await import('typescript');
-  const source = await readFile(new URL('./api.ts', import.meta.url), 'utf8');
-  const compiled = ts.default.transpileModule(source, {
-    compilerOptions: { module: ts.default.ModuleKind.ESNext, target: ts.default.ScriptTarget.ES2022 },
-  }).outputText;
-  ({ MeshHarborApi, assetComparisonPairFromJob, assetComparisonPairForSelection, assetComparisonTarget, shouldAutoSelectComparisonResult, resolveComparisonAsset, quadTopologyArtifact, cancelJobNotice, isJobCancellable, isActiveJob, canRecoverCloudJob, canInspectJobHistoryRecord, preferTrackedTerminalJob, shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay, importAssetBatch, MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES, MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion, jobResultCardModel, jobReportMatchesAsset } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`));
-} catch (error) {
-  if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
-  ({ MeshHarborApi, assetComparisonPairFromJob, assetComparisonPairForSelection, assetComparisonTarget, shouldAutoSelectComparisonResult, resolveComparisonAsset, quadTopologyArtifact, cancelJobNotice, isJobCancellable, isActiveJob, canRecoverCloudJob, canInspectJobHistoryRecord, preferTrackedTerminalJob, shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay, importAssetBatch, MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES, MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion, jobResultCardModel, jobReportMatchesAsset } = await import('./api.ts'));
-}
+import {
+  MeshHarborApi, assetComparisonPairFromJob, assetComparisonPairForSelection, assetComparisonTarget,
+  shouldAutoSelectComparisonResult, resolveComparisonAsset, quadTopologyArtifact, cancelJobNotice,
+  isJobCancellable, isActiveJob, canRecoverCloudJob, canInspectJobHistoryRecord, preferTrackedTerminalJob,
+  shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay, importAssetBatch,
+  MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES, MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion,
+  jobResultCardModel, jobReportMatchesAsset,
+} from './api.ts';
 
 test('multi-file import validates mixed files, uploads sequentially, keeps going after failures, and reports progress', async () => {
   const files = [
@@ -515,6 +507,7 @@ test('Studio backend setup and image-generation flow downloads the generated GLB
     const upload = calls[3].init;
     assert.equal(new Headers(upload.headers).get('Content-Type'), 'image/png');
     assert.equal(upload.body.type, 'image/png');
+    assert.match(new Headers(calls[4].init.headers).get('Idempotency-Key'), /^[0-9a-f-]{36}$/);
     assert.deepEqual(JSON.parse(calls[4].init.body), {
       input: { kind: 'image', asset_id: 'image-1' },
       parameters: { backend_id: 'pixal3d-cuda', texture_size: 1024, target_faces: 50_000 },

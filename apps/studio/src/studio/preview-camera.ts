@@ -65,6 +65,32 @@ export function shouldPreserveSourceTransition(
   return previousAssetId !== null && previousAssetId === sourceAssetId;
 }
 
+export type ViewStep =
+  | { kind: 'orbit'; azimuth: number; polar: number }
+  /** Fractions of the viewing distance, right and up. */
+  | { kind: 'pan'; right: number; up: number }
+  | { kind: 'zoom'; scale: number }
+  | { kind: 'fit' };
+
+const ORBIT_STEP = Math.PI / 24;
+const PAN_STEP = 0.05;
+const ZOOM_STEP = 0.85;
+
+/** The keyboard counterpart of dragging, scrolling and Fit view. */
+export function viewStepForKey(key: string, shift: boolean): ViewStep | null {
+  switch (key) {
+    // Each arrow turns the model the way dragging in that direction does.
+    case 'ArrowLeft': return shift ? { kind: 'pan', right: -PAN_STEP, up: 0 } : { kind: 'orbit', azimuth: ORBIT_STEP, polar: 0 };
+    case 'ArrowRight': return shift ? { kind: 'pan', right: PAN_STEP, up: 0 } : { kind: 'orbit', azimuth: -ORBIT_STEP, polar: 0 };
+    case 'ArrowUp': return shift ? { kind: 'pan', right: 0, up: PAN_STEP } : { kind: 'orbit', azimuth: 0, polar: ORBIT_STEP };
+    case 'ArrowDown': return shift ? { kind: 'pan', right: 0, up: -PAN_STEP } : { kind: 'orbit', azimuth: 0, polar: -ORBIT_STEP };
+    case '+': case '=': return { kind: 'zoom', scale: ZOOM_STEP };
+    case '-': case '_': return { kind: 'zoom', scale: 1 / ZOOM_STEP };
+    case 'Home': return { kind: 'fit' };
+    default: return null;
+  }
+}
+
 function midpoint(min: PreviewVec3, max: PreviewVec3): PreviewVec3 {
   return [
     min[0] + (max[0] - min[0]) / 2,
