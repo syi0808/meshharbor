@@ -1,4 +1,4 @@
-import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
+import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, WarningCircleIcon, type Icon } from '@phosphor-icons/react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assetComparisonPairForSelection,
@@ -68,9 +68,11 @@ import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
+import { useEngineReconnect } from './useEngineReconnect';
 import { useEngineResource } from './useEngineResource';
 import { useTrackedJob } from './useTrackedJob';
 import { useJobFeed } from './useJobFeed';
+import { EngineConnections } from './useRetryAfterReconnect';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
 import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, PosedViewMode, RuntimeBackendId } from './types';
@@ -179,6 +181,25 @@ export function App() {
   }, [showPanel]);
   const api = useMemo(() => new MeshHarborApi(), []);
   const connectionGuard = useRef(new LatestRequestGuard());
+  const connectionRef = useRef(connection);
+  const updateConnection = useCallback((next: Connection) => {
+    connectionRef.current = next;
+    setConnection(next);
+  }, []);
+  // Set from the first failure until the engine answers again, including while reconnecting.
+  const [engineAway, setEngineAway] = useState(false);
+  const [connections, setConnections] = useState(0);
+  // Called when a poll fails. One endpoint may be unavailable while the engine
+  // is fine, so only an unanswered health check counts as a lost connection.
+  const checkEngineLost = useCallback(async () => {
+    if (await api.reachable()) return false;
+    if (connectionRef.current === 'connected') {
+      updateConnection('disconnected');
+      setEngineAway(true);
+      notify('error', 'Connection to the local engine was lost.', 'Studio reconnects when the engine is running again. Your selection and settings are kept.');
+    }
+    return true;
+  }, [api, updateConnection]);
   const runtimeStatus = useEngineResource(connection === 'connected', useCallback(() => api.runtime(), [api]));
   const operationStatus = useEngineResource(connection === 'connected', useCallback(() => api.operations(), [api]));
   const { value: runtime, refresh: refreshRuntime } = runtimeStatus;
@@ -281,7 +302,7 @@ export function App() {
     invalidateFeed, refreshRecentJobs,
   } = useJobFeed({
     api, connected: connection === 'connected', job, jobRef, assetFiltersRef,
-    onAsset: receiveJobAsset, operationLabel: studioOperationLabel,
+    onAsset: receiveJobAsset, onFailure: checkEngineLost, operationLabel: studioOperationLabel,
   });
   const setJob = useCallback((next: Job | null) => {
     if (jobRef.current?.id !== next?.id) historySelectionGuard.current.invalidate();
@@ -596,19 +617,17 @@ export function App() {
     }
   }, [api, installingBackend, quadriflowBackend?.install_available, refreshRuntime, refreshOperations]);
 
-  const connect = useCallback(async (announce = false) => {
+  const connect = useCallback(async ({ announce = false, automatic = false } = {}) => {
     const request = connectionGuard.current.begin();
     historySelectionGuard.current.invalidate();
     invalidateFeed();
     assetPageRequestGuard.current.invalidate();
     setAssetPageLoading(true);
     setComparisonLoadingSide(null);
-    setComparisonPair(null);
-    setConnection('connecting');
+    updateConnection('connecting');
     try {
-      const health = await api.health();
+      await api.health();
       if (!connectionGuard.current.isCurrent(request)) return;
-      if (health.service !== 'meshharbor' || health.status !== 'ok') throw new Error('This does not look like a MeshHarbor server.');
       const assetPage = await api.assetPage(ASSET_PAGE_SIZE, null, toAssetPageFilters(assetFiltersRef.current));
       if (!connectionGuard.current.isCurrent(request)) return;
       setInventoryAssets(assetPage.items);
@@ -633,22 +652,31 @@ export function App() {
         return next;
       });
       setAssetPageLoading(false);
-      setConnection('connected');
+      updateConnection('connected');
+      setEngineAway(false);
+      setConnections(count => count + 1);
       if (announce) notify('success', 'Connected to the local engine.');
     } catch (cause) {
       if (!connectionGuard.current.isCurrent(request)) return;
       setAssetPageLoading(false);
-      setConnection('disconnected');
+      updateConnection('disconnected');
+      setEngineAway(true);
       const message = cause instanceof Error ? cause.message : 'Could not connect to MeshHarbor.';
-      notify('error', 'Could not connect to the local engine.', message);
+      if (!automatic) notify('error', 'Could not connect to the local engine.', message);
     }
-  }, [api, invalidateFeed, pendingSelectionRef]);
+  }, [api, invalidateFeed, pendingSelectionRef, updateConnection]);
 
   useEffect(() => {
     const requests = connectionGuard.current;
     void connect();
     return () => requests.invalidate();
   }, [connect]);
+  useEngineReconnect({
+    connected: connection === 'connected',
+    waiting: connection === 'disconnected' && engineAway,
+    reachable: useCallback(() => api.reachable(), [api]),
+    reconnect: useCallback(() => void connect({ announce: true, automatic: true }), [connect]),
+  });
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -730,7 +758,7 @@ export function App() {
   }, [api, job, markJobResult, receiveJobAsset, selectAssetId]);
 
   useTrackedJob({
-    api, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations,
+    api, connected: connection === 'connected', job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations,
     operationLabel: studioOperationLabel,
   });
 
@@ -769,10 +797,12 @@ export function App() {
     : null;
 
   const loadPreview = useMemo(() => createPreviewLoader(
-    (asset, signal) => connection === 'connected' ? api.artifact(asset, signal)
+    // Read the connection when a load starts. Depending on it here would reload
+    // the open model whenever the engine goes away or comes back.
+    (asset, signal) => connectionRef.current === 'connected' ? api.artifact(asset, signal)
       : Promise.reject(new Error('The local MeshHarbor engine is offline.')),
     () => selectedIdRef.current,
-  ), [api, connection]);
+  ), [api]);
   const reportPreviewError = useCallback((message: string) => notify('error', `Preview: ${message}`), []);
 
   async function updateLibrary(asset: Asset) {
@@ -825,7 +855,10 @@ export function App() {
     }
   }
 
-  async function importFiles(files: FileList | File[], purpose: AssetImportPurpose = 'library') {
+  async function importFiles(selection: FileList | File[], purpose: AssetImportPurpose = 'library') {
+    // A picker's FileList is live and empties when its input is reset for the
+    // next pick, so copy it before the first await.
+    const files = Array.from(selection);
     if (files.length === 0) return;
     if (importBatchInFlight.current) {
       notify('warning', 'An import batch is already running. These additional files were not queued.');
@@ -840,7 +873,7 @@ export function App() {
       notify('warning', 'Start the local engine before importing files.');
       return;
     }
-    if (purpose !== 'library' && Array.from(files).some(file => !/\.(png|jpe?g)$/i.test(file.name))) {
+    if (purpose !== 'library' && files.some(file => !/\.(png|jpe?g)$/i.test(file.name))) {
       notify('warning', 'Generation references must be PNG or JPEG images.');
       return;
     }
@@ -1240,7 +1273,7 @@ export function App() {
     const usesModelTools = openInspector === 'generation' || isMeshToMesh;
     const needsRuntime = usesModelTools || isRetopology;
     return <>
-      {usesModelTools && detectingTools && <p role="status" className="p-4 text-xs">Checking local Python and uv tools…</p>}
+      {connection === 'connected' && usesModelTools && detectingTools && <p role="status" className="p-4 text-xs">Checking local Python and uv tools…</p>}
       {connection === 'connected' && needsRuntime && !runtime && <div className="grid gap-2 p-4 text-xs" role="status">
         {runtimeStatus.failed ? <>
           Runtime status unavailable. Existing GLBs can still be opened and exported.
@@ -1501,7 +1534,7 @@ export function App() {
             </HelpTip>
           </div>
         </div>
-        {!quadriflowBackend?.available && <Button onClick={() => void installQuadriflowBackend()} disabled={!quadriflowBackend?.install_available || installingBackend}>{installingBackend ? 'Installing…' : quadriflowBackend?.install_available ? 'Install QuadriFlow' : 'Install unavailable'}</Button>}
+        {!quadriflowBackend?.available && <Button onClick={() => void installQuadriflowBackend()} disabled={!quadriflowBackend?.install_available || installingBackend || connection !== 'connected'}>{installingBackend ? 'Installing…' : quadriflowBackend?.install_available ? 'Install QuadriFlow' : 'Install unavailable'}</Button>}
       </Disclosure>}
     </>;
   }
@@ -1549,7 +1582,7 @@ export function App() {
   );
 
   return (
-    <>
+    <EngineConnections value={connections}>
       <Toaster theme={theme} closeButton visibleToasts={3} containerAriaLabel="Notifications"
         offset={{ right: 12, bottom: sidebar.narrow ? 80 : 12 }}
         mobileOffset={{ left: 12, right: 12, bottom: 80 }} />
@@ -1559,7 +1592,7 @@ export function App() {
         theme={theme} onThemeChange={setTheme}
         onVisit={openSettings} onClose={closeSettings}
         onOpenJobs={() => openJobs()} onActivityChange={setSettingsActivity}
-        onReconnect={() => void connect(true)} onRefreshJobs={refreshRecentJobs} onRuntimeChange={runtimeStatus.update}
+        onReconnect={() => void connect({ announce: true })} onRefreshJobs={refreshRecentJobs} onRuntimeChange={runtimeStatus.update}
         onRuntimeAction={runRuntimeAction} onSetupEnvironment={() => void startRuntimeAction(() => api.setupModelEnvironment())} />
       <div className={`${settingsSection ? 'hidden' : 'flex'} h-dvh min-w-0 flex-col overflow-hidden bg-background`} onDragOver={(event) => {
       if (!event.dataTransfer.types.includes('Files')) return;
@@ -1575,6 +1608,14 @@ export function App() {
     }}>
       <header className="z-10 flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b bg-background px-4 py-2">
         <span className="font-heading text-sm font-medium">meshharbor</span>
+        {engineAway && <div className="flex items-center gap-2 text-xs" data-slot="engine-offline">
+          <WarningCircleIcon className="size-4 text-destructive" aria-hidden="true" />
+          <span>Engine offline</span>
+          <Button variant="outline" size="sm" aria-disabled={connection === 'connecting'}
+            onClick={() => { if (connection !== 'connecting') void connect({ announce: true }); }}>
+            {connection === 'connecting' ? 'Reconnecting…' : 'Reconnect'}
+          </Button>
+        </div>}
         <div className="ml-auto flex flex-wrap items-center gap-1 sm:gap-2">
           <Button variant={sidebar.open && sidebar.panel === 'inventory' ? 'secondary' : 'ghost'} size="sm" ref={sidebar.inventoryTriggerRef}
             aria-expanded={sidebar.open && sidebar.panel === 'inventory'} aria-haspopup={sidebar.narrow ? 'dialog' : undefined}
@@ -1597,7 +1638,7 @@ export function App() {
               content={sidebar.panel === 'jobs' ?
                 <JobsPanel api={api} jobs={historyJobs} historyPage={historyPage} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
                   connection={connection} loaded={jobFeedLoaded} unavailable={jobFeedFailed} resultBlocked={isRunning} retryBlocked={busy || isRunning}
-                  operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect(true)}
+                  operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect({ announce: true })}
                   onStop={requestStop} onDetails={showJobDetails}
                   onRetry={(target, trigger) => { retryTrigger.current = trigger; setRetryTarget(target); }}
                   onLoadOlder={before => api.jobs(JOB_PAGE_SIZE, { before })}
@@ -1878,7 +1919,7 @@ export function App() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </EngineConnections>
   );
 }
 

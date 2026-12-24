@@ -675,12 +675,17 @@ export function jobReportMatchesAsset(job: Job | null, assetId: string | null): 
     && (assetId === job.input_asset_id || assetId === job.result?.asset_id);
 }
 
-class ApiResponseError extends Error {
+export class ApiResponseError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
     super(message);
     this.status = status;
   }
+}
+
+/** The engine answered, and the requested record does not exist. */
+export function isMissingResponse(cause: unknown): boolean {
+  return cause instanceof ApiResponseError && cause.status === 404;
 }
 
 export class MeshHarborApi {
@@ -711,13 +716,21 @@ export class MeshHarborApi {
     return (await response.json()) as T;
   }
 
-  async health(): Promise<{ status: string; service: string }> {
+  async health(signal?: AbortSignal): Promise<{ status: string; service: string }> {
     const response = await fetch('/api/v1/health', {
       headers: this.dashboardHeaders,
       mode: 'cors',
+      signal,
     });
     if (!response.ok) throw new Error(`MeshHarbor server returned ${response.status}.`);
-    return (await response.json()) as { status: string; service: string };
+    const health = (await response.json()) as { status: string; service: string };
+    if (health.service !== 'meshharbor' || health.status !== 'ok') throw new Error('This does not look like a MeshHarbor server.');
+    return health;
+  }
+
+  /** Whether the engine answers at all, regardless of what other endpoints do. */
+  reachable(): Promise<boolean> {
+    return this.health(AbortSignal.timeout(5_000)).then(() => true, () => false);
   }
 
   runtime(): Promise<RuntimeInfo> {

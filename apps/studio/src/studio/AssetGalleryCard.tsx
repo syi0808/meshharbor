@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { STUDIO_IMAGE_DRAG_TYPE } from './reference-drag';
 import type { Asset } from './types';
+import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 
 const compactCount = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 
@@ -20,6 +21,9 @@ export function AssetGalleryCard({
   const card = useRef<HTMLButtonElement>(null);
   const [visible, setVisible] = useState(false);
   const [image, setImage] = useState<{ hash: string; url: string } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useRetryAfterReconnect(failed, () => setAttempt(count => count + 1));
   const Icon = asset.kind === 'mesh' ? CubeIcon : ImageSquareIcon;
   const name = showVersion ? asset.name : asset.model?.name ?? asset.name;
   const triangles = Number(asset.metadata.triangles);
@@ -41,6 +45,7 @@ export function AssetGalleryCard({
     const controller = new AbortController();
     let url: string | undefined;
     setImage(null);
+    setFailed(false);
     void import('./asset-thumbnails')
       .then(({ assetThumbnail }) => assetThumbnail(asset, loadPreview, controller.signal))
       .then(blob => {
@@ -48,12 +53,12 @@ export function AssetGalleryCard({
         url = URL.createObjectURL(blob);
         setImage({ hash: asset.sha256, url });
       })
-      .catch(() => undefined);
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => {
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [asset.id, asset.kind, asset.sha256, loadPreview, visible]);
+  }, [asset.id, asset.kind, asset.sha256, attempt, loadPreview, visible]);
 
   return (
     <Button type="button" variant="outline" ref={card} onClick={onSelect} aria-pressed={selected}

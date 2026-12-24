@@ -8,6 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { HelpTip } from './HelpTip';
 import { STUDIO_IMAGE_DRAG_TYPE } from './reference-drag';
 import type { Asset, OrbitCamera, PosedGenerationInput, PosedViewMode } from './types';
+import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 
 type CameraDraft = Record<keyof OrbitCamera, string>;
 export type ViewDraft = { image: Asset | null; camera: CameraDraft };
@@ -64,6 +65,8 @@ export function buildPosedInput(mode: PosedViewMode, views: ViewDraft[], maxView
 
 function ReferencePreview({ image, load }: { image: Asset; load: LoadReference }) {
   const [preview, setPreview] = useState<{ id: string; url: string | null }>();
+  const [attempt, setAttempt] = useState(0);
+  useRetryAfterReconnect(preview?.id === image.id && preview.url === null, () => setAttempt(count => count + 1));
   useEffect(() => {
     const controller = new AbortController();
     let url: string | undefined;
@@ -78,7 +81,7 @@ function ReferencePreview({ image, load }: { image: Asset; load: LoadReference }
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [image, load]);
+  }, [attempt, image, load]);
 
   return <figure className="grid min-w-0 gap-2">
     {preview?.id !== image.id ? <Skeleton className="h-24 w-full" aria-label="Loading reference preview" />
@@ -91,7 +94,7 @@ function ReferencePreview({ image, load }: { image: Asset; load: LoadReference }
 
 function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onClear }: {
   image: Asset | null; load: LoadReference; disabled: boolean; name?: string;
-  onPick: (files: FileList) => void; onClear: () => void;
+  onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -117,7 +120,8 @@ function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onC
     <div className="flex flex-wrap gap-2">
       <Input ref={input} type="file" hidden className="hidden" accept="image/png,image/jpeg,.png,.jpg,.jpeg"
         onChange={event => {
-          if (event.currentTarget.files?.length) onPick(event.currentTarget.files);
+          const files = Array.from(event.currentTarget.files ?? []);
+          if (files.length) onPick(files);
           event.currentTarget.value = '';
         }} />
       <Button variant="outline" size="sm" aria-label={name ? `${action}: ${name}` : undefined} disabled={disabled} onClick={() => input.current?.click()}>
@@ -129,7 +133,7 @@ function ReferencePicker({ image, load, disabled, name, onPick, onDropImage, onC
 }
 
 export function SingleReference({ image, load, disabled, onPick, onDropImage, onClear }: {
-  image: Asset | null; load: LoadReference; disabled: boolean; onPick: (files: FileList) => void; onClear: () => void;
+  image: Asset | null; load: LoadReference; disabled: boolean; onPick: (files: File[]) => void; onClear: () => void;
   onDropImage: (id: string) => void;
 }) {
   return <Card size="sm" role="region" aria-label="Reference image" className="min-w-0 gap-2">
@@ -145,7 +149,7 @@ export function SingleReference({ image, load, disabled, onPick, onDropImage, on
 
 export function PosedReferences({ mode, views, maxViews, load, disabled, onPick, onDropImage, onChange }: {
   mode: PosedViewMode; views: ViewDraft[]; maxViews: number; load: LoadReference; disabled: boolean;
-  onPick: (files: FileList, index?: number) => void; onChange: (views: ViewDraft[]) => void;
+  onPick: (files: File[], index?: number) => void; onChange: (views: ViewDraft[]) => void;
   onDropImage: (id: string, index: number) => void;
 }) {
   const bulkInput = useRef<HTMLInputElement>(null);
@@ -163,7 +167,8 @@ export function PosedReferences({ mode, views, maxViews, load, disabled, onPick,
     </div>
     {custom && <p className="text-muted-foreground">2–{maxViews} images</p>}
     <Input ref={bulkInput} type="file" hidden className="hidden" multiple accept="image/png,image/jpeg,.png,.jpg,.jpeg" onChange={event => {
-      if (event.currentTarget.files?.length) onPick(event.currentTarget.files);
+      const files = Array.from(event.currentTarget.files ?? []);
+      if (files.length) onPick(files);
       event.currentTarget.value = '';
     }} />
     {custom && <Button variant="outline" size="sm" className="justify-self-start" disabled={disabled}

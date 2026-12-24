@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { cancelJobNotice, generationLabel, isActiveJob, isGenerationOperation, LatestRequestGuard, savedJobAssetId, type MeshHarborApi } from './api';
+import { cancelJobNotice, generationLabel, isActiveJob, isGenerationOperation, isMissingResponse, LatestRequestGuard, savedJobAssetId, type MeshHarborApi } from './api';
 import type { AssetBrowserFilters } from './inventory';
 import { JOB_PAGE_SIZE, mergeJobRecords } from './job-activity';
 import { notify } from './notify';
@@ -12,10 +12,12 @@ type JobFeedOptions = {
   jobRef: RefObject<Job | null>;
   assetFiltersRef: RefObject<AssetBrowserFilters>;
   onAsset: (asset: Asset) => void;
+  /** Decides whether a failed poll means the engine is gone, and reports that itself. */
+  onFailure: () => Promise<boolean>;
   operationLabel: (operation: string) => string;
 };
 
-export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAsset, operationLabel }: JobFeedOptions) {
+export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAsset, onFailure, operationLabel }: JobFeedOptions) {
   const [jobSnapshot, setJobSnapshot] = useState<Job[]>([]);
   const [historyPage, setHistoryPage] = useState<Job[]>([]);
   const observedJobStates = useRef(new Map<string, Job['state']>());
@@ -121,8 +123,21 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
       if (isActiveJob(pendingSelectionRef.current)) tracked.add(pendingSelectionRef.current.id);
       const missing = [...tracked].filter(id => !known.has(id));
       if (missing.length > 0) {
-        const fetched = await Promise.all(missing.map(id => api.job(id).catch(() => null)));
+        const gone: string[] = [];
+        const fetched = await Promise.all(missing.map(id => api.job(id).catch(cause => {
+          if (isMissingResponse(cause)) gone.push(id);
+          return null;
+        })));
         jobs = [...jobs, ...fetched.filter((saved): saved is Job => saved !== null)];
+        if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
+        // Stop following a generation the engine no longer has. Otherwise its
+        // card stays in progress and blocks tools that wait for it.
+        for (const id of gone) {
+          tracked.delete(id);
+          localGenerations.current.delete(id);
+          if (pendingSelectionRef.current?.id === id) selectPending(null);
+        }
+        if (gone.length > 0) notify('warning', gone.length === 1 ? 'A generation is no longer on the engine.' : 'Some generations are no longer on the engine.');
       }
       if (!recentJobsRequestGuard.current.isCurrent(requestId)) return false;
       // A delayed first page is a baseline, not a burst of new results.
@@ -166,7 +181,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
     });
     jobFeedInFlight.current = request;
     return request;
-  }, [api, assetFiltersRef, jobRef, onAsset]);
+  }, [api, assetFiltersRef, jobRef, onAsset, selectPending]);
 
   useEffect(() => {
     if (!connected) return;
@@ -179,6 +194,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
         try {
           if (await refreshRecentJobs()) unavailable = false;
         } catch (cause) {
+          if (stopped || await onFailure()) return;
           if (!stopped && !unavailable) notify('error', cause instanceof Error ? cause.message : 'Could not refresh job history.');
           unavailable = true;
         }
@@ -196,7 +212,7 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [connected, refreshRecentJobs]);
+  }, [connected, onFailure, refreshRecentJobs]);
 
   return {
     recentJobs, historyJobs, historyPage, jobFeedLoaded, jobFeedFailed, selectedPendingJob, pendingSelectionRef, generationResult,
