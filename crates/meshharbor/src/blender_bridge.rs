@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    env, fs,
+    fs,
     io::{self, Read, Write},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use meshharbor_core::{CoreError, prepare_blender_glb};
+use meshharbor_core::{Blender, CoreError, prepare_blender_glb};
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, task, time::timeout};
 use uuid::Uuid;
@@ -35,7 +35,6 @@ const HEARTBEAT_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) const TRANSFER_LIMIT: Duration = Duration::from_secs(240);
 const RECENT_TRANSFER_LIMIT: usize = 16;
 static INSTALLATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const PROBE: &str = r#"import bpy, json; print("MESHHARBOR_BLENDER:" + json.dumps({"version": bpy.app.version, "addons": bpy.utils.user_resource("SCRIPTS", path="addons"), "config": bpy.utils.user_resource("CONFIG")}))"#;
 const ACTIVATE: &str = r#"
 import addon_utils
 import bpy
@@ -395,13 +394,6 @@ async fn download_addon(
     ))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct BlenderLocation {
-    version: [u16; 3],
-    addons: PathBuf,
-    config: PathBuf,
-}
-
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct InstallResult {
     version: String,
@@ -429,16 +421,17 @@ pub(crate) async fn install_local(
         CoreError::Conflict("Another Blender add-on installation is in progress.".into())
     })?;
     installation_io(ensure_blender_closed).await?;
-    let (executable, location) = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
+    let blender = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
         "Could not find Blender 4.2 or newer. Install Blender or download the add-on and use Install from Disk.".into(),
     ))?;
-    let [major, minor, patch] = location.version;
-    let addon = location.addons.join(ADDON_FILENAME);
+    let [major, minor, patch] = blender.version;
+    let mut command = blender_command(&blender.executable);
+    let addon = blender.addons.join(ADDON_FILENAME);
     let root = root.to_path_buf();
     let (staged, profile_lock) =
         installation_io(move || {
             ensure_blender_closed()?;
-            let profile_lock = DataDirLock::try_acquire_for_blender_install(&location.config)
+            let profile_lock = DataDirLock::try_acquire_for_blender_install(&blender.config)
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::WouldBlock => CoreError::Conflict(
                         "Another Blender add-on installation is in progress.".into(),
@@ -446,15 +439,11 @@ pub(crate) async fn install_local(
                     _ => error.into(),
                 })?;
             ensure_blender_closed()?;
-            let staged = StagedPreferences::open(&location.config)?;
-            install_source(
-                &location.addons,
-                &addon_source(listen, &blender_key(&root)?),
-            )?;
+            let staged = StagedPreferences::open(&blender.config)?;
+            install_source(&blender.addons, &addon_source(listen, &blender_key(&root)?))?;
             Ok((staged, profile_lock))
         })
         .await?;
-    let mut command = blender_command(executable);
     command
         .args([
             "--log",
@@ -608,113 +597,18 @@ fn read_preferences(path: &FsPath) -> Result<Option<Vec<u8>>, CoreError> {
     Ok(Some(bytes))
 }
 
-pub(crate) fn blender_command(executable: PathBuf) -> Command {
-    let mut command = Command::new(executable);
-    command.args([
-        "--background",
-        "--disable-autoexec",
-        "--python-exit-code",
-        "1",
-    ]);
+/// Blender in the background, killed when the caller stops waiting for it.
+pub(crate) fn blender_command(executable: &FsPath) -> Command {
+    let mut command = Command::from(meshharbor_core::blender_command(executable));
     command.kill_on_drop(true);
-    command.env_remove("MESHHARBOR_API_TOKEN");
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
     command
 }
 
-pub(crate) async fn find_blender() -> Option<(PathBuf, BlenderLocation)> {
-    for executable in blender_candidates().into_iter().take(12) {
-        let mut command = blender_command(executable.clone());
-        command.args(["--factory-startup", "--python-expr", PROBE]);
-        if let Ok(Ok(output)) = timeout(Duration::from_secs(5), command.output()).await
-            && output.status.success()
-            && let Some(location) =
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .find_map(|line| {
-                        serde_json::from_str::<BlenderLocation>(
-                            line.strip_prefix("MESHHARBOR_BLENDER:")?,
-                        )
-                        .ok()
-                    })
-            && location.version >= [4, 2, 0]
-            && location.addons.is_absolute()
-            && location.config.is_absolute()
-        {
-            return Some((executable, location));
-        }
-    }
-    None
-}
-
-fn blender_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let executable = if cfg!(windows) {
-        "blender.exe"
-    } else {
-        "blender"
-    };
-    let mut add = |path: PathBuf| {
-        if path.is_absolute() && path.is_file() && !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    };
-    if let Some(path) = env::var_os("PATH") {
-        for directory in env::split_paths(&path) {
-            add(directory.join(executable));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut directories = vec![PathBuf::from("/Applications")];
-        if let Some(home) = env::var_os("HOME") {
-            directories.push(PathBuf::from(home).join("Applications"));
-        }
-        for directory in directories {
-            add(directory.join("Blender.app/Contents/MacOS/Blender"));
-            for bundle in installation_directories(&directory, "blender") {
-                add(bundle.join("Contents/MacOS/Blender"));
-            }
-        }
-    }
-    #[cfg(windows)]
-    for directory in ["ProgramFiles", "ProgramW6432"] {
-        if let Some(base) = env::var_os(directory) {
-            let base = PathBuf::from(base).join("Blender Foundation");
-            for installation in installation_directories(&base, "blender") {
-                add(installation.join(executable));
-            }
-        }
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    for path in [
-        "/usr/bin/blender",
-        "/usr/local/bin/blender",
-        "/snap/bin/blender",
-    ] {
-        add(PathBuf::from(path));
-    }
-    candidates
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn installation_directories(base: &FsPath, prefix: &str) -> Vec<PathBuf> {
-    let mut installations: Vec<_> = fs::read_dir(base)
-        .into_iter()
+pub(crate) async fn find_blender() -> Option<Blender> {
+    task::spawn_blocking(meshharbor_core::find_blender)
+        .await
+        .ok()
         .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with(prefix)
-        })
-        .map(|entry| entry.path())
-        .collect();
-    installations.sort_unstable_by(|left, right| right.cmp(left));
-    installations
 }
 
 fn install_source(directory: &FsPath, source: &str) -> Result<(), CoreError> {
@@ -758,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_endpoint_requires_native_headers_and_installer_is_studio_only() {
-        let root = env::temp_dir().join(format!("meshharbor-bridge-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("meshharbor-bridge-{}", Uuid::new_v4()));
         let app = crate::server::api_router(
             AppState {
                 core: OperationCore::open(&root).unwrap(),
@@ -820,7 +714,7 @@ mod tests {
 
     #[test]
     fn installer_only_replaces_its_own_addon() {
-        let root = env::temp_dir().join(format!("meshharbor-addon-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("meshharbor-addon-{}", Uuid::new_v4()));
         let source = addon_source("[::1]:8888".parse().unwrap(), "test-key");
         // An add-on installed by an earlier version contains no key.
         install_source(&root, ADDON_SOURCE).unwrap();

@@ -351,7 +351,10 @@ impl Store {
                 )?;
                 if let (false, Some(path)) = (adopted, path) {
                     match remove(path) {
-                        Ok(()) => removed_files += 1,
+                        Ok(()) => {
+                            crate::repart::forget_views(&self.root, hash);
+                            removed_files += 1;
+                        }
                         // Already gone, perhaps in a purge that was interrupted here.
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => {

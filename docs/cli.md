@@ -112,12 +112,15 @@ meshharbor engine mesh compress "$ASSET_ID"
 meshharbor engine mesh optimize-textures "$ASSET_ID" --max-size 1024 --format webp
 meshharbor engine mesh prepare "$ASSET_ID" --preset web
 meshharbor engine mesh prepare "$ASSET_ID" --preset game --target-triangles 30000 --lods 2
+meshharbor engine mesh repart-views "$ASSET_ID"
+meshharbor engine mesh repart-view "$ASSET_ID" 0 ./view-0.webp
+meshharbor engine mesh repart "$ASSET_ID" --view 0 --include 512,400 --exclude 512,900
 meshharbor engine mesh preflight "$ASSET_ID"
 meshharbor engine mesh retopology "$ASSET_ID" --target-quads 1000
 meshharbor engine mesh retopology-lato2 "$ASSET_ID" --backend-id lato2-mlx --target-triangles 4000 --seed 42
 ```
 
-`meshharbor engine jobs wait "$JOB_ID"` returns when the job has finished and fails if it did not succeed; add `--timeout-seconds 600` to stop waiting earlier without stopping the job. Its output, like that of `engine jobs show`, has the result's asset ID. Use it with `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
+`meshharbor engine jobs wait "$JOB_ID"` returns when the job has finished and fails if it did not succeed; add `--timeout-seconds 600` to stop waiting earlier without stopping the job. Its output, like that of `engine jobs show`, has the result's asset ID. Use it with `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. To separate a part, wait for the `repart-views` job, save a view, and pass pixels of that picture to `repart`; this needs Blender and an installed [GeoSAM2](../runtimes/geosam2/README.md). See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
 
 ## Send to Blender
 

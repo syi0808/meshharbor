@@ -134,6 +134,34 @@ pub(crate) struct RetopologizeLato2 {
     pub seed: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepartMesh {
+    /// The rendered view (0 to 11) that the clicks refer to.
+    #[arg(long)]
+    pub view: u32,
+    /// A pixel X,Y on the part, from the upper-left corner of the 1024 pixel view.
+    #[arg(long, required = true, value_name = "X,Y", value_parser = parse_click)]
+    pub include: Vec<Click>,
+    /// A pixel X,Y that is not on the part. A selection has up to 16 clicks in all.
+    #[arg(long, value_name = "X,Y", value_parser = parse_click)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<Click>,
+    /// auto, geosam2-mlx, or geosam2-cuda.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_id: Option<String>,
+}
+
+pub(crate) type Click = [f32; 2];
+
+fn parse_click(value: &str) -> Result<Click, String> {
+    value
+        .split_once(',')
+        .and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?]))
+        .ok_or_else(|| "write a click as X,Y, for example 512,400".into())
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompressMesh {}

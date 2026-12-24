@@ -1292,8 +1292,62 @@ async fn environment_setup_requires_authorization_and_explicit_confirmation() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn repart_views_need_authorization_a_suitable_model_and_an_installed_backend() {
+    let root = std::env::temp_dir().join(format!("meshharbor-views-{}", uuid::Uuid::new_v4()));
+    let core = OperationCore::open(&root).unwrap();
+    let mesh = core
+        .import_asset("triangle.glb", &minimal_triangle_glb())
+        .unwrap();
+    let image = core.import_asset("photo.png", &minimal_png()).unwrap();
+    let app = api_router(
+        AppState {
+            core: core.clone(),
+            scheduler: Arc::new(JobScheduler::default()),
+        },
+        "private-test-token".into(),
+    );
+    let ask = async |method: Method, asset: &str, view: &str, authorized: bool| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/assets/{asset}/repart-views{view}"))
+            .header(header::HOST, "127.0.0.1:7432");
+        if authorized {
+            request = request.header(header::AUTHORIZATION, "Bearer private-test-token");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (status, body)
+    };
+
+    let (status, _) = ask(Method::GET, &mesh.id, "", false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = ask(Method::GET, &mesh.id, "", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"ready": false, "count": 12, "size": 1024}));
+    let (status, _) = ask(Method::GET, &image.id, "", true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = ask(Method::GET, &mesh.id, "/0", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = ask(Method::GET, &mesh.id, "/12", true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = ask(Method::POST, &mesh.id, "", true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("GeoSAM2"));
+    assert!(core.store().list_jobs(20).unwrap().is_empty());
+    drop(app);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
-fn repart_catalog_installs_use_one_job_without_enabling_studio_repart() {
+fn repart_is_offered_only_with_an_installed_backend() {
     let root = std::env::temp_dir().join(format!("meshharbor-repart-{}", uuid::Uuid::new_v4()));
     let core = OperationCore::open(&root).unwrap();
     let doctor = core.runtime_doctor();
@@ -1313,6 +1367,7 @@ fn repart_catalog_installs_use_one_job_without_enabling_studio_repart() {
         .filter(|backend| backend["id"].as_str().unwrap().starts_with("geosam2-"))
     {
         assert_eq!(backend["ready"], false);
+        assert!(!doctor.operations.contains(&"mesh.repart".into()));
         assert!(backend.get("generation").is_none());
         let id = backend["id"].as_str().unwrap();
         let job = core.catalog_install_job(id, false);

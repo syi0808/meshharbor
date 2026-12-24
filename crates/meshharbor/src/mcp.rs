@@ -130,7 +130,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Edit a saved mesh version: prepare it for the web or a game engine in one job, or simplify, clean up, remesh, unwrap UVs, optimize textures or rendering, compress, run retopology, or preflight QuadriFlow."
+        description = "Edit a saved mesh version: prepare it for the web or a game engine in one job, or simplify, clean up, remesh, unwrap UVs, optimize textures or rendering, compress, run retopology, or preflight QuadriFlow. To separate a part, queue repart_views, save a view that shows the part inside MESHHARBOR_EXPORT_DIR with repart_view, look at it, and call repart with pixels on the part."
     )]
     async fn engine_mesh(
         &self,
@@ -139,7 +139,7 @@ impl McpServer {
         engine_tool_result(
             async {
                 engine_client::Client::configured()?
-                    .mesh(params.0.request)
+                    .mesh(params.0.request, Some(&self.data_dir))
                     .await
             }
             .await,

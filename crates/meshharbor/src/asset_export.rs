@@ -154,7 +154,7 @@ pub(crate) async fn convert_with_blender(
     bytes: Vec<u8>,
     unreadable: fn() -> CoreError,
 ) -> CoreResult<Vec<u8>> {
-    let (executable, _) = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
+    let blender = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
         "This conversion needs Blender 4.2 or later on the computer running MeshHarbor. No Blender add-on is required.".into(),
     ))?;
     let (directory, source, target, script) = task::spawn_blocking(move || {
@@ -177,7 +177,7 @@ pub(crate) async fn convert_with_blender(
     })
     .await
     .map_err(|_| export_failed())??;
-    let mut command = blender_command(executable);
+    let mut command = blender_command(&blender.executable);
     command
         .current_dir(directory.path())
         .arg("--factory-startup")

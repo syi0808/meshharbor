@@ -1,4 +1,4 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, MeshParameters, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, MeshParameters, ModelFormat, ModelVersionPage, Operation, RepartViews, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 import { forgetApiToken, loadApiToken, saveApiToken } from './api-token.ts';
 import { SubmissionKeys } from './submission-keys.ts';
 
@@ -118,6 +118,7 @@ const meshFeatures: Record<MeshOperationId, string> = {
   'mesh.prepare': 'prepare',
   'mesh.retopology': 'retopology',
   'mesh.retopology_lato2': 'retopology-lato2',
+  'mesh.repart': 'repart',
 };
 
 // A cloud task may stop after the primary save, before its export finishes.
@@ -137,7 +138,12 @@ export function isJobRetryable(job: Job): boolean {
   if (job.operation === 'runtime.models.install') return typeof job.parameters?.backend_id === 'string';
   if (job.operation === 'runtime.environment.setup' || job.operation === 'runtime.pixal3d.cuda_install_multiview') return true;
   return Boolean(job.input_asset_id) && (job.operation === 'model.generate' || job.operation === 'mesh.simplify'
-    || Object.hasOwn(meshFeatures, job.operation));
+    || job.operation === 'mesh.repart_views' || Object.hasOwn(meshFeatures, job.operation));
+}
+
+/** An error for the user, without the engine's name for its kind. */
+export function engineProblem(cause: unknown, fallback: string): string {
+  return cause instanceof Error ? cause.message.replace(/^operation unavailable:\s*/i, '') : fallback;
 }
 
 export function isGenerationOperation(operation: string): boolean {
@@ -515,6 +521,19 @@ export class MeshHarborApi {
       method: 'POST',
       body: JSON.stringify(parameters),
     });
+  }
+
+  repartViews(assetId: string, signal?: AbortSignal): Promise<RepartViews> {
+    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/repart-views`, { signal });
+  }
+
+  async repartView(assetId: string, view: number, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.requestResponse(`/api/v1/assets/${encodeURIComponent(assetId)}/repart-views/${view}`, { signal });
+    return response.blob();
+  }
+
+  createRepartViewsJob(assetId: string): Promise<Job> {
+    return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/repart-views`, { method: 'POST' });
   }
 
   async createModelGenerationJob(input: GenerationInput, backendId: string, parameters: GenerationParameters): Promise<Job> {

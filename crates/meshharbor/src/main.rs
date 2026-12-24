@@ -25,6 +25,7 @@ mod openapi;
 mod output_files;
 #[cfg(feature = "bundled-quadriflow")]
 mod quadriflow_worker;
+mod repart_api;
 mod runtime_api;
 mod server;
 mod service;

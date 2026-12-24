@@ -2,6 +2,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult, Pixal3dCudaRuntimeManager,
-    command_env::{isolated_command, network_variables},
+    command_env::{inherited, isolated_command, network_variables, path_with},
     external_installer::Installer,
     huggingface_download::{link_snapshot_files, shared_hub_cache},
     install_marker::{EnvironmentState, InstallMarker},
@@ -21,7 +22,7 @@ use crate::{
     },
 };
 
-const MANAGED: &str = "runtimes/geosam2-managed";
+pub(crate) const MANAGED: &str = "runtimes/geosam2-managed";
 const OWNER: &str = ".meshharbor-managed";
 /// Written by versions that did not use [`InstallMarker`] yet.
 const LEGACY_STAMP: &str = ".environment-verified";
@@ -126,10 +127,7 @@ impl Profile {
                     ENVIRONMENT_VERSION,
                 )?,
                 EnvironmentState::Incomplete | EnvironmentState::Stale => false,
-            }
-            && WORKER_FILES.iter().all(|(name, contents)| {
-                matches_file(root, &format!("{relative}/worker/{name}"), contents).unwrap_or(false)
-            }))
+            })
     }
 
     pub(crate) fn status(self, root: &Path, cuda_available: bool) -> Value {
@@ -137,6 +135,7 @@ impl Profile {
         let installed = supported && self.installed(root).unwrap_or(false);
         let weights = weight_size(root);
         let downloaded = supported && matches!(weights, Ok(Some(WEIGHTS_BYTES)));
+        let ready = installed && downloaded;
         let relative = self.relative();
         let runtime_root = model_path(root.join(relative));
         let model_paths = if downloaded {
@@ -146,10 +145,10 @@ impl Profile {
         };
         json!({
             "id": self.id(),
-            "status": if !supported { "unsupported_host" } else if installed && downloaded {
-                "files_installed"
+            "status": if !supported { "unsupported_host" } else if ready {
+                "ready"
             } else { "installation_available" },
-            "ready": false,
+            "ready": ready,
             "installable": supported,
             "environment_ready": installed,
             "weights_included": false,
@@ -256,9 +255,102 @@ impl Profile {
         let token = crate::Pixal3dProfile::for_accelerator(self.id()).hf_token(&root);
         let file = install_weights(&root, &environment, &token, execution)?;
         Ok(json!({
-            "backend_id": self.id(), "status": "files_installed",
+            "backend_id": self.id(), "status": "ready",
             "runtime_root": runtime, "model_paths": [file],
         }))
+    }
+}
+
+/// An installed backend together with the checkpoint it needs.
+pub(crate) struct Runtime {
+    profile: Profile,
+    directory: PathBuf,
+    checkpoint: PathBuf,
+}
+
+impl Runtime {
+    fn discover(root: &Path, profile: Profile) -> Option<Self> {
+        let ready = profile.installed(root).unwrap_or(false)
+            && matches!(weight_size(root), Ok(Some(WEIGHTS_BYTES)));
+        ready.then(|| Self {
+            profile,
+            directory: root.join(profile.relative()),
+            checkpoint: weights_path(root),
+        })
+    }
+
+    pub(crate) fn any_ready(root: &Path) -> bool {
+        PROFILES
+            .into_iter()
+            .any(|profile| Self::discover(root, profile).is_some())
+    }
+
+    /// The named backend, or with `auto` the first one that is ready.
+    pub(crate) fn require(root: &Path, backend_id: &str) -> CoreResult<Self> {
+        let runtime = if backend_id == "auto" {
+            PROFILES
+                .into_iter()
+                .find_map(|profile| Self::discover(root, profile))
+        } else {
+            let profile = Profile::find(backend_id).ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "backend_id must be auto, geosam2-mlx, or geosam2-cuda.".into(),
+                )
+            })?;
+            Self::discover(root, profile)
+        };
+        runtime.ok_or_else(|| {
+            CoreError::OperationUnavailable(
+                "GeoSAM2 is not installed. Install it under Studio → Settings → Models → Repart."
+                    .into(),
+            )
+        })
+    }
+
+    pub(crate) fn id(&self) -> &'static str {
+        self.profile.id()
+    }
+
+    /// The Repart worker of this engine version, copied to `directory`, with its
+    /// runtime and checkpoint filled in. It runs offline.
+    pub(crate) fn worker_command(&self, directory: &Path) -> CoreResult<Command> {
+        for (name, contents) in WORKER_FILES {
+            fs::write(directory.join(name), contents)?;
+        }
+        let home = self.directory.join("home");
+        fs::create_dir_all(&home)?;
+        let mut command = isolated_command(self.directory.join(".venv/bin/python"));
+        command
+            .current_dir(directory)
+            // Ninja, which builds a small upstream extension on first use.
+            .env("PATH", path_with([self.directory.join(".venv/bin")]))
+            .env("HOME", home)
+            .env("HF_HUB_OFFLINE", "1")
+            .envs(inherited(&[
+                "CUDA_HOME",
+                "CUDA_VISIBLE_DEVICES",
+                "SDKROOT",
+                "DEVELOPER_DIR",
+            ]))
+            .args(["-B", "-u"])
+            .arg(directory.join("repart.py"))
+            .args([
+                "--backend",
+                match self.profile {
+                    Profile::Mlx => "mlx",
+                    Profile::Cuda => "cuda",
+                },
+            ])
+            .arg("--geo-source")
+            .arg(self.directory.join("source"))
+            .arg("--checkpoint")
+            .arg(&self.checkpoint);
+        if matches!(self.profile, Profile::Mlx) {
+            command
+                .arg("--sam2-mlx-source")
+                .arg(self.directory.join("sam2-mlx"));
+        }
+        Ok(command)
     }
 }
 
@@ -282,8 +374,7 @@ fn install_weights(
     execution.stage("download_models")?;
     let directory = root.join(WEIGHTS_DIR);
     fs::create_dir_all(&directory)?;
-    let staged = StagedDownload(directory.join(format!(".download-{}", Uuid::new_v4())));
-    fs::create_dir(&staged.0)?;
+    let staged = StagedDirectory::create(&directory, ".download-")?;
     let staged_file = staged.0.join(WEIGHTS_NAME);
     let files = [WEIGHTS_NAME.to_string()];
     let linked = if link_snapshot_files(
@@ -367,7 +458,7 @@ fn owned(root: &Path) -> CoreResult<bool> {
     Ok(true)
 }
 
-fn ensure_owned(root: &Path) -> CoreResult<()> {
+pub(crate) fn ensure_owned(root: &Path) -> CoreResult<()> {
     if !owned(root)? {
         fs::create_dir_all(root.join("runtimes"))?;
         let directory = root.join(MANAGED);
@@ -403,12 +494,40 @@ fn verify_sha(path: &Path, execution: JobExecution<'_>) -> CoreResult<bool> {
         && weight_matches_sha(path, WEIGHTS_SHA, execution)?)
 }
 
-struct StagedDownload(PathBuf);
+/// A new directory that is removed when it is dropped.
+pub(crate) struct StagedDirectory(pub(crate) PathBuf);
 
-impl Drop for StagedDownload {
+impl StagedDirectory {
+    pub(crate) fn create(parent: &Path, prefix: &str) -> CoreResult<Self> {
+        let path = parent.join(format!("{prefix}{}", Uuid::new_v4()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StagedDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// A ready CUDA backend made of placeholder files. Returns its Python program.
+#[cfg(test)]
+pub(crate) fn fake_installation(root: &Path) -> PathBuf {
+    ensure_owned(root).unwrap();
+    let runtime = root.join(Profile::Cuda.relative());
+    for name in [".venv/bin/python", "source/sam2/build_sam.py"] {
+        let path = runtime.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    fs::write(runtime.join(LEGACY_STAMP), ENVIRONMENT_VERSION).unwrap();
+    fs::create_dir_all(root.join(WEIGHTS_DIR)).unwrap();
+    fs::File::create(weights_path(root))
+        .unwrap()
+        .set_len(WEIGHTS_BYTES)
+        .unwrap();
+    runtime.join(".venv/bin/python")
 }
 
 #[cfg(test)]
@@ -423,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn shares_checkpoints_without_marking_repart_executable() {
+    fn a_shared_checkpoint_alone_does_not_make_repart_ready() {
         let directory = test_directory();
         let root = directory.as_path();
         assert_eq!(weight_size(root).unwrap(), None);
@@ -437,6 +556,8 @@ mod tests {
         assert_eq!(cuda["models_downloaded"], true);
         assert_eq!(cuda["environment_ready"], false);
         assert_eq!(cuda["ready"], false);
+        assert!(!Runtime::any_ready(root));
+        assert!(Runtime::require(root, "auto").is_err());
         assert_eq!(cuda["model_paths"][0], json!(weights_path(root)));
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             let mlx = Profile::Mlx.status(root, true);
@@ -491,18 +612,8 @@ mod tests {
     fn an_interrupted_update_is_not_installed_even_with_an_older_stamp() {
         let root = test_directory();
         ensure_owned(&root).unwrap();
+        fake_installation(&root);
         let runtime = root.join(Profile::Cuda.relative());
-        for (name, contents) in WORKER_FILES {
-            let path = runtime.join("worker").join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, contents).unwrap();
-        }
-        for name in [".venv/bin/python", "source/sam2/build_sam.py"] {
-            let path = runtime.join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"fixture").unwrap();
-        }
-        fs::write(runtime.join(LEGACY_STAMP), ENVIRONMENT_VERSION).unwrap();
         assert!(Profile::Cuda.installed(&root).unwrap());
         let marker = environment_marker(&runtime);
         let execution = JobExecution::default();

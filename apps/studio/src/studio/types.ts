@@ -1,7 +1,17 @@
 export type AssetKind = 'image' | 'mesh';
-export type MeshOperationId = 'mesh.retopology' | 'mesh.retopology_lato2' | 'mesh.cleanup' | 'mesh.voxel_remesh' | 'uv.unwrap' | 'render.optimize' | 'mesh.compress' | 'texture.optimize' | 'mesh.prepare';
+export type MeshOperationId = 'mesh.retopology' | 'mesh.retopology_lato2' | 'mesh.cleanup' | 'mesh.voxel_remesh' | 'uv.unwrap' | 'render.optimize' | 'mesh.compress' | 'texture.optimize' | 'mesh.prepare' | 'mesh.repart';
 
-export type MeshParameters = Record<string, number | boolean | string>;
+/** A pixel of a view, from its upper left corner. */
+export type Click = [x: number, y: number];
+export type MeshParameters = Record<string, number | boolean | string | Click[]>;
+
+/** The pictures of a model in which a part is selected. */
+export interface RepartViews {
+  ready: boolean;
+  count: number;
+  /** Width and height of every view in pixels. */
+  size: number;
+}
 
 export interface Artifact {
   id: string;

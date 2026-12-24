@@ -9,7 +9,7 @@ import { CornersOutIcon } from '@phosphor-icons/react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { applyPreviewMaterial, applyPreviewPartIsolation, applyPreviewPartMaterials, restorePreviewMaterials, separatedPartInfo } from './preview-display';
+import { applyPreviewMaterial, applyPreviewPartIsolation, applyPreviewPartMaterials, restorePreviewMaterials, separatedPartNames } from './preview-display';
 import { configurePreviewRenderer, createPreviewScene, disposePreviewModel, frameFromObject, loadPreviewModel, previewPrimitiveIndex } from './preview-model';
 import {
   shouldPreserveComparisonCamera,
@@ -173,7 +173,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   useRetryAfterReconnect(asset !== null && failedId === asset.id, () => setAttempt(count => count + 1));
   const [modelReady, setModelReady] = useState(false);
   const [display, setDisplay] = useState<PreviewMode>('material');
-  const [parts, setParts] = useState<{ assetId: string; count: number; grouped: boolean } | null>(null);
+  const [parts, setParts] = useState<{ assetId: string; names: string[] } | null>(null);
   const [partSelection, setPartSelection] = useState<{ assetId: string; index: number; isolated: boolean } | null>(null);
   const visibleParts = parts && parts.assetId === asset?.id ? parts : null;
   const activePartSelection = partSelection?.assetId === visibleParts?.assetId ? partSelection : null;
@@ -371,18 +371,18 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
           wireframe: new THREE.MeshBasicMaterial({ color: '#a7c7ba', wireframe: true, toneMapped: false }),
           solid: new THREE.MeshStandardMaterial({ color: '#a6a6a6', roughness: 0.82 }),
         };
-        const partInfo = separatedPartInfo(asset.metadata);
-        if (partInfo) {
+        const partNames = separatedPartNames(asset.metadata);
+        if (partNames) {
           const meshParts = new Map<THREE.Mesh, number>();
           for (const mesh of meshes) {
             const index = previewPrimitiveIndex(mesh);
-            if (index !== undefined && index >= 0 && index < partInfo.count) meshParts.set(mesh, index);
+            if (index !== undefined && index >= 0 && index < partNames.length) meshParts.set(mesh, index);
           }
-          if (meshParts.size === meshes.length && new Set(meshParts.values()).size === partInfo.count) {
+          if (meshParts.size === meshes.length && new Set(meshParts.values()).size === partNames.length) {
             const flatShading = meshes.some(mesh => !mesh.geometry.hasAttribute('normal'));
             nextPreview.parts = {
               meshParts,
-              palette: Array.from({ length: partInfo.count }, (_, index) => new THREE.MeshStandardMaterial({
+              palette: partNames.map((_, index) => new THREE.MeshStandardMaterial({
                 color: new THREE.Color().setHSL((0.035 + index * 0.61803398875) % 1, 0.72, 0.49, THREE.SRGBColorSpace),
                 roughness: 0.8,
                 side: THREE.DoubleSide,
@@ -391,7 +391,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
               dimmed: new THREE.MeshStandardMaterial({ color: '#494d53', roughness: 0.85, side: THREE.DoubleSide, flatShading }),
               originalVisibility: new Map(),
             };
-            setParts({ assetId: asset.id, ...partInfo });
+            setParts({ assetId: asset.id, names: partNames });
           }
         }
         displayRef.current = nextPreview;
@@ -549,10 +549,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
             <NativeSelect aria-label="Highlight part" size="sm" value={focusedPart ?? 'all'}
               onChange={event => selectPart(visibleParts.assetId, event.target.value === 'all' ? null : Number(event.target.value))}>
               <NativeSelectOption value="all">All parts</NativeSelectOption>
-              {Array.from({ length: visibleParts.count }, (_, index) =>
-                <NativeSelectOption key={index} value={index}>
-                  {visibleParts.grouped && index === visibleParts.count - 1 ? 'Grouped fragments' : `Part ${index + 1}`}
-                </NativeSelectOption>)}
+              {visibleParts.names.map((name, index) => <NativeSelectOption key={index} value={index}>{name}</NativeSelectOption>)}
             </NativeSelect>
             <Toggle variant="outline" size="sm" aria-label="Isolate selected part" disabled={focusedPart === null}
               pressed={isolatedPart !== null} onPressedChange={isolated =>

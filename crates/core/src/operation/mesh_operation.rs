@@ -20,6 +20,7 @@ pub enum MeshOperation {
     Compress,
     OptimizeTextures,
     Prepare,
+    Repart,
 }
 
 struct Definition {
@@ -32,7 +33,7 @@ struct Definition {
 }
 
 impl MeshOperation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Simplify,
         Self::Cleanup,
         Self::VoxelRemesh,
@@ -43,6 +44,7 @@ impl MeshOperation {
         Self::Compress,
         Self::OptimizeTextures,
         Self::Prepare,
+        Self::Repart,
     ];
 
     const fn definition(self) -> &'static Definition {
@@ -117,6 +119,13 @@ impl MeshOperation {
                 summary: "Run cleanup, simplification, texture and render optimization, and compression as one job that saves only the final version. The game preset skips compression and adds levels of detail as separate GLB files.",
                 version_suffix: "prepared",
             },
+            Self::Repart => &Definition {
+                id: "mesh.repart",
+                title: "Separate a part (experimental)",
+                category: "mesh",
+                summary: "Pick a part by clicking on one of 12 rendered views, and use GeoSAM2 to save it and the rest as two movable meshes of one model. Needs Blender to render the views. Does not close the cut or fill hidden surfaces.",
+                version_suffix: "part-separated",
+            },
         }
     }
 
@@ -148,7 +157,7 @@ impl MeshOperation {
 
     /// Whether the edit runs a generation model, so it needs its runtime.
     pub const fn uses_generation_runtime(self) -> bool {
-        matches!(self, Self::RetopologyLato2)
+        matches!(self, Self::RetopologyLato2 | Self::Repart)
     }
 
     pub(super) fn validate_source_size(self, bytes: u64) -> CoreResult<()> {
@@ -162,6 +171,7 @@ impl MeshOperation {
             }
             Self::VoxelRemesh => validate_voxel_source_size(bytes),
             Self::RetopologyLato2 => lato2::validate_source_size(bytes),
+            Self::Repart => crate::repart::validate_source_size(bytes),
             _ => Ok(()),
         }
     }
@@ -185,6 +195,9 @@ impl OperationCore {
                 implemented: match operation {
                     MeshOperation::Retopology => self.quadriflow_ready(),
                     MeshOperation::RetopologyLato2 => Lato2Runtime::mesh_ready(self.store.root()),
+                    MeshOperation::Repart => {
+                        crate::geosam2_install::Runtime::any_ready(self.store.root())
+                    }
                     _ => true,
                 },
             }

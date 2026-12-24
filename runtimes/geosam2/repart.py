@@ -198,6 +198,7 @@ def main():
             os.link(output.name, args.output)
     except (KeyError, IndexError, OSError, RuntimeError, ValueError) as error:
         print(f"GeoSAM2 repart failed: {error}", file=sys.stderr)
+        print(json.dumps({"error": str(error)}))
         return 1
     print(json.dumps({"backend": args.backend, "unobserved_triangles": not_observed, **report}))
     return 0

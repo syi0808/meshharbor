@@ -229,7 +229,7 @@ test('Repart installs the GeoSAM2 backend and weights in one job', async ({ page
     ],
     model_backends: [
       { id: 'pixal3d-mlx', installable: false },
-      { id: 'geosam2-mlx', ready: false, installable: true, environment_ready: backendInstalled,
+      { id: 'geosam2-mlx', ready: backendInstalled && weightsDownloaded, installable: true, environment_ready: backendInstalled,
         models_downloaded: weightsDownloaded, model_paths: weightsDownloaded ? [checkpoint] : [],
         local_files: { remove_models_available: weightsDownloaded } },
       { id: 'geosam2-cuda', ready: false, installable: false },
@@ -261,7 +261,7 @@ test('Repart installs the GeoSAM2 backend and weights in one job', async ({ page
   await expect(generation.getByRole('heading', { name: 'GeoSAM2' })).toHaveCount(0);
   await expect(repart.getByRole('heading', { name: 'GeoSAM2' })).toBeVisible();
   await expect(repart.getByText('Image to 3D')).toHaveCount(0);
-  await expect(repart.getByText(/Studio does not run Repart yet/)).toBeVisible();
+  await expect(repart.getByText(/Separate a part of a model by pointing at it/)).toBeVisible();
   const mlx = repart.getByRole('article', { name: 'GeoSAM2 · Apple MLX' });
   const cuda = repart.getByRole('article', { name: 'GeoSAM2 · NVIDIA CUDA' });
   await expect(cuda.getByText('Not supported here')).toBeVisible();
@@ -277,11 +277,10 @@ test('Repart installs the GeoSAM2 backend and weights in one job', async ({ page
   expect(requests).toBe(0);
   await dialog.getByRole('checkbox').check();
   await confirm.click();
-  await expect(mlx.getByText('Files installed')).toBeVisible();
+  await expect(mlx.getByText('Ready', { exact: true })).toBeVisible();
   await expect(mlx.locator('code')).toHaveText(checkpoint);
   await expect(install).toHaveCount(0);
-  await expect(mlx.getByText('Ready', { exact: true })).toHaveCount(0);
-  await expect(page.getByText('GeoSAM2 backend and weights installed for the command-line prototype.')).toBeVisible();
+  await expect(page.getByText('GeoSAM2 is ready. Open Separate a part to use it.')).toBeVisible();
   expect(requests).toBe(1);
   await mlx.getByRole('button', { name: 'Delete model files' }).click();
   const remove = page.getByRole('alertdialog', { name: 'Remove model files?' });

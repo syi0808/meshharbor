@@ -11,7 +11,7 @@ use axum::{
 use meshharbor_core::{
     Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, MeshOperation,
     ModelVersionPage, OperationDescriptor, QuadRetopologyOptions, QuadRetopologyPreflight,
-    QuadriFlowBackendStatus, QuadriFlowInstallResult,
+    QuadriFlowBackendStatus, QuadriFlowInstallResult, RepartViews,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
@@ -256,6 +256,22 @@ fn document() -> Value {
         200,
     )
     .body::<QuadRetopologyOptions>();
+    api.get::<RepartViews>(
+        "/assets/{asset_id}/repart-views",
+        "Check whether the views for selecting a part are rendered",
+    );
+    api.post::<Job>(
+        "/assets/{asset_id}/repart-views",
+        "Queue the rendering of the views for selecting a part",
+        202,
+    );
+    api.add(
+        "get",
+        "/assets/{asset_id}/repart-views/{view}",
+        "Get one rendered view",
+        200,
+        binary_content(&["image/webp"]),
+    );
     api.get::<ModelVersionPage>("/models/{model_id}/versions", "Page through model versions")
         .query::<library::ModelVersionsQuery>();
     api.json::<Asset>(

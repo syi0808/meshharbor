@@ -6,6 +6,7 @@ import { isLocalPreviewResource } from './preview-display';
 
 const primitiveIndices = new WeakMap<THREE.Mesh, number>();
 
+/** The position of a mesh among all primitives of its GLB. */
 export function previewPrimitiveIndex(mesh: THREE.Mesh): number | undefined {
   return primitiveIndices.get(mesh);
 }
@@ -68,11 +69,17 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal, renderer
     disposePreviewModel(scene);
     signal.throwIfAborted();
   }
+  const firstPrimitives: number[] = [];
+  let primitiveCount = 0;
+  for (const mesh of (parser.json as { meshes?: Array<{ primitives: unknown[] }> }).meshes ?? []) {
+    firstPrimitives.push(primitiveCount);
+    primitiveCount += mesh.primitives.length;
+  }
   scene.traverse(node => {
     if (!(node instanceof THREE.Mesh)) return;
     const association = parser.associations.get(node);
     if (association && 'primitives' in association && typeof association.primitives === 'number') {
-      primitiveIndices.set(node, association.primitives);
+      primitiveIndices.set(node, (firstPrimitives[association.meshes ?? 0] ?? 0) + association.primitives);
     }
   });
   return scene;

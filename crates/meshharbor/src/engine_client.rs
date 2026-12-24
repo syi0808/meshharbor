@@ -167,6 +167,22 @@ pub(crate) enum Mesh {
         #[arg(long)]
         target_quads: Option<u32>,
     },
+    /// Render the 12 views in which a part is selected. This needs Blender.
+    RepartViews {
+        asset_id: String,
+    },
+    /// Save one rendered view as a WebP image, to find the pixels of a part.
+    RepartView {
+        asset_id: String,
+        view: u32,
+        output_path: String,
+    },
+    /// Separate the part under the given clicks with GeoSAM2 and save a new version.
+    Repart {
+        asset_id: String,
+        #[command(flatten)]
+        options: actions::RepartMesh,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -392,7 +408,7 @@ impl Command {
         match self {
             Self::Assets { action } => client.assets(action, None).await,
             Self::Models { action } => client.models(action).await,
-            Self::Mesh { action } => client.mesh(action).await,
+            Self::Mesh { action } => client.mesh(action, None).await,
             Self::Generation { action } => client.generation(action).await,
             Self::Jobs { action } => client.jobs(action).await,
             Self::Runtime { action } => client.runtime(action).await,
@@ -689,7 +705,11 @@ impl Client {
         }
     }
 
-    pub(crate) async fn mesh(&self, action: Mesh) -> Result<Value, crate::BoxError> {
+    pub(crate) async fn mesh(
+        &self,
+        action: Mesh,
+        mcp_data_dir: Option<&Path>,
+    ) -> Result<Value, crate::BoxError> {
         let (asset_id, operation, body) = match action {
             Mesh::Simplify { asset_id, options } => (
                 asset_id,
@@ -740,6 +760,30 @@ impl Client {
                 MeshOperation::RetopologyLato2,
                 serde_json::to_value(options)?,
             ),
+            Mesh::Repart { asset_id, options } => (
+                asset_id,
+                MeshOperation::Repart,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::RepartViews { asset_id } => {
+                return self
+                    .post(&["assets", &asset_id, "repart-views"], None)
+                    .await;
+            }
+            Mesh::RepartView {
+                asset_id,
+                view,
+                output_path,
+            } => {
+                return self
+                    .download(
+                        &["assets", &asset_id, "repart-views", &view.to_string()],
+                        Path::new(&output_path),
+                        mcp_data_dir,
+                        MAX_ASSET_BYTES,
+                    )
+                    .await;
+            }
             Mesh::Preflight {
                 asset_id,
                 target_quads,

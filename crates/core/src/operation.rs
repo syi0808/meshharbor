@@ -3,6 +3,7 @@ mod mesh_operation;
 mod prepare;
 
 pub use mesh::DEFAULT_SIMPLIFY_MAX_ERROR;
+pub(crate) use mesh::mesh_source_artifact;
 pub use mesh_operation::MeshOperation;
 pub use prepare::MAX_LODS;
 
@@ -664,7 +665,7 @@ impl OperationCore {
                 "xatlas UV rebaking is limited to one static mesh/primitive/material with embedded PNG base-color and metallic/roughness maps; it repacks the same mesh's existing appearance and is not high-to-low projection. Unsupported tangents, extensions, external images, and other material maps are rejected.".into(),
                 "Pixal3D CUDA setup is Linux x86_64/NVIDIA only, runs a PyTorch CUDA/SDPA preflight, and resolves upstream's unpinned ranges into an app-private per-install uv.lock; this is not a repository-wide reproducibility guarantee. The combined Studio install may download 25–30 GB. Pixal3D MLX remains Apple Silicon only. Neither backend readiness proves output quality or general GPU memory fit; the latest CUDA source has not been revalidated end-to-end on a GPU.".into(),
                 "TRELLIS Text, TRELLIS.2, and TripoSG are opt-in installs in Studio. The engine provisions an isolated environment and downloads pinned snapshots after explicit consent. Existing operator-provisioned runtimes are kept separately; readiness does not prove license compliance, memory fit, or inference quality.".into(),
-                "GeoSAM2 installs the backend and shared checkpoint in one opt-in job for the guided repart prototype. Installed files do not enable a repart operation in Studio.".into(),
+                "GeoSAM2 installs its backend and the shared checkpoint in one opt-in job. Repart also needs Blender 4.2 or later to render the views in which a part is selected, and a C++ compiler for a small upstream extension.".into(),
                 "MeshHarbor's Elastic License 2.0 covers its own code. Third-party runtime and model terms, including DINOv3 and NAF, remain separate; gated access is user-controlled. See THIRD-PARTY-NOTICES.md.".into(),
             ],
         }

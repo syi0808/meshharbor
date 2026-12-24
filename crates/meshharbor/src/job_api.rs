@@ -12,7 +12,7 @@ use axum::{
 };
 use meshharbor_core::{
     CoreError, GenerationInput, GenerationOptions, MODEL_GENERATION_OPERATION, MeshOperation,
-    OperationCore, RuntimeJobKind,
+    OperationCore, REPART_VIEWS_OPERATION, RuntimeJobKind,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,6 +26,7 @@ use tokio::{
 use crate::{
     actions, cloud_catalog,
     job_scheduler::{JobScheduler, Submission, SubmissionKey},
+    repart_api::start_repart_views_job,
     runtime_api::{acquire_generation_runtime_lock, acquire_runtime_write_lock},
     server::{ApiError, AppState, RuntimeDiscovery, blocking},
 };
@@ -80,6 +81,7 @@ pub(crate) async fn api_retry_job(
         ).into());
     }
     if saved.operation.starts_with("runtime.")
+        || saved.operation == REPART_VIEWS_OPERATION
         || meshharbor_core::is_generation_operation(&saved.operation)
         || MeshOperation::from_id(&saved.operation)
             .is_some_and(MeshOperation::uses_generation_runtime)
@@ -149,6 +151,8 @@ fn retry_job(
                 operation,
                 parameters,
             )?
+        } else if saved.operation == REPART_VIEWS_OPERATION {
+            start_repart_views_job(state.core, state.scheduler, asset_id)?
         } else {
             return Err(CoreError::OperationUnavailable(
                 "This recorded operation is no longer available for retry.".into(),

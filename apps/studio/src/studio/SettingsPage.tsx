@@ -360,7 +360,7 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
                     {model.status === 'experimental_opt_in' && <Badge variant="outline">Experimental</Badge>}
                   </CardTitle>
                   <CardDescription>{repart
-                    ? 'Guided mesh separation. These files are for the command-line prototype; Studio does not run Repart yet.'
+                    ? 'Separate a part of a model by pointing at it. Blender 4.2 or later draws the views to point at.'
                     : model.id === 'lato2' ? 'Image to 3D outputs geometry only. Mesh to Mesh rebakes supported source textures.'
                       : `Output: ${model.output === 'geometry_glb' ? 'geometry-only GLB' : 'textured GLB'}`}</CardDescription>
                 </CardHeader>
@@ -512,7 +512,7 @@ function CloudConnection({ model, api, disabled, onChange }: {
 
 function profileStatus(backend: Backend, repart: boolean) {
   if (repart) {
-    if (backend.environment_ready && backend.models_downloaded) return 'Files installed';
+    if (backend.ready) return 'Ready';
     if (backend.environment_ready) return 'Backend installed';
     if (backend.models_downloaded) return 'Weights downloaded';
     return 'Available to install';
