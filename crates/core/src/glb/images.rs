@@ -231,7 +231,7 @@ fn jpeg_sof_details(data: &[u8], max_pixels: u64) -> Result<(u32, u32, Vec<u8>),
     }
     validate_image_dimensions(width, height, max_pixels)?;
     let mut component_ids = Vec::with_capacity(component_count);
-    for component in data[6..].chunks_exact(3) {
+    for component in data[6..].as_chunks::<3>().0 {
         if component_ids.contains(&component[0]) {
             return Err(CoreError::InvalidInput(
                 "JPEG frame contains duplicate components.".into(),
@@ -332,7 +332,7 @@ pub(super) fn validate_jpeg(bytes: &[u8], max_pixels: u64) -> Result<(), CoreErr
                 ));
             }
             let mut selected_components = Vec::with_capacity(scan_components);
-            for component in segment_data[1..1 + scan_components * 2].chunks_exact(2) {
+            for component in segment_data[1..1 + scan_components * 2].as_chunks::<2>().0 {
                 if !components.contains(&component[0])
                     || selected_components.contains(&component[0])
                 {

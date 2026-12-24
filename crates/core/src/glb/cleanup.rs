@@ -93,7 +93,7 @@ pub(crate) fn cleanup_glb_with_options(
             let mut seen_faces = HashSet::with_capacity(indices.len() / 3);
             let mut cleaned = Vec::with_capacity(indices.len());
             let mut has_opposite_winding = false;
-            for face in indices.chunks_exact(3) {
+            for face in indices.as_chunks::<3>().0 {
                 let [a, b, c] = [face[0], face[1], face[2]];
                 if a == b || b == c || c == a {
                     repeated_removed += 1;
@@ -226,7 +226,7 @@ fn remove_resolvable_reversed_duplicates(
     oriented_faces: &HashSet<[u32; 3]>,
 ) -> u64 {
     let mut edge_faces = HashMap::<[u32; 2], [u8; 2]>::new();
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let face = [triangle[0], triangle[1], triangle[2]];
         if has_reversed_face(face, oriented_faces) {
             for (edge, _) in directed_triangle_edges(face) {
@@ -234,7 +234,7 @@ fn remove_resolvable_reversed_duplicates(
             }
         }
     }
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         for (edge, direction) in directed_triangle_edges([triangle[0], triangle[1], triangle[2]]) {
             if let Some(count) = edge_faces.get_mut(&edge) {
                 count[direction] = count[direction].saturating_add(1);

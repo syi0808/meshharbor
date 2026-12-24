@@ -5,7 +5,7 @@ This is the first image-generation integration profile for Apple Silicon. MeshHa
 ## Prerequisites
 
 - Apple Silicon macOS. This guide covers MLX only; the separate CUDA profile requires Linux x86_64 with NVIDIA.
-- Rust/Cargo 1.88+ and native build tools required to build MeshHarbor.
+- Rust/Cargo 1.89+ and native build tools required to build MeshHarbor.
 - `curl` for the official uv release download if uv is not already installed. The runtime setup installs pinned uv 0.13.8 into MeshHarbor application data and verifies its SHA-256 before using it. macOS and Linux also need the system `tar` utility; Windows uses PowerShell `Expand-Archive`.
 - Build the MeshHarbor executable from the repository with the MLX source tree present. The pinned source snapshot and adapter scripts are embedded into the executable and extracted under `<data-dir>/runtimes/pixal3d-mlx/source`; the original checkout is not needed when running that built binary.
 - Around 25 GB of free disk space for the seven Pixal3D checkpoints, gated DINOv3, NAF and the isolated environment. MoGe is skipped for the fixed-camera generation profile.

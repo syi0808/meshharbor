@@ -38,7 +38,7 @@ For changes to rendering, the Studio/API boundary, or packaging, see the [browse
 
 Include the MeshHarbor revision, OS, CPU, GPU/VRAM and system RAM, backend/settings, a shareable input or its provenance, cold and warm timings, peak RAM/VRAM if measured, and an observation about output quality. Distinguish a setup or preflight pass from a completed generation. Sanitize logs and screenshots before attaching them.
 
-The PR lint job uses Rust 1.93.1 and `cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings`. Use the same feature selection for the optional remesher tests. `--all-features` also links the native solver; use the manual **Experimental retopology worker** workflow or supply the [pinned sources and headers](docs/retopology-candidate.md#linked-development-build) locally.
+The PR lint job uses Rust 1.100.1 and `cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings`. Use the same feature selection for the optional remesher tests. `--all-features` also links the native solver; use the manual **Experimental retopology worker** workflow or supply the [pinned sources and headers](docs/retopology-candidate.md#linked-development-build) locally.
 
 ### Optional material round-trip check
 

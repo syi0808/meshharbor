@@ -19,7 +19,7 @@ The [MeshHarbor build and Studio smoke workflow](https://github.com/syi0808/mesh
 
 Use the GNU build on Linux with compatible glibc and libstdc++ (Ubuntu 22.04 is the build and test baseline). The musl build is for environments without those shared libraries, such as Alpine. CI checks that the musl ELF has no dynamic loader or shared library dependencies and runs it on the native Linux runner. The table lists CI environments, not minimum supported OS versions.
 
-CI uses Rust 1.88.0 and the committed Cargo lockfile. Node.js 24.22.3 runs the smoke script; only the Linux x64 GNU browser regression installs pnpm and Studio test dependencies. Windows jobs set `CFLAGS=/std:c11` for AWS-LC's MSVC C11 probe. The x64 job verifies the SHA-256 of the official NASM 3.02 archive before installing it; ARM64 uses the runner's Clang/Visual Studio toolchain instead.
+CI uses Rust 1.89.0 and the committed Cargo lockfile. Node.js 24.22.3 runs the smoke script; only the Linux x64 GNU browser regression installs pnpm and Studio test dependencies. Windows jobs set `CFLAGS=/std:c11` for AWS-LC's MSVC C11 probe. The x64 job verifies the SHA-256 of the official NASM 3.02 archive before installing it; ARM64 uses the runner's Clang/Visual Studio toolchain instead.
 
 ## Download a CI build
 

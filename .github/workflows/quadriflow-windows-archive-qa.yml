@@ -86,7 +86,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact Windows archive reconstruction failed' }
 
       - name: Install the pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759
+        uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
 
       - name: Prepare pinned NASM for the Rust test's AWS-LC build
         run: |

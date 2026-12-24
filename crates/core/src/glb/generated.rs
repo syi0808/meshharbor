@@ -133,7 +133,7 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
                 *max = (*max).max(unsigned(value) as usize);
             }
         } else if component == 5126 {
-            let mut values = values.iter().flat_map(|value| value.chunks_exact(4));
+            let mut values = values.iter().flat_map(|value| value.as_chunks::<4>().0);
             if values.any(|value| !glb::component(value, glb::FLOAT).is_finite()) {
                 return Err(invalid("floating-point attribute"));
             }

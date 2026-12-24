@@ -493,7 +493,9 @@ fn simplification_keeps_vertex_color_boundaries() {
     let binary = output.binary.as_ref().unwrap();
     let blended_area: f32 = read_primitive_indices(&output.document, binary, primitive)
         .unwrap()
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|face| [face[0], face[1], face[2]].map(|index| index as usize))
         .filter(|face| {
             let red = face.map(|index| is_red(index % side));

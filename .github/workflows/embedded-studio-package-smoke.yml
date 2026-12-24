@@ -93,7 +93,7 @@ jobs:
 
       - name: Install pinned Rust toolchain
         if: ${{ !endsWith(matrix.target, '-musl') }}
-        uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759
+        uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
         with:
           targets: ${{ matrix.target }}
 
@@ -118,14 +118,14 @@ jobs:
       - name: Build release CLI with the checked-in Studio bundle
         if: ${{ !endsWith(matrix.target, '-musl') }}
         shell: pwsh
-        run: cargo +1.88.0 build --locked --release --target $env:TARGET --package meshharbor --bin meshharbor
+        run: cargo +1.89.0 build --locked --release --target $env:TARGET --package meshharbor --bin meshharbor
 
       - name: Build and check the static Linux musl CLI
         if: endsWith(matrix.target, '-musl')
         shell: bash
         run: |
           docker build --tag meshharbor-musl-builder - <<'DOCKERFILE'
-          FROM rust:1.88.0-alpine3.22@sha256:9dfaae478ecd298b6b5a039e1f2cc4fc040fc818a2de9aa78fa714dea036574d
+          FROM rust:1.89.0-alpine3.22@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46
           RUN apk add --no-cache build-base cmake
           DOCKERFILE
           docker run --rm --user "$(id -u):$(id -g)" \
@@ -146,17 +146,17 @@ jobs:
       - name: Test data-directory lock behavior
         if: ${{ !endsWith(matrix.target, '-musl') }}
         shell: pwsh
-        run: cargo +1.88.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor data_dir_lock::tests
+        run: cargo +1.89.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor data_dir_lock::tests
 
       - name: Test Windows case-only CLI output aliases
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo +1.88.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor cli_output_paths_reject_windows_case_only_aliases
+        run: cargo +1.89.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor cli_output_paths_reject_windows_case_only_aliases
 
       - name: Test Windows background service helpers
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo +1.88.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor service::windows::tests
+        run: cargo +1.89.0 test --locked --release --target $env:TARGET --package meshharbor --bin meshharbor service::windows::tests
 
       - name: Smoke-test Windows task registration
         if: runner.os == 'Windows'
