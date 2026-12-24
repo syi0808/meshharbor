@@ -397,12 +397,13 @@ fn rebake_preserves_small_surfaces_and_reports_only_zero_area_triangles_removed(
     let position_accessor = result.document["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
         .as_u64()
         .unwrap() as usize;
-    let output_positions = super::decode_vec3(
-        &super::read_accessor(&result.document, &result.binary, position_accessor)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
+    let output_positions = result
+        .floats::<3>(
+            position_accessor,
+            "POSITION",
+            report.output_vertices as usize,
+        )
+        .unwrap();
     assert!(output_positions.iter().all(|position| {
         positions
             .chunks_exact(3)
@@ -608,14 +609,13 @@ fn atlas_rebakes_textures_and_preserves_non_uv_vertex_streams() {
     assert_eq!(glb.binary.len() as u64, used);
     let primitive = &glb.document["meshes"][0]["primitives"][0];
     let color_accessor = primitive["attributes"]["COLOR_0"].as_u64().unwrap() as usize;
-    let colors = super::read_accessor(&glb.document, &glb.binary, color_accessor).unwrap();
-    assert_eq!(colors.count, report.output_vertices as usize);
+    let colors = glb.accessor(color_accessor).unwrap().elements;
+    assert_eq!(colors.count(), report.output_vertices as usize);
     let expected = floats(&[
         1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     ]);
     let color_values: Vec<[u8; 16]> = colors
-        .bytes
-        .chunks_exact(16)
+        .iter()
         .map(|bytes| bytes.try_into().unwrap())
         .collect();
     let expected_values: Vec<[u8; 16]> = expected
@@ -639,8 +639,8 @@ fn atlas_rebakes_textures_and_preserves_non_uv_vertex_streams() {
     let new_base_view = glb.document["images"][new_base_image]["bufferView"]
         .as_u64()
         .unwrap() as usize;
-    let (start, length, _) = super::view_range(&glb.document, &glb.binary, new_base_view).unwrap();
-    assert!(glb.binary[start..start + length].starts_with(b"\x89PNG\r\n\x1a\n"));
+    let view = super::glb::view_range(&glb.document, new_base_view, glb.binary.len()).unwrap();
+    assert!(glb.binary[view].starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 
 #[test]
@@ -676,8 +676,7 @@ fn unwrapped_output_can_be_rebaked_and_keeps_unrelated_resources() {
     let document = &result.document;
     let bytes = |view: &Value| {
         let view = view.as_u64().unwrap() as usize;
-        let (start, length, _) = super::view_range(document, &result.binary, view).unwrap();
-        &result.binary[start..start + length]
+        &result.binary[super::glb::view_range(document, view, result.binary.len()).unwrap()]
     };
 
     assert_eq!(document["textures"].as_array().unwrap().len(), 3);
@@ -734,12 +733,11 @@ fn rebaked_accessors_are_aligned_and_position_is_bounded() {
     let (index, color) = accessor("COLOR_0");
     let view = &result.document["bufferViews"][color["bufferView"].as_u64().unwrap() as usize];
     assert_eq!(view["byteStride"], 4);
-    let stream = super::read_accessor(&result.document, &result.binary, index).unwrap();
-    assert_eq!(stream.count, report.output_vertices as usize);
+    let stream = result.accessor(index).unwrap().elements;
+    assert_eq!(stream.count(), report.output_vertices as usize);
     assert!(
         stream
-            .bytes
-            .chunks_exact(3)
+            .iter()
             .all(|color| colors.chunks_exact(3).any(|source| source == color))
     );
 }
@@ -748,7 +746,8 @@ fn rebaked_accessors_are_aligned_and_position_is_bounded() {
 fn projected_bake_does_not_depend_on_asset_units() {
     let bake = |scale: f32| {
         let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
-        let positions = super::decode_vec3(&glb.binary[..48])
+        let positions = glb
+            .floats::<3>(0, "POSITION", 4)
             .unwrap()
             .into_iter()
             .map(|position| position.map(|axis| axis * scale))
@@ -776,6 +775,15 @@ fn projected_bake_does_not_depend_on_asset_units() {
         let limit = reference.projection_distance_limit * scale;
         assert!((report.projection_distance_limit / limit - 1.0).abs() < 1e-3);
     }
+}
+
+#[test]
+fn attributes_cannot_refer_to_streams_the_bake_appends() {
+    let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
+    let next = glb.document["accessors"].as_array().unwrap().len();
+    glb.document["meshes"][0]["primitives"][0]["attributes"]["_DANGLING"] = json!(next);
+    let error = bake_glb(&glb.write().unwrap(), AtlasBakeOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
 }
 
 #[test]

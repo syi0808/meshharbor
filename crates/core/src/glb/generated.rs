@@ -3,10 +3,16 @@
 use std::borrow::Cow;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use meshharbor_atlas_baker::glb::{self, Elements, component_size, unsigned};
 use serde_json::Value;
 
 use super::{
-    AssetDescriptor, GlbFile, array, blender, component_size, describe_glb, validate_asset_size,
+    AssetDescriptor, GlbFile,
+    access::has_external_resources,
+    array, blender,
+    images::{validate_jpeg, validate_png},
+    inspect::describe_glb,
+    triangle_has_zero_area, validate_asset_size,
 };
 use crate::{CoreError, CoreResult};
 
@@ -74,43 +80,19 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    // Verify the last element before walking any accessor. Never allocate a
-    // vector based on an accessor's declared count.
-    fn elements(
-        &self,
-        start: usize,
-        count: usize,
-        width: usize,
-    ) -> CoreResult<impl Iterator<Item = &[u8]>> {
+    fn elements(&self, start: usize, count: usize, width: usize) -> CoreResult<Elements<'_>> {
         let stride = self.stride.unwrap_or(width);
-        let end = count
-            .checked_sub(1)
-            .and_then(|n| n.checked_mul(stride))
-            .and_then(|n| n.checked_add(width))
-            .and_then(|n| start.checked_add(n));
-        if stride < width || end.is_none_or(|end| end > self.data.len()) {
-            return Err(invalid("accessor range"));
-        }
-        Ok(self.data[start..]
-            .chunks(stride)
-            .take(count)
-            .map(move |row| &row[..width]))
+        Elements::new(self.data, start, count, stride, width)
+            .filter(|_| count != 0)
+            .ok_or_else(|| invalid("accessor range"))
     }
-}
-
-fn unsigned(bytes: &[u8]) -> usize {
-    let mut value = [0; 4];
-    value[..bytes.len()].copy_from_slice(bytes);
-    u32::from_le_bytes(value) as usize
 }
 
 fn index_size(value: &Value) -> CoreResult<usize> {
-    match value.as_u64() {
-        Some(5121) => Ok(1),
-        Some(5123) => Ok(2),
-        Some(5125) => Ok(4),
-        _ => Err(invalid("index component type")),
-    }
+    value
+        .as_u64()
+        .and_then(glb::index_size)
+        .ok_or_else(|| invalid("index component type"))
 }
 
 struct Accessor {
@@ -126,7 +108,7 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
     let component = a["componentType"]
         .as_u64()
         .ok_or_else(|| invalid("accessor component"))?;
-    let unit = component_size(component).map_err(|_| invalid("accessor component"))?;
+    let unit = component_size(component).ok_or_else(|| invalid("accessor component"))?;
     let width = match a["type"].as_str() {
         Some("SCALAR") => unit,
         Some("VEC2") => unit * 2,
@@ -147,17 +129,13 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
         }
         let values = view.elements(start, n, width)?;
         if let Some(max) = &mut max_index {
-            for value in values {
-                *max = (*max).max(unsigned(value));
+            for value in values.iter() {
+                *max = (*max).max(unsigned(value) as usize);
             }
         } else if component == 5126 {
-            for value in values {
-                if value
-                    .chunks_exact(4)
-                    .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite())
-                {
-                    return Err(invalid("floating-point attribute"));
-                }
+            let mut values = values.iter().flat_map(|value| value.chunks_exact(4));
+            if values.any(|value| !glb::component(value, glb::FLOAT).is_finite()) {
+                return Err(invalid("floating-point attribute"));
             }
         }
         Ok(())
@@ -173,7 +151,8 @@ fn accessor(a: &Value, views: &[View<'_>]) -> CoreResult<Accessor> {
         let view = lookup(views, &indices["bufferView"], "sparse index view")?;
         let unit = index_size(&indices["componentType"])?;
         let mut last = None;
-        for index in view.elements(offset(indices)?, n, unit)?.map(unsigned) {
+        for index in view.elements(offset(indices)?, n, unit)?.iter() {
+            let index = unsigned(index) as usize;
             if index >= count || last.is_some_and(|prev| prev >= index) {
                 return Err(invalid("sparse index"));
             }
@@ -198,8 +177,8 @@ fn check_texture(mime: &str, data: &[u8]) -> CoreResult<()> {
         .count();
     let data = &data[..data.len() - padding];
     match mime {
-        "image/png" => super::validate_png(data, MAX_TEXELS),
-        "image/jpeg" => super::validate_jpeg(data, MAX_TEXELS),
+        "image/png" => validate_png(data, MAX_TEXELS),
+        "image/jpeg" => validate_jpeg(data, MAX_TEXELS),
         // Preserve extension formats such as WebP, KTX2 and DDS.
         _ => Ok(()),
     }
@@ -286,39 +265,33 @@ fn has_surface(
     if position.get("sparse").is_some() || indices.is_some_and(|a| a.get("sparse").is_some()) {
         return Ok(true);
     }
-    let component = number(&position["componentType"])?;
-    let width = component_size(component as u64)?;
+    let component = number(&position["componentType"])? as u32;
+    let width = component_size(component.into()).ok_or_else(|| invalid("accessor component"))?;
     let view = lookup(views, &position["bufferView"], "POSITION view")?;
-    let start = offset(position)?;
-    let stride = view.stride.unwrap_or(width * 3);
-    let vertex = |index: usize| {
-        std::array::from_fn(|axis| {
-            let i = start + index * stride + axis * width;
-            let bytes = &view.data[i..i + width];
-            match component {
-                5126 => f32::from_le_bytes(bytes.try_into().unwrap()),
-                5120 => (bytes[0] as i8) as f32,
-                5122 => i16::from_le_bytes(bytes.try_into().unwrap()) as f32,
-                _ => unsigned(bytes) as f32,
-            }
+    let vertices = view.elements(offset(position)?, number(&position["count"])?, width * 3)?;
+    let vertex = |index: usize| -> CoreResult<[f32; 3]> {
+        let bytes = vertices.get(index).ok_or_else(|| invalid("vertex index"))?;
+        Ok(std::array::from_fn(|axis| {
+            glb::component(&bytes[axis * width..][..width], component)
+        }))
+    };
+    let indices = indices
+        .map(|a| {
+            let view = lookup(views, &a["bufferView"], "index view")?;
+            view.elements(offset(a)?, count, index_size(&a["componentType"])?)
         })
-    };
-    let elements = if let Some(a) = indices {
-        let width = index_size(&a["componentType"])?;
-        let view = lookup(views, &a["bufferView"], "index view")?;
-        Some(view.elements(offset(a)?, count, width)?.map(unsigned))
-    } else {
-        None
-    };
-    let mut stream = elements;
+        .transpose()?;
     for face in 0..count / 3 {
-        let [a, b, c] = std::array::from_fn(|axis| {
-            let index = stream
-                .as_mut()
-                .map_or(face * 3 + axis, |values| values.next().unwrap());
-            vertex(index)
-        });
-        if !super::triangle_has_zero_area(a, b, c) {
+        let corner = |axis| {
+            let corner = face * 3 + axis;
+            let Some(indices) = &indices else {
+                return vertex(corner);
+            };
+            let index = indices.get(corner).ok_or_else(|| invalid("vertex index"))?;
+            vertex(unsigned(index) as usize)
+        };
+        let (a, b, c) = (corner(0)?, corner(1)?, corner(2)?);
+        if !triangle_has_zero_area(a, b, c) {
             return Ok(true);
         }
     }
@@ -372,7 +345,7 @@ pub(crate) fn validate_generated_glb(bytes: &[u8]) -> CoreResult<AssetDescriptor
     if glb.document["asset"]["version"] != "2.0" || descriptor.metadata["triangles"] == 0 {
         return Err(invalid("triangle mesh"));
     }
-    if glb.has_external_resources() {
+    if has_external_resources(&glb.document) {
         return Err(CoreError::InvalidInput(
             "Generated GLB must embed all buffers and images; external resources cannot be saved."
                 .into(),
@@ -433,7 +406,7 @@ pub(crate) fn validate_generated_glb(bytes: &[u8]) -> CoreResult<AssetDescriptor
             let count = if let Some(id) = primitive.get("indices") {
                 let indices = lookup(&accessors, id, "indices")?;
                 let component = &lookup(raw, id, "indices")?["componentType"];
-                let reserved = unsigned(&[255; 4][..index_size(component)?]);
+                let reserved = unsigned(&[255; 4][..index_size(component)?]) as usize;
                 if indices
                     .max_index
                     .is_none_or(|i| i >= vertices || i == reserved)

@@ -16,7 +16,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{CoreError, CoreResult};
+use crate::{
+    CoreError, CoreResult,
+    topology::{EdgeUses, vertices_are_manifold},
+};
 
 pub const REMESH_PROTOCOL_VERSION: u32 = 1;
 pub(crate) const MAX_VERTICES: usize = 100_000;
@@ -218,7 +221,7 @@ pub fn remesh_triangles_in_worker(
         iterations: options.iterations,
         warnings: vec![
             "Experimental isotropic triangle remeshing; output remains triangles and is not field-aligned quad retopology.".into(),
-            "The worker processes geometry only. The GLB adapter must reject UVs, textures, skinning, morphs, and unsupported vertex attributes until high-to-low appearance transfer is implemented.".into(),
+            "The worker processes geometry only. UVs, textures, skinning, morphs, and other vertex attributes are not transferred.".into(),
         ],
     };
     Ok((response, report))
@@ -299,61 +302,29 @@ pub fn validate_remesh_request(request: &RemeshRequest) -> CoreResult<()> {
     }
 
     let bounds = geometry_bounds(&request.positions)?;
-    let inverse_diagonal = 1.0 / bounds.diagonal;
-    let mut total_area_in_normalized_units = 0.0f64;
-    let mut edge_faces = std::collections::HashMap::<(u32, u32), (u8, i8)>::new();
-    let mut unique_faces = std::collections::HashSet::<[u32; 3]>::new();
-    for triangle in request.indices.chunks_exact(3) {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
-        if a == b || b == c || c == a {
-            return Err(CoreError::InvalidInput(
-                "Remesh input contains a degenerate triangle.".into(),
-            ));
-        }
-        let mut face_key = [a, b, c];
-        face_key.sort_unstable();
-        if !unique_faces.insert(face_key) {
-            return Err(CoreError::InvalidInput(
-                "Remesh input contains duplicate triangles.".into(),
-            ));
-        }
-        let pa = request.positions[a as usize];
-        let pb = request.positions[b as usize];
-        let pc = request.positions[c as usize];
-        let edge_a = scale(sub(pb, pa), inverse_diagonal);
-        let edge_b = scale(sub(pc, pa), inverse_diagonal);
-        let cross_product = cross(edge_a, edge_b);
-        let double_area_squared = dot(cross_product, cross_product);
-        if double_area_squared <= 1.0e-16 {
-            return Err(CoreError::InvalidInput(
-                "Remesh input contains a zero-area or near-degenerate triangle.".into(),
-            ));
-        }
-        total_area_in_normalized_units += (double_area_squared as f64).sqrt() * 0.5;
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            let (count, winding) = edge_faces.entry(key).or_default();
-            *count = count.saturating_add(1);
-            *winding += if u < v { 1 } else { -1 };
-            if *count > 2 {
-                return Err(CoreError::OperationUnavailable(
-                    "The experimental remesher only accepts edge-manifold triangle meshes.".into(),
-                ));
+    let area = closed_surface_area(&request.positions, &request.indices, bounds.diagonal).map_err(
+        |fault| match fault {
+            SurfaceFault::DegenerateFace => {
+                CoreError::InvalidInput("Remesh input contains a degenerate triangle.".into())
             }
-        }
-    }
-    if edge_faces.values().any(|(count, _)| *count != 2) {
-        return Err(CoreError::OperationUnavailable(
-            "The experimental remesher only accepts closed, watertight triangle meshes.".into(),
-        ));
-    }
-    if edge_faces.values().any(|(_, winding)| *winding != 0) {
-        return Err(CoreError::OperationUnavailable(
-            "The experimental remesher requires consistently oriented triangle faces.".into(),
-        ));
-    }
-    let estimated_triangles = total_area_in_normalized_units
-        / (request.options.target_edge_ratio as f64).powi(2)
+            SurfaceFault::DuplicateFace => {
+                CoreError::InvalidInput("Remesh input contains duplicate triangles.".into())
+            }
+            SurfaceFault::ZeroArea => CoreError::InvalidInput(
+                "Remesh input contains a zero-area or near-degenerate triangle.".into(),
+            ),
+            SurfaceFault::NonManifoldEdge => CoreError::OperationUnavailable(
+                "The experimental remesher only accepts edge-manifold triangle meshes.".into(),
+            ),
+            SurfaceFault::Open => CoreError::OperationUnavailable(
+                "The experimental remesher only accepts closed, watertight triangle meshes.".into(),
+            ),
+            SurfaceFault::Orientation => CoreError::OperationUnavailable(
+                "The experimental remesher requires consistently oriented triangle faces.".into(),
+            ),
+        },
+    )?;
+    let estimated_triangles = area / (request.options.target_edge_ratio as f64).powi(2)
         * (4.0 / 3.0f64.sqrt())
         * OUTPUT_ESTIMATE_SAFETY_FACTOR;
     if !estimated_triangles.is_finite() || estimated_triangles > MAX_ESTIMATED_OUTPUT_TRIANGLES {
@@ -361,7 +332,7 @@ pub fn validate_remesh_request(request: &RemeshRequest) -> CoreResult<()> {
             "Requested edge size exceeds the worker's conservative output budget; use a coarser target.".into(),
         ));
     }
-    if !closed_vertex_links_are_manifold(&request.indices, request.positions.len()) {
+    if !vertices_are_manifold(request.indices.as_chunks::<3>().0, request.positions.len()) {
         return Err(CoreError::OperationUnavailable(
             "The experimental remesher only accepts vertex-manifold triangle meshes.".into(),
         ));
@@ -458,59 +429,29 @@ pub fn validate_remesh_response(
         }
     }
 
-    let mut edge_faces = std::collections::HashMap::<(u32, u32), (u8, i8)>::new();
-    let mut unique_faces = std::collections::HashSet::<[u32; 3]>::new();
-    let inverse_diagonal = 1.0 / bounds.diagonal;
-    for triangle in response.indices.chunks_exact(3) {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
-        if a == b || b == c || c == a {
-            return Err(CoreError::OperationUnavailable(
-                "Remesh worker returned a degenerate triangle.".into(),
-            ));
-        }
-        let mut face_key = [a, b, c];
-        face_key.sort_unstable();
-        if !unique_faces.insert(face_key) {
-            return Err(CoreError::OperationUnavailable(
-                "Remesh worker returned duplicate triangles.".into(),
-            ));
-        }
-        let pa = response.positions[a as usize];
-        let pb = response.positions[b as usize];
-        let pc = response.positions[c as usize];
-        let edge_a = scale(sub(pb, pa), inverse_diagonal);
-        let edge_b = scale(sub(pc, pa), inverse_diagonal);
-        let cross_product = cross(edge_a, edge_b);
-        if !dot(cross_product, cross_product).is_finite()
-            || dot(cross_product, cross_product) <= 1.0e-16
-        {
-            return Err(CoreError::OperationUnavailable(
-                "Remesh worker returned a zero-area or near-degenerate triangle.".into(),
-            ));
-        }
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            let (count, winding) = edge_faces.entry(key).or_default();
-            *count = count.saturating_add(1);
-            *winding += if u < v { 1 } else { -1 };
-            if *count > 2 {
-                return Err(CoreError::OperationUnavailable(
-                    "Remesh worker returned a non-manifold edge.".into(),
-                ));
-            }
-        }
-    }
-    if edge_faces.values().any(|(count, _)| *count != 2) {
-        return Err(CoreError::OperationUnavailable(
-            "Remesh worker returned an open or non-watertight mesh.".into(),
-        ));
-    }
-    if edge_faces.values().any(|(_, winding)| *winding != 0) {
-        return Err(CoreError::OperationUnavailable(
-            "Remesh worker returned inconsistently oriented faces.".into(),
-        ));
-    }
-    if !closed_vertex_links_are_manifold(&response.indices, response.positions.len()) {
+    closed_surface_area(&response.positions, &response.indices, bounds.diagonal).map_err(
+        |fault| {
+            CoreError::OperationUnavailable(
+                match fault {
+                    SurfaceFault::DegenerateFace => "Remesh worker returned a degenerate triangle.",
+                    SurfaceFault::DuplicateFace => "Remesh worker returned duplicate triangles.",
+                    SurfaceFault::ZeroArea => {
+                        "Remesh worker returned a zero-area or near-degenerate triangle."
+                    }
+                    SurfaceFault::NonManifoldEdge => "Remesh worker returned a non-manifold edge.",
+                    SurfaceFault::Open => "Remesh worker returned an open or non-watertight mesh.",
+                    SurfaceFault::Orientation => {
+                        "Remesh worker returned inconsistently oriented faces."
+                    }
+                }
+                .into(),
+            )
+        },
+    )?;
+    if !vertices_are_manifold(
+        response.indices.as_chunks::<3>().0,
+        response.positions.len(),
+    ) {
         return Err(CoreError::OperationUnavailable(
             "Remesh worker returned a vertex-non-manifold mesh.".into(),
         ));
@@ -518,64 +459,56 @@ pub fn validate_remesh_response(
     Ok(())
 }
 
-fn closed_vertex_links_are_manifold(indices: &[u32], vertex_count: usize) -> bool {
-    let mut links = vec![Vec::<(u32, u32)>::new(); vertex_count];
-    for triangle in indices.chunks_exact(3) {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
-        links[a as usize].extend([(b, c), (c, b)]);
-        links[b as usize].extend([(c, a), (a, c)]);
-        links[c as usize].extend([(a, b), (b, a)]);
-    }
+enum SurfaceFault {
+    DegenerateFace,
+    DuplicateFace,
+    ZeroArea,
+    NonManifoldEdge,
+    Open,
+    Orientation,
+}
 
-    for link in &mut links {
-        if link.len() < 6 || !link.len().is_multiple_of(2) {
-            return false;
+/// Check that triangles form a closed, consistently oriented surface, and
+/// return its area in units of the squared diagonal.
+fn closed_surface_area(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    diagonal: f32,
+) -> Result<f64, SurfaceFault> {
+    let inverse_diagonal = 1.0 / diagonal;
+    let mut area = 0.0f64;
+    let mut edges = EdgeUses::default();
+    let mut unique_faces = std::collections::HashSet::<[u32; 3]>::new();
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = *triangle;
+        if a == b || b == c || c == a {
+            return Err(SurfaceFault::DegenerateFace);
         }
-        link.sort_unstable();
-
-        let mut unique_neighbors = 0;
-        let mut position = 0;
-        while position < link.len() {
-            let neighbor = link[position].0;
-            let start = position;
-            while position < link.len() && link[position].0 == neighbor {
-                position += 1;
-            }
-            if position - start != 2 {
-                return false;
-            }
-            unique_neighbors += 1;
+        let mut face_key = [a, b, c];
+        face_key.sort_unstable();
+        if !unique_faces.insert(face_key) {
+            return Err(SurfaceFault::DuplicateFace);
         }
-
-        let start = link[0].0;
-        let mut previous = u32::MAX;
-        let mut current = start;
-        let mut visited = 0;
-        loop {
-            if visited >= unique_neighbors {
-                return false;
-            }
-            let offset = link.partition_point(|(neighbor, _)| *neighbor < current);
-            if offset + 1 >= link.len() || link[offset].0 != current {
-                return false;
-            }
-            let next = if link[offset].1 != previous {
-                link[offset].1
-            } else {
-                link[offset + 1].1
-            };
-            previous = current;
-            current = next;
-            visited += 1;
-            if current == start {
-                break;
-            }
+        let [pa, pb, pc] = triangle.map(|index| positions[index as usize]);
+        let edge_a = scale(sub(pb, pa), inverse_diagonal);
+        let edge_b = scale(sub(pc, pa), inverse_diagonal);
+        let cross_product = cross(edge_a, edge_b);
+        let double_area_squared = dot(cross_product, cross_product);
+        if !double_area_squared.is_finite() || double_area_squared <= 1.0e-16 {
+            return Err(SurfaceFault::ZeroArea);
         }
-        if visited != unique_neighbors {
-            return false;
+        area += (double_area_squared as f64).sqrt() * 0.5;
+        if !edges.add_face(triangle) {
+            return Err(SurfaceFault::NonManifoldEdge);
         }
     }
-    true
+    if !edges.is_closed() {
+        return Err(SurfaceFault::Open);
+    }
+    if !edges.is_oriented() {
+        return Err(SurfaceFault::Orientation);
+    }
+    Ok(area)
 }
 
 fn geometry_bounds(positions: &[[f32; 3]]) -> CoreResult<Bounds> {

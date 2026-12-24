@@ -29,6 +29,7 @@ mod quadriflow_manifest;
 mod retopology;
 mod runtime;
 mod store;
+mod topology;
 mod uv_bootstrap;
 mod voxel_remesh;
 
@@ -45,7 +46,7 @@ pub use glb::{
     AssetDescriptor, CompressionReport, MAX_ASSET_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS,
     MeshCleanupReport, RenderOptimizationReport, SimplificationReport, cleanup_glb,
     compress_mesh_glb, export_embedded_gltf, inspect_asset, optimize_render_glb,
-    prepare_blender_glb, retopology_glb, simplify_glb,
+    prepare_blender_glb, simplify_glb,
 };
 pub use huggingface_access::{HuggingFaceAccess, HuggingFaceConnection};
 pub use huggingface_browser::HuggingFaceBrowserTool;
