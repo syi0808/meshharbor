@@ -1158,9 +1158,8 @@ impl Store {
         Ok(jobs)
     }
 
-    pub fn read_artifact(&self, artifact_id: &str) -> CoreResult<ArtifactContent> {
-        let conn = lock(&self.connection);
-        let record = conn
+    pub fn get_artifact(&self, artifact_id: &str) -> CoreResult<Artifact> {
+        lock(&self.connection)
             .query_row(
                 "SELECT id,kind,sha256,byte_size,mime_type FROM artifacts WHERE id=?1",
                 [artifact_id],
@@ -1175,15 +1174,18 @@ impl Store {
                 },
             )
             .optional()?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("Artifact '{artifact_id}' was not found."))
-            })?;
-        drop(conn);
-        let bytes = read_verified_artifact(&self.stored_path(&record.sha256)?, &record)?;
-        Ok(ArtifactContent {
-            artifact: record,
-            bytes,
-        })
+            .ok_or_else(|| CoreError::NotFound(format!("Artifact '{artifact_id}' was not found.")))
+    }
+
+    pub fn read_artifact(&self, artifact_id: &str) -> CoreResult<ArtifactContent> {
+        let artifact = self.get_artifact(artifact_id)?;
+        let bytes = self.read_artifact_bytes(&artifact)?;
+        Ok(ArtifactContent { artifact, bytes })
+    }
+
+    /// Read a recorded file and check its size and SHA-256.
+    pub fn read_artifact_bytes(&self, artifact: &Artifact) -> CoreResult<Vec<u8>> {
+        read_verified_artifact(&self.stored_path(&artifact.sha256)?, artifact)
     }
 
     pub fn artifact_path(&self, artifact_id: &str) -> CoreResult<PathBuf> {

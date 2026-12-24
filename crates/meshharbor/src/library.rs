@@ -4,7 +4,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use clap::Subcommand;
@@ -228,33 +228,120 @@ pub(super) async fn api_get_asset(
 pub(super) async fn api_read_artifact(
     State(state): State<AppState>,
     Path(artifact_id): Path<String>,
+    request: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let content = blocking(move || state.core.store().read_artifact(&artifact_id)).await?;
+    let (artifact, bytes) = blocking(move || {
+        let store = state.core.store();
+        let artifact = store.get_artifact(&artifact_id)?;
+        // The hash names the content, so a client that already has it needs
+        // neither a disk read nor a transfer.
+        let bytes = if already_held(&request, &artifact.sha256) {
+            None
+        } else {
+            Some(store.read_artifact_bytes(&artifact)?)
+        };
+        Ok((artifact, bytes))
+    })
+    .await?;
     let mut headers = HeaderMap::new();
     headers.insert(
+        header::ETAG,
+        format!("\"{}\"", artifact.sha256)
+            .parse()
+            .expect("a hex digest is a valid header value"),
+    );
+    // Let a browser keep a private copy, but have every use pass the access
+    // checks and confirm that the artifact still exists.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    let Some(bytes) = bytes else {
+        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
+    };
+    headers.insert(
         header::CONTENT_TYPE,
-        content
-            .artifact
+        artifact
             .mime_type
             .parse()
-            .unwrap_or(header::HeaderValue::from_static("application/octet-stream")),
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    headers.insert(
-        header::CONTENT_LENGTH,
-        content
-            .bytes
-            .len()
-            .to_string()
-            .parse()
-            .unwrap_or(header::HeaderValue::from_static("0")),
-    );
-    Ok((headers, content.bytes).into_response())
+    Ok((headers, bytes).into_response())
+}
+
+fn already_held(request: &HeaderMap, sha256: &str) -> bool {
+    request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|tag| tag.trim().trim_start_matches("W/"))
+        .any(|tag| tag == "*" || tag.trim_matches('"') == sha256)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
     use serde_json::json;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn artifact_downloads_are_revalidated_by_hash_without_reading_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let core = meshharbor_core::OperationCore::open(root.path()).unwrap();
+        let bytes = crate::tests::minimal_triangle_glb();
+        let asset = core.import_asset("model.glb", &bytes).unwrap();
+        let artifact = &asset.artifacts[0];
+        let file = core.store().artifact_path(&artifact.id).unwrap();
+        let app = crate::server::api_router(
+            AppState {
+                core,
+                scheduler: std::sync::Arc::default(),
+            },
+            "token".into(),
+        );
+        let get = |known: Option<String>, token: &str| {
+            let mut request = Request::get(format!("/api/v1/artifacts/{}", artifact.id))
+                .header(header::HOST, "localhost:7432")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(known) = known {
+                request = request.header(header::IF_NONE_MATCH, known);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+
+        let first = get(None, "token").await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()[header::CONTENT_TYPE], "model/gltf-binary");
+        assert_eq!(first.headers()[header::CACHE_CONTROL], "private, no-cache");
+        let tag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_eq!(tag, format!("\"{}\"", artifact.sha256));
+        assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), bytes);
+        let stale = get(Some("\"other\"".into()), "token").await.unwrap();
+        assert_eq!(stale.status(), StatusCode::OK);
+
+        std::fs::remove_file(file).unwrap();
+        for known in [tag.clone(), format!("W/{tag}"), format!("\"other\", {tag}")] {
+            let held = get(Some(known), "token").await.unwrap();
+            assert_eq!(held.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(held.headers()[header::ETAG], tag);
+            assert!(
+                held.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty()
+            );
+        }
+        let missing = get(None, "token").await.unwrap();
+        assert_eq!(missing.status(), StatusCode::CONFLICT);
+        let denied = get(Some(tag), "wrong").await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
 
     #[test]
     fn restores_history_and_verified_artifacts_but_never_keys_or_existing_directories() {
