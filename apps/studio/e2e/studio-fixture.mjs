@@ -1,4 +1,4 @@
-import { test as base } from '@playwright/test';
+import { expect, test as base } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { withEmbeddedStudio } from '../../../scripts/embedded-studio-test-server.mjs';
 
@@ -7,4 +7,13 @@ const binary = process.env.MESHHARBOR_BINARY ?? fileURLToPath(new URL(`../../../
 
 export const test = base.extend({
   studioOrigin: async ({}, use) => withEmbeddedStudio(binary, use),
+  // Studio must work within the policy the engine sends with its page.
+  context: async ({ context }, use) => {
+    const violations = [];
+    context.on('console', message => {
+      if (message.text().includes('Content Security Policy')) violations.push(message.text());
+    });
+    await use(context);
+    expect(violations).toEqual([]);
+  },
 });
