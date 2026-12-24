@@ -2,7 +2,6 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
     time::Instant,
 };
 
@@ -11,8 +10,12 @@ use serde_json::{Value, json};
 
 use crate::{
     CoreError, CoreResult, GenerationInputMode, GenerationOptions,
-    generation::run_generation_command_with_input, generation_catalog::generation_profile,
-    job_execution::JobExecution, lato2, model_storage::model_path,
+    command_env::{inherited, isolated_command, path_with},
+    generation::run_generation_command_with_input,
+    generation_catalog::generation_profile,
+    job_execution::JobExecution,
+    lato2,
+    model_storage::model_path,
 };
 
 pub(crate) const TRELLIS_TEXT_CUDA_ID: &str = "trellis-text-cuda";
@@ -465,15 +468,10 @@ impl ExternalProfile {
         let home = root.join("home");
         fs::create_dir_all(&home)?;
         let bin = root.join(".venv/bin");
-        let paths = std::env::var_os("PATH").unwrap_or_default();
-        let path =
-            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&paths)))
-                .map_err(|error| CoreError::OperationUnavailable(error.to_string()))?;
-        let mut command = Command::new(bin.join("python"));
+        let mut command = isolated_command(bin.join("python"));
         command
             .current_dir(&work)
-            .env_clear()
-            .env("PATH", path)
+            .env("PATH", path_with([bin]))
             .env("HOME", &home)
             .env("HF_HOME", home.join("huggingface"))
             .env("HF_HUB_OFFLINE", "1")
@@ -495,11 +493,7 @@ impl ExternalProfile {
         }
         command.arg(options.target_faces.to_string());
         if self.id.ends_with("-cuda") {
-            for key in ["CUDA_HOME", "CUDA_VISIBLE_DEVICES"] {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
-                }
-            }
+            command.envs(inherited(&["CUDA_HOME", "CUDA_VISIBLE_DEVICES"]));
         }
         let started = Instant::now();
         let status = run_generation_command_with_input(&mut command, execution, stdin)?;

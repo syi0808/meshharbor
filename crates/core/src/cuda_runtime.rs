@@ -6,6 +6,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -16,21 +17,20 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult, HuggingFaceAccess, HuggingFaceConnection,
-    generation::RuntimeReadiness,
+    command_env::{isolated_command, network_variables, path_with},
+    generation::{MAX_GENERATED_GLB_BYTES, RuntimeReadiness},
     generation_tuning,
     huggingface_access::{DINO_REVISION, check_connection, check_model_access, require_access},
     huggingface_browser::access_python,
     huggingface_download::{
-        self, DINO_REPO, PIXAL_CHECKPOINTS, PIXAL_MULTIVIEW_REVISION, PIXAL_REPOSITORY,
-        PIXAL_REVISION,
+        self, DINO_REPO, DINO_REPOSITORY, PIXAL_CHECKPOINTS, PIXAL_MULTIVIEW_REVISION,
+        PIXAL_REPOSITORY, PIXAL_REVISION,
     },
     job_execution::JobExecution,
     model_environment::ModelEnvironment,
     runtime::RuntimeSetupReport,
 };
 
-const DINO_REPOSITORY: &str = "models--facebook--dinov3-vitl16-pretrain-lvd1689m";
-const MAX_GENERATED_GLB_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CUDA_PREFLIGHT_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone)]
@@ -281,14 +281,14 @@ impl Pixal3dCudaRuntimeManager {
         eprintln!(
             "Hugging Face will prompt for the token in this terminal. It is saved only in MeshHarbor's isolated cache."
         );
-        let mut command = Command::new(executable);
+        let mut command = isolated_command(executable);
         command
             .args(["auth", "login"])
-            .env_clear()
             .env("HOME", self.home_path())
             .env("HF_HOME", self.hf_home())
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
-            .env("PATH", managed_path(&self.runtime_root));
+            .env("PATH", managed_path(&self.runtime_root))
+            .envs(network_variables());
         JobExecution::default().visible(
             command,
             "Hugging Face login failed; MeshHarbor did not receive the token",
@@ -383,6 +383,7 @@ impl Pixal3dCudaRuntimeManager {
         )?;
         let mut naf = self.python_command(python);
         naf.current_dir(&self.upstream_root)
+            .envs(network_variables())
             .args([
                 "-c",
                 "from pixalcuda.weights import ModelStore; ModelStore().naf()",
@@ -700,20 +701,14 @@ impl Pixal3dCudaRuntimeManager {
     }
 
     fn python_command(&self, python: &Path) -> Command {
-        let mut command = Command::new(python);
+        let mut command = isolated_command(python);
         command
-            .env_clear()
             .env("HOME", self.home_path())
             .env("HF_HOME", self.hf_home())
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
             .env("PYTHONNOUSERSITE", "1")
             .env("VIRTUAL_ENV", self.runtime_root.join(".venv"))
             .env("PATH", managed_path(&self.runtime_root));
-        for temporary_key in ["TMPDIR", "TEMP", "TMP"] {
-            if let Some(value) = env::var_os(temporary_key) {
-                command.env(temporary_key, value);
-            }
-        }
         command
     }
 
@@ -747,9 +742,8 @@ impl Pixal3dCudaRuntimeManager {
     }
 
     fn uv_command(&self, uv: &Path) -> Command {
-        let mut command = Command::new(uv);
+        let mut command = isolated_command(uv);
         command
-            .env_clear()
             .env("HOME", self.home_path())
             .env("PATH", managed_path(&self.runtime_root))
             .env("UV_PYTHON_INSTALL_DIR", self.runtime_root.join("python"))
@@ -758,7 +752,8 @@ impl Pixal3dCudaRuntimeManager {
             .env("UV_NO_CONFIG", "1")
             .env("UV_NO_PROGRESS", "0")
             .env("UV_PYTHON_DOWNLOADS", "never")
-            .env("UV_DEFAULT_INDEX", "https://pypi.org/simple");
+            .env("UV_DEFAULT_INDEX", "https://pypi.org/simple")
+            .envs(network_variables());
         command
     }
 }
@@ -816,15 +811,8 @@ fn is_supported_target(os: &str, arch: &str) -> bool {
     os == "linux" && arch == "x86_64"
 }
 
-fn managed_path(runtime_root: &Path) -> String {
-    let mut paths = vec![runtime_root.join(".venv/bin"), runtime_root.join("python")];
-    if let Some(path) = env::var_os("PATH") {
-        paths.extend(env::split_paths(&path));
-    }
-    env::join_paths(paths)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+fn managed_path(runtime_root: &Path) -> OsString {
+    path_with([".venv/bin", "python"].map(|bin| runtime_root.join(bin)))
 }
 
 #[cfg(test)]

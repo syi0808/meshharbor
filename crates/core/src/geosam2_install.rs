@@ -2,7 +2,6 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use serde_json::{Value, json};
@@ -10,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult, Pixal3dCudaRuntimeManager,
+    command_env::{isolated_command, network_variables},
     external_installer::Installer,
     huggingface_download::{link_snapshot_files, shared_hub_cache},
     job_execution::JobExecution,
@@ -285,14 +285,14 @@ fn install_weights(
         execution.note("Linked the SHA-256-verified GeoSAM2 checkpoint from the shared cache.")?;
     } else {
         execution.stage("download_models")?;
-        let mut download = Command::new(environment.hf_cli());
+        let mut download = isolated_command(environment.hf_cli());
         download
-            .env_clear()
             .env("HOME", &staged.0)
             .env("HF_HOME", &staged.0)
             .env("HF_TOKEN_PATH", token)
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
             .env("HF_HUB_DISABLE_UPDATE_CHECK", "1")
+            .envs(network_variables())
             .args([
                 "download",
                 WEIGHTS_REPO,

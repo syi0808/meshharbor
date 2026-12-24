@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     QuadriFlowArchiveFormat, QuadriFlowManifestError, QuadriFlowPlatform,
     QuadriFlowReleaseArtifact, QuadriFlowReleaseManifest, bundled_quadriflow_release_manifest,
+    command_env::{isolated_command, network_variables},
     validate_quadriflow_release_manifest,
 };
 
@@ -462,9 +463,9 @@ fn download_archive(
     })?;
     let size = expected_size.to_string();
     let write_out = "\n__MESHHARBOR_META__%{size_download}\n%{url_effective}\n";
-    let mut command = Command::new(curl);
+    let mut command = isolated_command(curl);
     command
-        .env_clear()
+        .envs(network_variables())
         .args([
             "--disable",
             "--fail",

@@ -6,6 +6,7 @@
 
 use std::{
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoreError, CoreResult, HuggingFaceAccess, HuggingFaceConnection,
+    command_env::{isolated_command, network_variables, path_with},
     huggingface_access::{DINO_REVISION, check_connection, check_model_access, require_access},
     huggingface_browser::access_python,
     huggingface_download::{self, DINO_REPO, NAF_SHA256},
@@ -326,6 +328,7 @@ impl Pixal3dRuntimeManager {
         verify
             .current_dir(&self.source_root)
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
+            .envs(network_variables())
             .arg(scripts.join("download_models.py"))
             .arg("--source-root")
             .arg(&self.source_root)
@@ -460,9 +463,8 @@ impl Pixal3dRuntimeManager {
         )?;
 
         execution.stage("convert_checkpoint")?;
-        let mut convert = Command::new(converter_python);
+        let mut convert = isolated_command(converter_python);
         convert
-            .env_clear()
             .env("HOME", home)
             .env("PATH", managed_path(&converter_root))
             .env("PYTHONNOUSERSITE", "1")
@@ -512,9 +514,8 @@ impl Pixal3dRuntimeManager {
     }
 
     fn uv_command(&self, uv: &Path, home: &Path, cache: &Path) -> Command {
-        let mut command = Command::new(uv);
+        let mut command = isolated_command(uv);
         command
-            .env_clear()
             .env("HOME", home)
             .env("PATH", managed_path(&self.runtime_root))
             .env("UV_PYTHON_INSTALL_DIR", self.runtime_root.join("python"))
@@ -523,24 +524,19 @@ impl Pixal3dRuntimeManager {
             .env("UV_NO_CONFIG", "1")
             .env("UV_NO_PROGRESS", "0")
             .env("UV_PYTHON_DOWNLOADS", "never")
-            .env("UV_DEFAULT_INDEX", "https://pypi.org/simple");
+            .env("UV_DEFAULT_INDEX", "https://pypi.org/simple")
+            .envs(network_variables());
         command
     }
 
     fn python_command(&self, python: &Path) -> Command {
         let home = self.home_path();
-        let mut command = Command::new(python);
+        let mut command = isolated_command(python);
         command
-            .env_clear()
             .env("HOME", &home)
             .env("HF_HOME", home.join(".cache/huggingface"))
             .env("PATH", managed_path(&self.runtime_root))
             .env("PYTHONNOUSERSITE", "1");
-        for temporary_key in ["TMPDIR", "TEMP", "TMP"] {
-            if let Some(value) = env::var_os(temporary_key) {
-                command.env(temporary_key, value);
-            }
-        }
         command
     }
 }
@@ -571,30 +567,20 @@ pub(crate) fn materialize_embedded_source(
 }
 
 fn huggingface_login_command(executable: &Path, runtime_root: &Path, home: &Path) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = isolated_command(executable);
     command
         .args(["auth", "login"])
-        .env_clear()
         .env("HOME", home)
         .env("HF_HOME", home.join(".cache/huggingface"))
         .env("PATH", managed_path(runtime_root))
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .env("PYTHONNOUSERSITE", "1");
+        .env("PYTHONNOUSERSITE", "1")
+        .envs(network_variables());
     command
 }
 
-fn managed_path(runtime_root: &Path) -> String {
-    let mut paths = vec![
-        runtime_root.join(".venv/bin"),
-        runtime_root.join(".venv/Scripts"),
-    ];
-    if let Some(system_path) = env::var_os("PATH") {
-        paths.extend(env::split_paths(&system_path));
-    }
-    env::join_paths(paths)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+fn managed_path(runtime_root: &Path) -> OsString {
+    path_with([".venv/bin", ".venv/Scripts"].map(|bin| runtime_root.join(bin)))
 }
 
 pub(crate) fn prepare_managed_venv(
@@ -1061,6 +1047,54 @@ fi
             fs::read_to_string(data_root.join("owner-sentinel")).unwrap(),
             "preserve me"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pixal3d_downloads_use_the_configured_proxy_but_python_workers_do_not() {
+        use crate::command_env::tests::{PROXY, assert_offline, assert_online, behind_a_proxy};
+        if !behind_a_proxy(
+            "runtime::tests::pixal3d_downloads_use_the_configured_proxy_but_python_workers_do_not",
+        ) {
+            return;
+        }
+        let root = env::temp_dir().join(format!("meshharbor-mlx-proxy-{}", Uuid::new_v4()));
+        let manager = Pixal3dRuntimeManager {
+            data_root: root.clone(),
+            source_root: root.join("source/upstream"),
+            runtime_root: root.clone(),
+        };
+        let tool = Path::new("/tool");
+        assert_online(&manager.uv_command(tool, &root, &root));
+        assert_online(&huggingface_login_command(tool, &root, &root));
+        assert_offline(&manager.python_command(tool));
+
+        // The access check and the Hugging Face CLI add the settings themselves.
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let access = root.join("access");
+        write_test_script(
+            &access,
+            &format!("#!/bin/sh\n[ \"$HTTPS_PROXY\" = {PROXY} ] && echo verified\n"),
+        );
+        assert_eq!(
+            check_model_access(manager.python_command(&access)).unwrap(),
+            HuggingFaceAccess::Verified
+        );
+        write_test_script(
+            &root.join(".venv/bin/hf"),
+            &format!("#!/bin/sh\n[ \"$HTTPS_PROXY\" = {PROXY} ] && [ -z \"$HF_TOKEN\" ]\n"),
+        );
+        huggingface_download::download_snapshot(
+            &root,
+            &root.join("home"),
+            None,
+            (DINO_REPO, DINO_REVISION),
+            vec!["config.json".into()],
+            "1",
+            JobExecution::default(),
+        )
+        .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

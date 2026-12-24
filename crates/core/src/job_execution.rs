@@ -1,6 +1,7 @@
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -8,15 +9,33 @@ use std::{
 use crate::{CoreError, CoreResult, JobState, Store};
 
 const LOG_TAIL_BYTES: usize = 16 * 1024;
+const LOG_SAVE_INTERVAL: Duration = Duration::from_millis(250);
+/// Chunks a command may write ahead of the log before it has to wait.
+const PIPE_BACKLOG: usize = 16;
+const SHORTEST_POLL: Duration = Duration::from_millis(10);
+const LONGEST_POLL: Duration = Duration::from_millis(100);
+/// How long processes a finished command left behind may keep its output open.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for the last output of a process group that was killed.
+const KILLED_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JobExecution<'a>(Option<(&'a Store, &'a str)>, Option<Duration>);
 
 #[derive(Clone, Copy)]
-pub(crate) struct CommandTrace<'a> {
+struct CommandTrace<'a> {
     store: &'a Store,
     id: i64,
 }
+
+/// How a supervised command ended, with the captured end of its standard output.
+pub(crate) struct CommandOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+}
+
+/// Receives captured standard output while the command runs.
+pub(crate) type OutputObserver<'o> = &'o mut dyn FnMut(&[u8]) -> CoreResult<()>;
 
 pub(crate) struct AssetJob<'a> {
     pub id: &'a str,
@@ -70,7 +89,7 @@ impl<'a> JobExecution<'a> {
         Ok(())
     }
 
-    pub(crate) fn trace_command(self, command: &Command) -> CoreResult<Option<CommandTrace<'a>>> {
+    fn trace_command(self, command: &Command) -> CoreResult<Option<CommandTrace<'a>>> {
         self.0
             .map(|(store, job_id)| {
                 let argv = std::iter::once(command.get_program())
@@ -87,15 +106,10 @@ impl<'a> JobExecution<'a> {
     }
 
     pub(crate) fn status(self, command: &mut Command) -> CoreResult<ExitStatus> {
-        if self.is_tracked() {
-            self.run_captured(command).map(|(status, _)| status)
-        } else if self.1.is_some() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
-            self.wait_for_child(&mut command.stdin(Stdio::null()).spawn()?)
+        if self.is_tracked() || self.1.is_some() {
+            command.stdin(Stdio::null());
+            finished(self.run(command, self.is_tracked(), None, &mut |_| Ok(()))?)
+                .map(|output| output.status)
         } else {
             Ok(command.status()?)
         }
@@ -117,7 +131,9 @@ impl<'a> JobExecution<'a> {
 
     pub(crate) fn capture(self, command: &mut Command, failure_prefix: &str) -> CoreResult<String> {
         let output = if self.is_tracked() || self.1.is_some() {
-            let (status, stdout) = self.run_captured(command)?;
+            command.stdin(Stdio::null());
+            let CommandOutput { status, stdout, .. } =
+                finished(self.run(command, true, None, &mut |_| Ok(()))?)?;
             if !status.success() {
                 return Err(CoreError::OperationUnavailable(format!(
                     "{failure_prefix} ({status}).{}",
@@ -144,60 +160,108 @@ impl<'a> JobExecution<'a> {
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
     }
 
-    fn run_captured(self, command: &mut Command) -> CoreResult<(ExitStatus, Vec<u8>)> {
+    /// Run a command as the leader of its own process group until it ends, the
+    /// job is cancelled, or the time limit passes (`None`). With `capture`, its
+    /// output goes to `observe`, the job log and the result; without it, the
+    /// command keeps the output streams it was given. `input` is written to
+    /// standard input before any output is read, so it must fit in a pipe.
+    pub(crate) fn run(
+        self,
+        command: &mut Command,
+        capture: bool,
+        input: Option<&[u8]>,
+        observe: OutputObserver<'_>,
+    ) -> CoreResult<Option<CommandOutput>> {
         self.checkpoint()?;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        if capture {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
         let trace = self.trace_command(command)?;
         let result = (|| {
-            let mut child = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
-            thread::scope(|scope| {
-                let stdout =
-                    scope.spawn(|| CommandTrace::drain_optional(trace, stdout, false, |_| {}));
-                let stderr =
-                    scope.spawn(|| CommandTrace::drain_optional(trace, stderr, true, |_| {}));
-                let status = self.wait_for_child(&mut child);
-                let output = stdout.join().expect("stdout reader");
-                stderr.join().expect("stderr reader")?;
-                Ok((status?, output?))
-            })
+            let mut child = command.spawn()?;
+            if let Some(input) = input {
+                let written = child.stdin.take().expect("piped stdin").write_all(input);
+                if let Err(error) = written {
+                    stop_child(&mut child)?;
+                    return Err(error.into());
+                }
+            }
+            self.supervise(&mut child, trace, observe)
         })();
         if let Some(trace) = trace {
-            trace.finish(&result.as_ref().map(|(status, _)| *status));
+            trace.finish(match &result {
+                Ok(Some(output)) => output.status.to_string(),
+                Ok(None) => timed_out().to_string(),
+                Err(CoreError::Cancelled) => "Cancelled".into(),
+                Err(error) => redact(&error.to_string()),
+            });
         }
         result
     }
 
     pub(crate) fn wait_for_child(self, child: &mut Child) -> CoreResult<ExitStatus> {
+        finished(self.supervise(child, None, &mut |_| Ok(()))?).map(|output| output.status)
+    }
+
+    fn supervise(
+        self,
+        child: &mut Child,
+        trace: Option<CommandTrace<'_>>,
+        observe: OutputObserver<'_>,
+    ) -> CoreResult<Option<CommandOutput>> {
+        let mut pipes = Pipes::open(child, trace);
+        let result = self.wait_for_exit(child, &mut pipes, observe);
+        if !matches!(result, Ok(Some(_))) {
+            stop_child(child)?;
+            pipes.receive_rest(KILLED_GRACE);
+        }
+        let stdout = pipes.finish();
+        Ok(result?.map(|status| CommandOutput { status, stdout }))
+    }
+
+    /// The only wait loop: it follows the output, and between chunks checks for
+    /// cancellation, the time limit, and the end of the process.
+    fn wait_for_exit(
+        self,
+        child: &mut Child,
+        pipes: &mut Pipes<'_>,
+        observe: OutputObserver<'_>,
+    ) -> CoreResult<Option<ExitStatus>> {
         let started = Instant::now();
+        // Most commands finish in milliseconds, or soon after closing their
+        // output, so poll quickly at first and then back off.
+        let mut waiting_since = started;
         loop {
-            let outcome = self.checkpoint().and_then(|()| Ok(child.try_wait()?));
-            match outcome {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) if self.1.is_some_and(|timeout| started.elapsed() >= timeout) => {
-                    stop_child(child)?;
-                    return Err(CoreError::OperationUnavailable("Worker timed out.".into()));
+            self.checkpoint()?;
+            if has_exited(child)? {
+                pipes.receive(Instant::now() + LEFTOVER_GRACE, observe)?;
+                if pipes.open > 0 {
+                    // Something the command started is still holding its output
+                    // open. It is no longer part of the work, and waiting for
+                    // it would also postpone cancellation and the time limit.
+                    kill_group(child);
+                    pipes.receive_rest(KILLED_GRACE);
                 }
-                // Local tool probes often finish in a few milliseconds. Avoid
-                // adding a full job polling interval to every short command.
-                Ok(None)
-                    if !self.is_tracked() && started.elapsed() < Duration::from_millis(100) =>
-                {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(100)),
-                Err(error) => {
-                    stop_child(child)?;
-                    return Err(error);
+                return Ok(Some(child.wait()?));
+            }
+            if self.1.is_some_and(|timeout| started.elapsed() >= timeout) {
+                return Ok(None);
+            }
+            let pause = (waiting_since.elapsed() / 10).clamp(SHORTEST_POLL, LONGEST_POLL);
+            if pipes.open == 0 {
+                thread::sleep(pause);
+            } else {
+                pipes.receive(Instant::now() + pause, observe)?;
+                if pipes.open == 0 {
+                    waiting_since = Instant::now();
                 }
             }
         }
@@ -224,70 +288,194 @@ impl<'a> JobExecution<'a> {
     }
 }
 
-pub(crate) fn stop_child(child: &mut Child) -> CoreResult<()> {
+/// Whether the child has ended, without reaping it. Until it is reaped, its
+/// process group ID cannot be reused, so the group can still be killed safely.
+fn has_exited(child: &mut Child) -> io::Result<bool> {
     #[cfg(unix)]
-    if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let stopped = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        if matches!(stopped, Ok(()) | Err(rustix::io::Errno::SRCH)) {
-            if matches!(stopped, Err(rustix::io::Errno::SRCH)) {
-                let _ = child.kill();
-            }
-            child.wait()?;
-            return Ok(());
-        }
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        return match waitid(WaitId::Pid(pid), options) {
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            status => Ok(status?.is_some()),
+        };
     }
-    let _ = child.kill();
+    Ok(child.try_wait()?.is_some())
+}
+
+/// Kill the process group the child leads. Returns `false` if it leads none.
+fn kill_group(child: &Child) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        Pid::from_raw(child.id() as i32)
+            .is_some_and(|group| kill_process_group(group, Signal::KILL).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
+    }
+}
+
+fn stop_child(child: &mut Child) -> CoreResult<()> {
+    if !kill_group(child) {
+        let _ = child.kill();
+    }
     child.wait()?;
     Ok(())
 }
 
-impl CommandTrace<'_> {
-    pub(crate) fn drain(
-        self,
-        reader: impl Read,
-        stderr: bool,
-        observe: impl FnMut(&[u8]),
-    ) -> io::Result<Vec<u8>> {
-        Self::drain_optional(Some(self), reader, stderr, observe)
+fn timed_out() -> CoreError {
+    CoreError::OperationUnavailable("Worker timed out.".into())
+}
+
+/// Treat running out of time as an ordinary failure.
+pub(crate) fn finished(output: Option<CommandOutput>) -> CoreResult<CommandOutput> {
+    output.ok_or_else(timed_out)
+}
+
+/// A command's captured output. Each pipe is read on its own thread; everything
+/// that touches the job happens on the thread that waits for the command.
+struct Pipes<'a> {
+    chunks: mpsc::Receiver<(Stream, io::Result<Vec<u8>>)>,
+    /// Pipes that have not reached their end yet.
+    open: usize,
+    stdout: LogTail<'a>,
+    stderr: LogTail<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl<'a> Pipes<'a> {
+    fn open(child: &mut Child, trace: Option<CommandTrace<'a>>) -> Self {
+        let (sender, chunks) = mpsc::sync_channel(PIPE_BACKLOG);
+        let mut open = 0;
+        if let Some(pipe) = child.stdout.take() {
+            open += 1;
+            read_pipe(pipe, Stream::Stdout, sender.clone());
+        }
+        if let Some(pipe) = child.stderr.take() {
+            open += 1;
+            read_pipe(pipe, Stream::Stderr, sender);
+        }
+        Self {
+            chunks,
+            open,
+            stdout: LogTail::new(trace, false),
+            stderr: LogTail::new(trace, true),
+        }
     }
 
-    fn drain_optional(
-        trace: Option<Self>,
-        mut reader: impl Read,
-        stderr: bool,
-        mut observe: impl FnMut(&[u8]),
-    ) -> io::Result<Vec<u8>> {
-        let mut tail = Vec::new();
-        let mut buffer = [0; 4096];
-        let mut truncated = false;
-        let mut last_saved: Option<Instant> = None;
-        loop {
-            let count = match reader.read(&mut buffer) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if count == 0 {
+    /// Handle output until every pipe has ended or `until` has passed.
+    fn receive(&mut self, until: Instant, observe: OutputObserver<'_>) -> CoreResult<()> {
+        while self.open > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
             }
-            observe(&buffer[..count]);
-            tail.extend_from_slice(&buffer[..count]);
-            if tail.len() > LOG_TAIL_BYTES {
-                tail.drain(..tail.len() - LOG_TAIL_BYTES);
-                truncated = true;
-            }
-            if let Some(trace) = trace
-                && last_saved.is_none_or(|last| last.elapsed() >= Duration::from_millis(250))
-            {
-                trace.save(stderr, &tail, truncated, false);
-                last_saved = Some(Instant::now());
+            let Ok((stream, chunk)) = self.chunks.recv_timeout(left) else {
+                break;
+            };
+            let chunk = chunk.inspect_err(|_| self.open -= 1)?;
+            if chunk.is_empty() {
+                self.open -= 1;
+            } else if stream == Stream::Stdout {
+                self.stdout.push(&chunk);
+                observe(&chunk)?;
+            } else {
+                self.stderr.push(&chunk);
             }
         }
-        if let Some(trace) = trace {
-            trace.save(stderr, &tail, truncated, true);
-        }
-        Ok(tail)
+        Ok(())
     }
 
+    /// Collect what a killed process group had already written. A process that
+    /// left the group can keep a pipe open for as long as it likes, so its
+    /// reader thread is abandoned; it ends with that process.
+    fn receive_rest(&mut self, limit: Duration) {
+        let _ = self.receive(Instant::now() + limit, &mut |_| Ok(()));
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.stderr.finish();
+        self.stdout.finish()
+    }
+}
+
+/// Send a pipe's contents as they arrive, then an empty chunk at its end.
+fn read_pipe(
+    mut pipe: impl Read + Send + 'static,
+    stream: Stream,
+    chunks: mpsc::SyncSender<(Stream, io::Result<Vec<u8>>)>,
+) {
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        loop {
+            let chunk = match pipe.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result.map(|count| buffer[..count].to_vec()),
+            };
+            let ended = chunk.as_ref().map_or(true, Vec::is_empty);
+            if chunks.send((stream, chunk)).is_err() || ended {
+                return;
+            }
+        }
+    });
+}
+
+/// The end of one output stream, saved to the job log as it grows.
+struct LogTail<'a> {
+    trace: Option<CommandTrace<'a>>,
+    stderr: bool,
+    bytes: Vec<u8>,
+    truncated: bool,
+    last_saved: Option<Instant>,
+}
+
+impl<'a> LogTail<'a> {
+    fn new(trace: Option<CommandTrace<'a>>, stderr: bool) -> Self {
+        Self {
+            trace,
+            stderr,
+            bytes: Vec::new(),
+            truncated: false,
+            last_saved: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > LOG_TAIL_BYTES {
+            self.bytes.drain(..self.bytes.len() - LOG_TAIL_BYTES);
+            self.truncated = true;
+        }
+        if self
+            .last_saved
+            .is_none_or(|last| last.elapsed() >= LOG_SAVE_INTERVAL)
+        {
+            self.save(false);
+            self.last_saved = Some(Instant::now());
+        }
+    }
+
+    fn save(&self, complete: bool) {
+        if let Some(trace) = self.trace {
+            trace.save(self.stderr, &self.bytes, self.truncated, complete);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.save(true);
+        self.bytes
+    }
+}
+
+impl CommandTrace<'_> {
     fn save(self, stderr: bool, tail: &[u8], truncated: bool, complete: bool) {
         let mut tail = tail;
         if truncated {
@@ -312,12 +500,7 @@ impl CommandTrace<'_> {
         }
     }
 
-    pub(crate) fn finish(self, result: &Result<ExitStatus, &CoreError>) {
-        let outcome = match result {
-            Ok(status) => status.to_string(),
-            Err(CoreError::Cancelled) => "Cancelled".into(),
-            Err(error) => redact(&error.to_string()),
-        };
+    fn finish(self, outcome: String) {
         if let Err(error) = self.store.end_job_command(self.id, &outcome) {
             eprintln!("Could not finalize job command: {error}");
         }
@@ -436,6 +619,74 @@ mod tests {
         let command = steps.iter().flat_map(|step| &step.commands).next().unwrap();
         assert_eq!(command.outcome.as_deref(), Some("Cancelled"));
         assert!(command.ended_at.is_some());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn tracked_job(name: &str) -> (std::path::PathBuf, Store, crate::Job) {
+        let root = std::env::temp_dir().join(format!("{name}-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&root).unwrap();
+        let job = store
+            .create_running_job("runtime.models.install", None, &serde_json::json!({}))
+            .unwrap();
+        (root, store, job)
+    }
+
+    fn is_running(pid: &str) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn a_finished_command_does_not_wait_for_processes_it_left_behind() {
+        let (root, store, job) = tracked_job("meshharbor-leftover");
+        let started = Instant::now();
+        let pid = JobExecution::for_job(&store, &job.id)
+            .capture(
+                Command::new("/bin/sh").args(["-c", "sleep 30 & echo $!"]),
+                "fixture",
+            )
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_running(&pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!is_running(&pid), "the leftover process was not stopped");
+        let steps = store.job_steps(&job.id).unwrap();
+        let command = steps.iter().flat_map(|step| &step.commands).next().unwrap();
+        assert_eq!(command.stdout.trim(), pid);
+        assert_eq!(command.outcome.as_deref(), Some("exit status: 0"));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancel_and_timeout_do_not_wait_for_a_process_that_left_the_group() {
+        // The child moves to its own session, so killing the group misses it
+        // and it keeps both pipes open.
+        const ESCAPE: &str = "perl -MPOSIX -e 'POSIX::setsid(); sleep 30' & sleep 30";
+        let (root, store, job) = tracked_job("meshharbor-escaped");
+        let started = Instant::now();
+        let error = JobExecution::default()
+            .with_timeout(Duration::from_secs(1))
+            .capture(Command::new("/bin/sh").args(["-c", ESCAPE]), "fixture")
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                JobExecution::for_job(&store, &job.id)
+                    .status(Command::new("/bin/sh").args(["-c", ESCAPE]))
+            });
+            thread::sleep(Duration::from_secs(1));
+            store.cancel_job(&job.id).unwrap();
+            assert!(matches!(worker.join().unwrap(), Err(CoreError::Cancelled)));
+        });
+        assert!(started.elapsed() < Duration::from_secs(15));
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

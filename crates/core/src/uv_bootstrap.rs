@@ -15,7 +15,10 @@ use std::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{CoreError, CoreResult};
+use crate::{
+    CoreError, CoreResult,
+    command_env::{inherited, isolated_command, network_variables},
+};
 
 const UV_VERSION: &str = "0.13.8";
 const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
@@ -267,30 +270,10 @@ fn download_https_with(
     destination: &Path,
     execution: crate::job_execution::JobExecution<'_>,
 ) -> CoreResult<()> {
-    let mut command = Command::new(curl);
-    command.env_clear();
-    for name in [
-        "PATH",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-        "CURL_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    let mut command = isolated_command(curl);
     command
+        .envs(inherited(&["PATH"]))
+        .envs(network_variables())
         .args([
             "--disable",
             "--fail",

@@ -1,13 +1,8 @@
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{process::Command, time::Duration};
 
 use serde::Serialize;
 
-use crate::{CoreError, CoreResult};
+use crate::{CoreError, CoreResult, command_env::network_variables, job_execution::JobExecution};
 
 pub(crate) const DINO_REVISION: &str = "ea8dc2863c51be0a264bab82070e3e8836b02d51";
 const ACCESS_SCRIPT: &str = include_str!("huggingface_access.py");
@@ -34,38 +29,19 @@ fn run_check(
     token: &str,
     failure: &str,
 ) -> CoreResult<Vec<u8>> {
-    let unavailable = || CoreError::OperationUnavailable(failure.into());
-    let mut child = python
+    python
         .args(["-I", "-c", ACCESS_SCRIPT])
         .args(args)
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| unavailable())?;
-    let written = child
-        .stdin
-        .take()
-        .expect("piped child stdin")
-        .write_all(token.as_bytes());
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(unavailable());
-            }
-        }
+        .envs(network_variables());
+    // The check runs outside any job log: its input is an account token.
+    let output = JobExecution::default()
+        .with_timeout(Duration::from_secs(15))
+        .run(&mut python, true, Some(token.as_bytes()), &mut |_| Ok(()));
+    match output {
+        Ok(Some(output)) if output.status.success() => Ok(output.stdout),
+        _ => Err(CoreError::OperationUnavailable(failure.into())),
     }
-    let output = child.wait_with_output().map_err(|_| unavailable())?;
-    if written.is_err() || !output.status.success() {
-        return Err(unavailable());
-    }
-    Ok(output.stdout)
 }
 
 pub(crate) fn check_connection(
