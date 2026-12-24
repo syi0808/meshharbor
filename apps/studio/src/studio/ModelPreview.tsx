@@ -1,5 +1,5 @@
 import { Button } from '@/components/ui/button';
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Spinner } from '@/components/ui/spinner';
 import { Toggle } from '@/components/ui/toggle';
@@ -16,6 +16,7 @@ import {
   type PreviewFrame,
 } from './preview-camera';
 import type { Asset } from './types';
+import { useRetryAfterReconnect } from './useRetryAfterReconnect';
 import type { StudioTheme } from './theme';
 
 const MAX_CANONICAL_SOURCE_FRAMES = 64;
@@ -93,40 +94,52 @@ export function ModelPreview(props: Props) {
 }
 
 function ImagePreview({ asset, loadModel, onError }: Props & { asset: Asset }) {
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Tie the picture to its asset: a slow or failed load must never leave the
+  // previous image on screen under the new asset's name.
+  const [preview, setPreview] = useState<{ id: string; url: string | null } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const current = preview?.id === asset.id ? preview : null;
+  useRetryAfterReconnect(current?.url === null, () => setAttempt(count => count + 1));
 
   useEffect(() => {
-    let disposed = false;
     const controller = new AbortController();
-    let objectUrl: string | null = null;
-    setLoading(true);
-    void loadModel(asset, controller.signal)
-      .then((blob) => {
-        objectUrl = URL.createObjectURL(blob);
-        if (disposed) URL.revokeObjectURL(objectUrl);
-        else setImageUrl(objectUrl);
-      })
-      .catch((error: unknown) => {
-        if (!disposed) onError(error instanceof Error ? error.message : 'Could not load the image.');
-      })
-      .finally(() => { if (!disposed) setLoading(false); });
+    let url: string | undefined;
+    setPreview(null);
+    void loadModel(asset, controller.signal).then(blob => {
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      setPreview({ id: asset.id, url });
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      setPreview({ id: asset.id, url: null });
+      onError(error instanceof Error ? error.message : 'Could not load the image.');
+    });
     return () => {
-      disposed = true;
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (url) URL.revokeObjectURL(url);
     };
-  }, [asset.id, loadModel, onError]);
+  }, [asset.id, attempt, loadModel, onError]);
 
   return (
     <div className={viewportLayout}>
       <div className="absolute inset-0 grid place-items-center overflow-hidden p-6">
-        {imageUrl ? <img src={imageUrl} alt={`Preview of ${asset.name}`} className="max-h-full max-w-full object-contain" /> : <p className="text-sm text-muted-foreground">Local source image</p>}
+        {current?.url && <img src={current.url} alt={`Preview of ${asset.name}`} className="max-h-full max-w-full object-contain" />}
       </div>
-      {loading && <PreviewLoading>Loading image…</PreviewLoading>}
+      {!current && <PreviewLoading>Loading image…</PreviewLoading>}
+      {current?.url === null && <PreviewFailed onRetry={() => setAttempt(count => count + 1)} />}
       <p className="absolute right-4 bottom-4 text-xs text-muted-foreground">Source image · stays on this device</p>
     </div>
   );
+}
+
+function PreviewFailed({ onRetry }: { onRetry: () => void }) {
+  return <Empty className="absolute inset-0">
+    <EmptyHeader>
+      <EmptyTitle>Preview unavailable</EmptyTitle>
+      <EmptyDescription>The file could not be loaded or displayed.</EmptyDescription>
+    </EmptyHeader>
+    <EmptyContent><Button variant="outline" size="sm" onClick={onRetry}>Retry preview</Button></EmptyContent>
+  </Empty>;
 }
 
 function PreviewLoading({ children }: { children: string }) {
@@ -151,6 +164,9 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   const displayRef = useRef<PreviewDisplay | null>(null);
   const partPress = useRef<PartPress | null>(null);
   const [loading, setLoading] = useState(false);
+  const [failedId, setFailedId] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useRetryAfterReconnect(asset !== null && failedId === asset.id, () => setAttempt(count => count + 1));
   const [modelReady, setModelReady] = useState(false);
   const [display, setDisplay] = useState<PreviewMode>('material');
   const [parts, setParts] = useState<{ assetId: string; count: number; grouped: boolean } | null>(null);
@@ -250,6 +266,9 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
       currentAssetIdRef.current = null;
       activeComparisonGroupRef.current = null;
       host.replaceChildren();
+      // dispose() keeps the context until garbage collection. Browsers cap live
+      // contexts and evict the oldest, which would be the thumbnail renderer's.
+      renderer.forceContextLoss();
     };
   }, []);
 
@@ -280,6 +299,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     setModelReady(false);
     setParts(null);
     setLoading(false);
+    setFailedId(null);
 
     if (!asset || asset.kind !== 'mesh' || !scene || !camera || !controls) {
       currentAssetIdRef.current = null;
@@ -378,6 +398,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
       } catch (error: unknown) {
         if (model && currentModelRef.current !== model) disposePreviewModel(model);
         if (!signal.aborted) {
+          setFailedId(asset.id);
           onErrorRef.current(error instanceof Error ? error.message : 'Could not load the asset.');
         }
       } finally {
@@ -389,6 +410,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   }, [
     asset?.id,
     asset?.kind,
+    attempt,
     loadModel,
     comparison?.groupId,
     comparison?.sourceAsset.id,
@@ -506,6 +528,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
         </Empty>
       )}
       {loading && <PreviewLoading>Loading preview…</PreviewLoading>}
+      {asset && failedId === asset.id && !rendererUnavailable && <PreviewFailed onRetry={() => setAttempt(count => count + 1)} />}
       {modelReady && <p className="pointer-events-none absolute right-4 bottom-4 hidden text-xs text-muted-foreground lg:block">
         {partsMode ? 'Click a part · Drag to orbit' : 'Drag to orbit · Scroll to zoom'}
       </p>}

@@ -29,10 +29,12 @@ export function useEngineResource<T>(connected: boolean, load: () => Promise<T>)
 
   useEffect(() => {
     const requests = guard.current;
+    // Keep the last known value while the engine is away, so a short outage
+    // does not reset the forms built from it. Reconnecting reads it again.
     if (connected) void refresh();
-    else update(null);
+    else setFailed(false);
     return () => requests.invalidate();
-  }, [connected, refresh, update]);
+  }, [connected, refresh]);
 
   return { value, failed, refresh, update };
 }

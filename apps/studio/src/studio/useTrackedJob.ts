@@ -1,15 +1,16 @@
 import { useCallback, useEffect, type RefObject } from 'react';
-import { cancelJobNotice, isActiveJob, jobPollRetryDelay, type MeshHarborApi } from './api';
+import { cancelJobNotice, isActiveJob, isMissingResponse, jobPollRetryDelay, type MeshHarborApi } from './api';
 import { formatSize } from './inventory';
 import { notify } from './notify';
 import type { Job } from './types';
 
 type TrackedJobOptions = {
   api: MeshHarborApi;
+  connected: boolean;
   job: Job | null;
   jobRef: RefObject<Job | null>;
   recentJobs: Job[];
-  setJob: (next: Job) => void;
+  setJob: (next: Job | null) => void;
   setReportJob: (next: Job | null) => void;
   refreshRuntime: () => Promise<void>;
   refreshOperations: () => Promise<void>;
@@ -20,7 +21,7 @@ type TrackedJobOptions = {
 // setJob advances jobRef synchronously, so only the first terminal update
 // can notify, unlock tools and trigger the result-selection effect.
 export function useTrackedJob({
-  api, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations, operationLabel,
+  api, connected, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations, operationLabel,
 }: TrackedJobOptions) {
   const applyUpdate = useCallback((latest: Job) => {
     const current = jobRef.current;
@@ -50,7 +51,7 @@ export function useTrackedJob({
 
   const activeId = isActiveJob(job) ? job.id : null;
   useEffect(() => {
-    if (!activeId) return;
+    if (!activeId || !connected) return;
     let stopped = false;
     let timer = 0;
     let consecutiveFailures = 0;
@@ -65,6 +66,13 @@ export function useTrackedJob({
         applyUpdate(latest);
       } catch (cause) {
         if (!current()) return;
+        if (isMissingResponse(cause)) {
+          // The engine answered and has no such job, for example after a restart
+          // on another data directory. Retrying would lock the workspace.
+          setJob(null);
+          notify('warning', 'This job is no longer on the engine.', 'Editing is available again. Check Inventory for a saved result.');
+          return;
+        }
         delay = jobPollRetryDelay(++consecutiveFailures);
         if (consecutiveFailures === 1) {
           notify('warning', 'Job status unavailable. Retrying…', cause instanceof Error ? cause.message : undefined);
@@ -77,7 +85,7 @@ export function useTrackedJob({
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [activeId, api, applyUpdate, jobRef]);
+  }, [activeId, api, applyUpdate, connected, jobRef, setJob]);
 }
 
 function announceCompletion(latest: Job, operationLabel: (operation: string) => string) {

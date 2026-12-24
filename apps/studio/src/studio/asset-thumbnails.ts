@@ -87,7 +87,11 @@ async function captureImage(blob: Blob, signal: AbortSignal) {
 }
 
 function thumbnailRenderer() {
-  if (renderer) return renderer;
+  if (renderer && !renderer.getContext().isContextLost()) return renderer;
+  // The browser may drop this long-lived context under pressure. Start over
+  // instead of failing every later capture.
+  renderer?.dispose();
+  renderer = undefined;
   try {
     const next = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
     next.setSize(SIZE, SIZE, false);
