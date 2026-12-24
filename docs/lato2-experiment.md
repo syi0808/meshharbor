@@ -57,7 +57,7 @@ The CPU conditioning renderer batches up to 65,536 candidate pixel centers at a 
 
 Metal inputs round to FP16, which overflows above 65,504. The worker checks each stage's result for NaN and infinity: background removal, image conditioning, both sparse structure stages, the vertex flow and decoder, the voxel conditioning, and the topology flow and decoder. A failed check ends the job with an error naming the stage, such as `LATO.2 vertex flow produced NaN or infinite values`. Without it, NaN scores would miss the decoder thresholds and drop vertices or edges without a message. Stages are checked once; the topology decoder is checked per 20,000-pair chunk because upstream returns only the accepted edges.
 
-The upstream scripts skip an input they cannot process, for example when too few vertices are generated, and still exit successfully. The MLX worker exits with an error if no `*_pred.obj` was written. The skipped input's reason is in the worker output.
+The upstream scripts skip an input they cannot process, for example when too few vertices are generated, and still exit successfully. MeshHarbor then fails the job, on both MLX and CUDA, with the last error or warning from the worker output.
 
 To run the Metal operator checks without loading model weights, use the LATO.2 MLX interpreter from the repository root: `python -B -m unittest discover -s crates/core/src/lato2_mlx -p 'test_*.py'`.
 

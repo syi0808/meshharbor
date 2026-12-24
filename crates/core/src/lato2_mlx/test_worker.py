@@ -38,9 +38,7 @@ if scenario == "overflow":
     source[0, 0] = 70000.0  # Finite in FP32, infinite in the FP16 Metal input.
 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
     VertFlowEulerCfgSampler().sample(layer, source)
-with torch.autocast("cuda", dtype=torch.bfloat16):
-    print("source: only 2 generated vertices; skipping topology.")
-if scenario != "skipped":
+with torch.autocast("cuda", dtype=torch.bfloat16):  # The worker expects two of these.
     open(os.path.join(args.out_dir, "source_pred.obj"), "w").close()
 '''
 
@@ -100,15 +98,10 @@ class WorkerExit(unittest.TestCase):
             capture_output=True, text=True, timeout=120,
         )
 
-    def test_success_needs_a_mesh(self):
+    def test_a_finite_run_completes_with_every_check_installed(self):
         result = self.run_worker("complete")
         self.assertEqual(result.returncode, 0, result.stderr)
-        (self.output / "source_pred.obj").unlink()
-        result = self.run_worker("skipped")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("skipping topology", result.stdout)
-        self.assertEqual(result.stderr.splitlines()[-1], "LATO.2 finished without a mesh. "
-                         "The worker output says why it skipped the input.")
+        self.assertTrue((self.output / "source_pred.obj").exists())
 
     def test_half_precision_overflow_fails_the_stage_by_name(self):
         result = self.run_worker("overflow")

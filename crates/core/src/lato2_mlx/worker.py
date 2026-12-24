@@ -1,4 +1,3 @@
-import argparse
 import os
 from pathlib import Path
 import sys
@@ -22,15 +21,6 @@ def load_model(cls, checkpoint, device):
     mlx_patches.prepare_model(model)
     print(f"LATO.2 MLX loaded {Path(checkpoint).name}", flush=True)
     return model.to(device).eval(), saved["config"]
-
-
-def require_mesh(arguments):
-    """Upstream logs and skips an input it cannot process, then exits successfully."""
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--out_dir", type=Path, required=True)
-    output = parser.parse_known_args(arguments)[0].out_dir
-    if not any(output.glob("*_pred.obj")):
-        raise SystemExit("LATO.2 finished without a mesh. The worker output says why it skipped the input.")
 
 
 def main():
@@ -59,7 +49,6 @@ def main():
     sys.argv = sys.argv[1:]
     print("LATO.2 MLX Metal worker (CPU preprocessing and host graph)", flush=True)
     exec(compile(code, str(script), "exec"), {"__name__": "__main__", "__file__": str(script)})
-    require_mesh(sys.argv[1:])
 
 
 if __name__ == "__main__":
