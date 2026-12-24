@@ -7,7 +7,7 @@
 
 MeshHarbor keeps imported and generated GLBs in the same local inventory. You don't need a generation runtime to work with existing assets.
 
-- **Refine and export GLBs.** Inspect, simplify, clean, or compress meshes. Compare revisions, download them, or send them to an open Blender scene without overwriting the original. Supported textured meshes can get a new UV atlas with a same-mesh rebake.
+- **Refine and export GLBs.** Inspect, simplify, clean, or compress meshes, or shrink their textures. Compare revisions, download them, or send them to an open Blender scene without overwriting the original. Supported textured meshes can get a new UV atlas with a same-mesh rebake.
 - **Generate with local models.** Studio manages installation for Pixal3D, TRELLIS.2, and TripoSG from images, or TRELLIS Text Large from prompts, on Apple Silicon (MLX) and Linux with NVIDIA (CUDA).
 - **Or connect a cloud model.** Use your own Tripo or Meshy API key to generate from an image or prompt without installing a local model. Results are saved in the same local inventory. [Recover missing files](docs/rest-api.md#recover-an-existing-cloud-result) without submitting another paid task.
 - **Organize and protect your library.** Rename models, move entire version histories to Trash and restore them from **Inventory → Manage**. Make a [verified backup](docs/cli.md#library-maintenance) before moving to another machine.

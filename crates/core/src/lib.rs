@@ -45,7 +45,7 @@ pub use generation_views::{
 };
 pub use glb::{
     AssetDescriptor, CompressionReport, MAX_ASSET_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS,
-    MeshCleanupReport, RenderOptimizationReport, SimplificationReport, cleanup_glb,
+    MeshCleanupReport, RenderOptimizationReport, SimplificationReport, TextureFormat, cleanup_glb,
     compress_mesh_glb, export_embedded_gltf, inspect_asset, optimize_render_glb,
     prepare_blender_glb, simplify_glb,
 };

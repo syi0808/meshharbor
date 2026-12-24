@@ -48,7 +48,7 @@ import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPa
 import { JOB_PAGE_SIZE, generationJobName, jobStage } from './job-activity';
 import { MeshStudy } from './MeshStudy';
 import { GenerationInspector, type AssetImportPurpose } from './GenerationInspector';
-import { meshCapabilities, meshOperationOptions, studioOperationLabel } from './mesh-tools';
+import { meshCapabilities, meshOperationOptions, studioOperationLabel, toolAcceptsMesh } from './mesh-tools';
 import { MeshToolInspector } from './MeshToolInspector';
 import { isSavedReference } from './GenerationReferences';
 import { HelpTip } from './HelpTip';
@@ -766,7 +766,7 @@ export function App() {
   }
 
   async function runMeshOperation(operation: MeshOperationId, parameters: Record<string, number | boolean | string> = {}) {
-    if (!selectedAsset || !mesh.editable || (operation === 'mesh.retopology' && !meshForm.inputCheck)) return;
+    if (!selectedAsset || !toolAcceptsMesh(operation, mesh) || (operation === 'mesh.retopology' && !meshForm.inputCheck)) return;
     invalidateHistoryRequests();
     setBusy(true);
     setReportJob(null);

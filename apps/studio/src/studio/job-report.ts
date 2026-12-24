@@ -122,6 +122,18 @@ const JOB_REPORT_SCHEMAS: Record<string, JobReportSchema> = {
       { key: 'extension_required', label: 'Extension required', formatter: 'boolean' },
     ],
   },
+  'texture.optimize': {
+    title: 'Texture optimization',
+    metrics: [
+      { key: 'textures', label: 'Textures', formatter: 'count' },
+      { key: 'changed_textures', label: 'Changed textures', formatter: 'count' },
+      { key: 'texture_bytes_before', label: 'Texture data before', formatter: 'bytes' },
+      { key: 'texture_bytes_after', label: 'Texture data after', formatter: 'bytes' },
+      { key: 'estimated_gpu_bytes_before', label: 'Estimated video memory before', formatter: 'bytes' },
+      { key: 'estimated_gpu_bytes_after', label: 'Estimated video memory after', formatter: 'bytes' },
+      { key: 'output_bytes', label: 'Output size', formatter: 'bytes' },
+    ],
+  },
   'mesh.separate_parts': {
     title: 'Connected parts',
     metrics: [

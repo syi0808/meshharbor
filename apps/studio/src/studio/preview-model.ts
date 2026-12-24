@@ -10,7 +10,8 @@ export function previewPrimitiveIndex(mesh: THREE.Mesh): number | undefined {
   return primitiveIndices.get(mesh);
 }
 
-export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
+/** The renderer is only asked for if the model has GPU-compressed textures. */
+export async function loadPreviewModel(blob: Blob, signal: AbortSignal, renderer: () => THREE.WebGLRenderer) {
   signal.throwIfAborted();
   const buffer = await blob.arrayBuffer();
   signal.throwIfAborted();
@@ -49,13 +50,19 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
       releaseUrls();
     }
   }
-  ensureEmbeddedGlbResources(buffer);
+  const { extensionsUsed } = readEmbeddedGlb(buffer);
   manager.setURLModifier((url) => {
     if (isLocalPreviewResource(url, window.location.origin)) return url;
     throw new Error('External GLB resources are blocked in local preview. Embed textures and buffers in the GLB first.');
   });
   const loader = new GLTFLoader(manager);
   loader.setMeshoptDecoder(MeshoptDecoder);
+  if (extensionsUsed?.includes('KHR_texture_basisu')) {
+    const { ktx2TextureLoader } = await import('./ktx2-textures');
+    signal.throwIfAborted();
+    loader.setKTX2Loader(await ktx2TextureLoader(renderer()));
+    signal.throwIfAborted();
+  }
   const { scene, parser } = await loader.parseAsync(buffer, '');
   if (signal.aborted) {
     disposePreviewModel(scene);
@@ -71,7 +78,7 @@ export async function loadPreviewModel(blob: Blob, signal: AbortSignal) {
   return scene;
 }
 
-function ensureEmbeddedGlbResources(buffer: ArrayBuffer) {
+function readEmbeddedGlb(buffer: ArrayBuffer) {
   const view = new DataView(buffer);
   if (view.byteLength < 20 || view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2) {
     throw new Error('Preview requires a valid GLB version 2 file.');
@@ -81,7 +88,7 @@ function ensureEmbeddedGlbResources(buffer: ArrayBuffer) {
     throw new Error('The GLB JSON chunk is invalid.');
   }
   const jsonBytes = new Uint8Array(buffer, 20, jsonLength);
-  let document: { buffers?: Array<{ uri?: string }>; images?: Array<{ uri?: string }> };
+  let document: { buffers?: Array<{ uri?: string }>; images?: Array<{ uri?: string }>; extensionsUsed?: string[] };
   try {
     document = JSON.parse(new TextDecoder().decode(jsonBytes)) as typeof document;
   } catch {
@@ -92,6 +99,7 @@ function ensureEmbeddedGlbResources(buffer: ArrayBuffer) {
   if (externalResource) {
     throw new Error('This GLB references external buffers or textures. The local preview blocks external requests; embed those resources first.');
   }
+  return document;
 }
 
 export function createPreviewScene(background = '#202020') {

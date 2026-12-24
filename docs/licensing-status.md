@@ -8,6 +8,8 @@ The current `Cargo.lock` resolves the Rust workspace dependency graph. A `cargo 
 
 The mesh simplifier uses `meshopt` 0.7.0 (`MIT OR Apache-2.0`), which wraps/builds upstream meshoptimizer (`MIT`). The dependency graph is in `Cargo.lock`; it includes no model weights.
 
+Texture optimization decodes and encodes with `image` 0.25.10 (`MIT OR Apache-2.0`, PNG, JPEG, and WebP features only). `libwebp-sys` 0.14.5 (`MIT`) compiles its vendored libwebp (`BSD-3-Clause` plus a patent grant). `basis-universal` 0.3.1 and `basis-universal-sys` 0.3.1 (`MIT OR Apache-2.0`) compile a vendored Basis Universal encoder (`Apache-2.0`). Binary distributions must include the notices of both C/C++ libraries.
+
 The optional `remesh` 0.0.5 crate (`MIT OR Apache-2.0`) is a separate isotropic triangle-remesher prototype, not QuadriFlow and not dispatched by `mesh.retopology`. It remains outside the active operation path; its transitive license inventory still needs review before any use. See [the candidate scope](retopology-candidate.md).
 
 ## Vendored Pixal3D source snapshots

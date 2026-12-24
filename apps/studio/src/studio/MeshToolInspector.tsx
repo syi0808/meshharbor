@@ -4,12 +4,13 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Slider } from '@/components/ui/slider';
 import { Spinner } from '@/components/ui/spinner';
 import { ActionButton } from './ActionButton';
 import { Disclosure } from './Disclosure';
 import { HelpTip } from './HelpTip';
-import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, type meshCapabilities, meshOperationOptions, MIN_VOXEL_RESOLUTION } from './mesh-tools';
+import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, type meshCapabilities, meshOperationOptions, MIN_VOXEL_RESOLUTION, toolAcceptsMesh } from './mesh-tools';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
 import type { SettingsSection } from './SettingsPage';
 import type { Asset, MeshOperationId, Operation, RuntimeInfo } from './types';
@@ -45,7 +46,8 @@ export function MeshToolInspector({
   const available = tool !== undefined && implemented(tool.id);
   const running = runningOperation !== null;
   const idle = connected && !busy && !running;
-  const locked = !mesh.editable || busy || running;
+  const editable = toolAcceptsMesh(toolId, mesh);
+  const locked = !editable || busy || running;
   const canPrepare = mesh.editable && idle && !form.checkingInput;
 
   return <>
@@ -53,10 +55,10 @@ export function MeshToolInspector({
       <span className="text-muted-foreground">Selected model</span>
       {asset && mesh.isMesh ? <span className="truncate font-medium" title={asset.name}>{asset.name}</span>
         : <Button variant="outline" size="sm" className="justify-self-start" onClick={onChooseModel}>Choose a 3D model</Button>}
-      {mesh.animated && <p className="text-muted-foreground" role="status">
+      {!editable && mesh.animated && <p className="text-muted-foreground" role="status">
         This GLB is animated. Import a static GLB to edit this model.
       </p>}
-      {mesh.deformable && <p className="text-muted-foreground" role="status">
+      {!editable && mesh.deformable && <p className="text-muted-foreground" role="status">
         This GLB has skins or morph targets. Import a static GLB to edit this model.
       </p>}
       {mesh.compressed && <p className="text-muted-foreground" role="status">
@@ -119,7 +121,17 @@ export function MeshToolInspector({
         disabled={!mesh.editable || !available || !idle}
         onRun={parameters => onRun('mesh.retopology_lato2', parameters)}
         onSetup={() => openSettings('models')} /> : <div className="grid gap-2">
-        {form.parameters.map(field => <Field key={field.name}>
+        {form.parameters.map(field => 'choices' in field ? <Field key={field.name}>
+          <FieldLabel htmlFor={`mesh-parameter-${field.name}`}>{field.label}</FieldLabel>
+          <NativeSelect id={`mesh-parameter-${field.name}`} className="w-full" value={field.draft} disabled={locked}
+            aria-describedby={`mesh-parameter-${field.name}-hint`}
+            onChange={event => form.setParameter(field.name, event.currentTarget.value)}>
+            {field.choices.map(choice => <NativeSelectOption key={choice.value} value={choice.value}>{choice.label}</NativeSelectOption>)}
+          </NativeSelect>
+          <FieldDescription id={`mesh-parameter-${field.name}-hint`} aria-live="polite">
+            {field.choices.find(choice => choice.value === field.draft)?.description}
+          </FieldDescription>
+        </Field> : <Field key={field.name}>
           <FieldLabel htmlFor={`mesh-parameter-${field.name}`}>{field.label}</FieldLabel>
           <Input id={`mesh-parameter-${field.name}`} type="number" min={field.min} max={field.max} step={field.step}
             value={field.draft} aria-invalid={!field.valid} disabled={locked}
@@ -179,7 +191,7 @@ export function MeshToolInspector({
         </>}
         <ActionButton
           className="w-full"
-          disabled={!mesh.editable || !available || !idle || !form.ready}
+          disabled={!editable || !available || !idle || !form.ready}
           onClick={() => onRun(tool.id, form.parametersFor(tool.id))}
         >
           Run {tool.title}

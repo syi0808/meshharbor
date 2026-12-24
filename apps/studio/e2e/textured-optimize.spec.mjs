@@ -69,7 +69,8 @@ async function previewFrames(page) {
 async function exportSelectedGlb(page, filename) {
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Export selected GLB' }).click(),
+    // A notification may cover the button, and hovering keeps it open.
+    page.getByRole('button', { name: 'Export selected GLB' }).press('Enter'),
   ]);
   expect(download.suggestedFilename()).toBe(filename);
   return readFile(await download.path());
@@ -123,6 +124,43 @@ test('Studio renders the compressed result and reopens the exported GLB', async 
     compareMaterialFrames(originalPreview, await previewMaterial(page));
   });
 });
+
+async function importGlb(page, studioOrigin, name, buffer) {
+  await page.goto(studioOrigin);
+  await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer });
+  await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle(name, { exact: true })).toBeVisible();
+}
+
+function glbDocument(bytes) {
+  return JSON.parse(bytes.toString('utf8', 20, 20 + bytes.readUInt32LE(12)));
+}
+
+for (const [format, extension] of [['webp', 'EXT_texture_webp'], ['ktx2', 'KHR_texture_basisu']]) {
+  test(`Studio converts textures to ${format} and renders the same colors`, async ({ page, studioOrigin }) => {
+    const resultName = 'panels-textures-optimized.glb';
+    const selected = page.getByRole('region', { name: 'Selected asset' });
+    // Photographs compress better as WebP than the flat 8 px fixture does.
+    await importGlb(page, studioOrigin, 'panels.glb', texturedGlb({ textureSize: 256 }));
+    await page.getByRole('button', { name: 'Textures', exact: true }).click();
+    await page.getByRole('combobox', { name: 'Format' }).selectOption(format);
+    await page.getByRole('spinbutton', { name: 'Largest side in pixels' }).fill('64');
+    await page.getByRole('button', { name: 'Run Texture optimization' }).click();
+    await expect(page.getByRole('tab', { name: 'Result' })).toHaveAttribute('aria-selected', 'true', { timeout: 20_000 });
+    await expect(selected.getByTitle(resultName, { exact: true })).toBeVisible();
+    const result = await previewMaterial(page);
+    const document = glbDocument(await exportSelectedGlb(page, resultName));
+    expect(document.extensionsRequired).toContain(extension);
+    expect(document.images.map(image => image.mimeType)).toEqual(Array(3).fill(`image/${format}`));
+    await page.getByRole('tab', { name: 'Original' }).click();
+    await expect(selected.getByTitle('panels.glb', { exact: true })).toBeVisible();
+    compareMaterialFrames(await previewMaterial(page), result);
+  });
+}
 
 test('Studio rebakes a supported GLB UV atlas and exports both PBR maps', async ({ page, studioOrigin }) => {
   const sourceName = 'atlas-source.glb';

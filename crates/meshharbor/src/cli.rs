@@ -147,6 +147,9 @@ pub(crate) enum LocalCommand {
         /// Remove duplicate faces for retopology without simplifying the mesh. Requires mesh.cleanup.
         #[arg(long)]
         for_retopology: bool,
+        /// Operation parameters as a JSON object, with the names of the REST API. Use it for operations without their own options, such as texture.optimize.
+        #[arg(long, value_parser = parse_cli_json::<serde_json::Map<String, Value>>, conflicts_with_all = ["target_quads", "resolution", "voxel_resolution", "padding", "overdraw_threshold", "for_retopology"])]
+        parameters: Option<serde_json::Map<String, Value>>,
         /// Optional new path for a derived GLB or the triangulated retopology preview; existing files are never overwritten.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -266,6 +269,7 @@ impl LocalCommand {
                 padding,
                 overdraw_threshold,
                 for_retopology,
+                parameters,
                 output,
                 quad_output,
             } => {
@@ -283,14 +287,16 @@ impl LocalCommand {
                 }
                 preflight_cli_output_paths(output.as_deref(), quad_output.as_deref())?;
                 let core = open_operation_core(root)?;
-                let mut parameters = process_mesh_cli_parameters(
-                    operation,
-                    target_quads,
-                    resolution,
-                    voxel_resolution,
-                    padding,
-                    overdraw_threshold,
-                );
+                let mut parameters = parameters.map(Value::Object).unwrap_or_else(|| {
+                    process_mesh_cli_parameters(
+                        operation,
+                        target_quads,
+                        resolution,
+                        voxel_resolution,
+                        padding,
+                        overdraw_threshold,
+                    )
+                });
                 if for_retopology {
                     parameters["for_retopology"] = json!(true);
                 }

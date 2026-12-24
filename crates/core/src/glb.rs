@@ -9,9 +9,13 @@ mod geometry;
 mod images;
 mod indices;
 mod inspect;
+mod ktx2;
 mod mlx;
 mod optimize;
+mod repack;
 mod simplify;
+mod textures;
+mod webp;
 
 pub use blender::{export_embedded_gltf, prepare_blender_glb};
 pub(crate) use cleanup::{MeshCleanupOptions, cleanup_glb_with_options};
@@ -32,10 +36,12 @@ pub(crate) use optimize::validate_overdraw_threshold;
 pub use optimize::{RenderOptimizationReport, optimize_render_glb};
 pub use simplify::{SimplificationReport, simplify_glb};
 pub(crate) use simplify::{validate_simplify_options, validate_triangle_budget};
+pub use textures::TextureFormat;
+pub(crate) use textures::{TextureOptions, optimize_textures_glb};
 
 use crate::CoreError;
 use meshharbor_atlas_baker::glb::{GlbFile, array};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Maximum total byte size accepted for any imported asset.
 pub const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
@@ -71,6 +77,21 @@ pub(crate) fn triangle_has_zero_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> b
 
 pub(crate) const COMPRESSED_GUIDANCE: &str =
     "Select an earlier uncompressed version in Version history or import an uncompressed GLB.";
+
+/// List an extension, or remove it and any list left empty.
+fn set_extension(document: &mut Value, list: &str, name: &str, listed: bool) {
+    let mut names = array(document, list).to_vec();
+    if !listed {
+        names.retain(|entry| entry != name);
+    } else if !names.iter().any(|entry| entry == name) {
+        names.push(json!(name));
+    }
+    if !names.is_empty() {
+        document[list] = json!(names);
+    } else if let Some(document) = document.as_object_mut() {
+        document.remove(list);
+    }
+}
 
 fn compressed_geometry(document: &Value) -> bool {
     ["extensionsUsed", "extensionsRequired"]

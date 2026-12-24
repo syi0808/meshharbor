@@ -697,6 +697,16 @@ test('operation result cards expose operation-specific metrics and every report 
       expectedWarnings: ['Compression warning.'],
     },
     {
+      operation: 'texture.optimize',
+      report: {
+        input_bytes: 4096, output_bytes: 2048, textures: 2, changed_textures: 1,
+        texture_bytes_before: 3000, texture_bytes_after: 952,
+        estimated_gpu_bytes_before: 8000, estimated_gpu_bytes_after: 2000, warnings: ['Texture warning.'],
+      },
+      labels: ['Textures', 'Changed textures', 'Texture data before', 'Texture data after', 'Estimated video memory before', 'Estimated video memory after', 'Output size'],
+      expectedWarnings: ['Texture warning.'],
+    },
+    {
       operation: 'mesh.separate_parts',
       report: {
         triangles_before: 3, connected_parts: 2, triangles_per_part: [2, 1],

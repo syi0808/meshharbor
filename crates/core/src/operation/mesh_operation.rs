@@ -18,6 +18,7 @@ pub enum MeshOperation {
     UnwrapUv,
     OptimizeRendering,
     Compress,
+    OptimizeTextures,
 }
 
 struct Definition {
@@ -30,7 +31,7 @@ struct Definition {
 }
 
 impl MeshOperation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Simplify,
         Self::Cleanup,
         Self::VoxelRemesh,
@@ -39,6 +40,7 @@ impl MeshOperation {
         Self::UnwrapUv,
         Self::OptimizeRendering,
         Self::Compress,
+        Self::OptimizeTextures,
     ];
 
     const fn definition(self) -> &'static Definition {
@@ -99,6 +101,13 @@ impl MeshOperation {
                 summary: "Encode supported geometry bufferViews with required KHR_meshopt_compression while retaining the original editable source asset.",
                 version_suffix: "compressed",
             },
+            Self::OptimizeTextures => &Definition {
+                id: "texture.optimize",
+                title: "Texture optimization",
+                category: "texture",
+                summary: "Shrink embedded textures to a size limit and store them as WebP, as KTX2 for GPU compression, or in their original format. Geometry, materials, and animations are unchanged.",
+                version_suffix: "textures-optimized",
+            },
         }
     }
 
@@ -121,6 +130,11 @@ impl MeshOperation {
             self,
             Self::Simplify | Self::Cleanup | Self::OptimizeRendering | Self::Compress
         )
+    }
+
+    /// Whether vertices or triangles change, which only static meshes support.
+    pub(super) const fn edits_geometry(self) -> bool {
+        !matches!(self, Self::OptimizeTextures)
     }
 
     /// Whether the edit runs a generation model, so it needs its runtime.
