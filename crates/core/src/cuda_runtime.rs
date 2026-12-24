@@ -7,16 +7,16 @@
 use std::{
     env,
     ffi::OsString,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult, HuggingFaceAccess, HuggingFaceConnection,
+    bundled_source::PIXAL3D_CUDA,
     command_env::{isolated_command, network_variables, path_with},
     generation::{MAX_GENERATED_GLB_BYTES, RuntimeReadiness},
     generation_tuning,
@@ -28,6 +28,7 @@ use crate::{
     },
     job_execution::JobExecution,
     model_environment::ModelEnvironment,
+    model_storage::write_atomically,
     runtime::RuntimeSetupReport,
 };
 
@@ -104,19 +105,7 @@ impl Pixal3dCudaRuntimeManager {
     /// Populate a private source copy from the pinned bytes embedded in the
     /// binary. No checkout path is consulted at runtime.
     pub fn ensure_source(&self) -> CoreResult<()> {
-        for (relative, contents) in crate::runtime_bundle::PIXAL3D_CUDA_FILES.iter().copied() {
-            let target = self.runtime_root.join("source").join(relative);
-            if target.is_file() && std::fs::read(&target)?.as_slice() == contents {
-                continue;
-            }
-            let parent = target.parent().ok_or_else(|| {
-                CoreError::OperationUnavailable(
-                    "Embedded CUDA source path has no parent directory.".into(),
-                )
-            })?;
-            std::fs::create_dir_all(parent)?;
-            std::fs::write(target, contents)?;
-        }
+        PIXAL3D_CUDA.materialize(&self.runtime_root)?;
         self.validate_source()
     }
 
@@ -173,49 +162,64 @@ impl Pixal3dCudaRuntimeManager {
         std::fs::create_dir_all(self.cache_path())?;
 
         eprintln!("NVIDIA GPU detected: {device}");
-        let python = crate::runtime::prepare_managed_venv(
-            execution,
-            &python_dir,
-            &venv_dir,
-            ModelEnvironment::load(&self.data_root)
-                .as_ref()
-                .map(|environment| environment.python("3.12")),
-            || self.uv_command(uv),
-            |path| self.python_command(path),
-        )?;
         let lockfile = self.managed_root.join("uv.lock");
-        execution.stage("resolve_dependencies")?;
-        if !lockfile.is_file() {
-            eprintln!(
-                "[3/4] Resolving the vendored dependency ranges into a private per-install uv.lock…"
-            );
-            let mut lock = self.uv_command(uv);
-            lock.current_dir(&self.managed_root)
-                .arg("lock")
-                .arg("--python")
-                .arg(&python);
-            execution.visible(lock, "uv could not resolve the CUDA dependency lock")?;
-        } else {
-            execution.note("Reusing the existing managed CUDA uv.lock.")?;
-        }
+        let install = || {
+            let python = crate::runtime::prepare_managed_venv(
+                execution,
+                &python_dir,
+                &venv_dir,
+                ModelEnvironment::load(&self.data_root)
+                    .as_ref()
+                    .map(|environment| environment.python("3.12")),
+                || self.uv_command(uv),
+                |path| self.python_command(path),
+            )?;
+            execution.stage("resolve_dependencies")?;
+            // The lock belongs to the dependency files it was resolved from. After
+            // those change, uv updates it and keeps every version that still fits.
+            let resolved_from = self.managed_root.join("uv.lock.inputs");
+            let inputs = PIXAL3D_CUDA.dependency_digest();
+            if lockfile.is_file()
+                && std::fs::read(&resolved_from).is_ok_and(|found| found == inputs.as_bytes())
+            {
+                execution.note("Reusing the existing managed CUDA uv.lock.")?;
+            } else {
+                eprintln!(
+                    "[3/4] Resolving the vendored dependency ranges into a private per-install uv.lock…"
+                );
+                let mut lock = self.uv_command(uv);
+                lock.current_dir(&self.managed_root)
+                    .arg("lock")
+                    .arg("--python")
+                    .arg(&python);
+                execution.visible(lock, "uv could not resolve the CUDA dependency lock")?;
+                write_atomically(&resolved_from, inputs.as_bytes())?;
+            }
 
-        execution.stage("sync_dependencies")?;
-        let mut sync = self.uv_command(uv);
-        sync.current_dir(&self.managed_root)
-            .env("UV_PROJECT_ENVIRONMENT", &venv_dir)
-            .args(["sync", "--project"])
-            .arg(&self.managed_root)
-            .arg("--python")
-            .arg(&python)
-            .args(["--locked", "--no-dev", "--no-editable"]);
-        execution.visible(sync, "uv could not install the locked CUDA dependencies")?;
+            execution.stage("sync_dependencies")?;
+            let mut sync = self.uv_command(uv);
+            sync.current_dir(&self.managed_root)
+                .env("UV_PROJECT_ENVIRONMENT", &venv_dir)
+                .args(["sync", "--project"])
+                .arg(&self.managed_root)
+                .arg("--python")
+                .arg(&python)
+                .args(["--locked", "--no-dev", "--no-editable"]);
+            execution.visible(sync, "uv could not install the locked CUDA dependencies")?;
+            Ok(python)
+        };
 
         // Upstream's doctor emits non-sensitive device/runtime diagnostics and
         // executes its FP16/FP32 SDPA finite-value smoke test. Reject CPU-only
         // or incompatible driver environments before making the backend ready.
-        execution.stage("verify_environment")?;
-        let report = self.verify_cuda_environment(&python, execution)?;
-        self.publish_preflight_marker(&report)?;
+        let verify = |python: &PathBuf| {
+            execution.stage("verify_environment")?;
+            let report = self.verify_cuda_environment(python, execution)?;
+            self.publish_preflight_marker(&report)
+        };
+        let python = PIXAL3D_CUDA
+            .marker(&self.runtime_root)
+            .install(execution, install, verify)?;
 
         Ok(RuntimeSetupReport {
             backend_id: "pixal3d-cuda".into(),
@@ -249,26 +253,7 @@ impl Pixal3dCudaRuntimeManager {
             ));
         }
 
-        let marker = self.runtime_root.join("cuda-preflight.json");
-        let temporary = self
-            .runtime_root
-            .join(format!(".cuda-preflight-{}.tmp", Uuid::new_v4()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let write_result = file.write_all(&contents).and_then(|()| file.sync_all());
-        if let Err(error) = write_result {
-            drop(file);
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-        drop(file);
-
-        if let Err(error) = std::fs::rename(&temporary, &marker) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        write_atomically(&self.runtime_root.join("cuda-preflight.json"), &contents)?;
         Ok(())
     }
 
@@ -326,7 +311,7 @@ impl Pixal3dCudaRuntimeManager {
         ModelEnvironment::require(&self.data_root)?;
         self.ensure_source()?;
         let python = self.python_path();
-        if !python.is_file() {
+        if !python.is_file() || !PIXAL3D_CUDA.environment_is_current(&self.runtime_root) {
             return Err(CoreError::OperationUnavailable(
                 "Install the CUDA backend in Studio → Settings → Models first.".into(),
             ));
@@ -426,15 +411,10 @@ impl Pixal3dCudaRuntimeManager {
         if let Err(error) = device {
             missing.push(error.to_string());
         }
-        let environment_ready = cuda_environment_is_ready(
-            &self.python_path(),
-            &self.managed_root.join("uv.lock"),
-            &self.upstream_root.join("pixalcuda/cli.py"),
-            &self.runtime_root.join("cuda-preflight.json"),
-        );
+        let environment_ready = self.environment_ready();
         if !environment_ready {
             missing.push(format!(
-                "Managed CUDA Python environment is missing or incomplete at {}; install the CUDA backend in Studio → Settings → Models.",
+                "Managed CUDA Python environment is missing, incomplete or out of date at {}; install the CUDA backend in Studio → Settings → Models.",
                 self.runtime_root.display()
             ));
         }
@@ -489,6 +469,15 @@ impl Pixal3dCudaRuntimeManager {
             downloads_enabled: supported && environment_ready && !models_downloaded,
             gated_model_access_required: true,
         })
+    }
+
+    fn environment_ready(&self) -> bool {
+        cuda_environment_is_ready(
+            &self.python_path(),
+            &self.managed_root.join("uv.lock"),
+            &self.upstream_root.join("pixalcuda/cli.py"),
+            &self.runtime_root.join("cuda-preflight.json"),
+        ) && PIXAL3D_CUDA.environment_is_current(&self.runtime_root)
     }
 
     pub fn host_supported(&self) -> bool {
@@ -580,6 +569,8 @@ impl Pixal3dCudaRuntimeManager {
         if multiview && !huggingface_download::multiview_files_present(&self.home_path()) {
             return Err(CoreError::OperationUnavailable("Install the optional Pixal3D multiview weights before generating from posed views.".into()));
         }
+        // An update can change the worker source without changing its packages.
+        self.ensure_source()?;
         let python = self.python_path();
         self.verify_cuda_environment(
             &python,
@@ -1213,6 +1204,75 @@ PIXAL_PAYLOAD
             "preserve me"
         );
         assert!(runtime_root.starts_with(&data_root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_pyproject_updates_the_lock_and_requires_setup() {
+        let root = env::temp_dir().join(format!("meshharbor-cuda-stale-{}", Uuid::new_v4()));
+        let (manager, _) = isolated_manager(&root);
+        let runtime_root = &manager.runtime_root;
+        manager.ensure_source().unwrap();
+        let python = runtime_root.join(".venv/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        write_test_script(
+            &python,
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo "Python 3.12.9" ;;
+  -m) echo '{"cuda_available":true,"torch":"2.6.0+cu124","cuda_runtime":"12.4","sdpa_torch.float16":true,"sdpa_torch.float32":true}' ;;
+esac
+"#,
+        );
+        std::fs::write(
+            runtime_root.join(".venv/pyvenv.cfg"),
+            "include-system-site-packages = false\n",
+        )
+        .unwrap();
+        // Like uv, `sync --locked` refuses a lock made from other requirements.
+        let uv = root.join("uv");
+        write_test_script(
+            &uv,
+            r#"#!/bin/sh
+inputs="$(cat pyproject.toml ../upstream/pyproject.toml | cksum)"
+echo "$1" >> "$HOME/uv.log"
+case "$1" in
+  lock) echo "$inputs" > uv.lock ;;
+  sync) [ "$inputs" = "$(cat uv.lock)" ] || exit 2 ;;
+esac
+"#,
+        );
+        let setup =
+            || manager.setup_environment_with_tools(&uv, "fake NVIDIA GPU", Default::default());
+        let commands = || {
+            let log = manager.home_path().join("uv.log");
+            let commands = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(log).unwrap();
+            commands
+        };
+        setup().unwrap();
+        assert_eq!(commands(), "lock\nsync\n");
+        setup().unwrap();
+        assert_eq!(commands(), "sync\n", "a matching lock is reused");
+        assert!(manager.environment_ready());
+
+        // As an older version left it: its own requirements, lock and preflight.
+        std::fs::write(manager.upstream_root.join("pyproject.toml"), "older").unwrap();
+        std::fs::write(manager.managed_root.join("uv.lock"), "older").unwrap();
+        std::fs::remove_file(manager.managed_root.join("uv.lock.inputs")).unwrap();
+        std::fs::remove_file(runtime_root.join(".meshharbor-environment.json")).unwrap();
+        assert!(!manager.environment_ready());
+        manager.ensure_source().unwrap();
+        assert!(!manager.environment_ready());
+        setup().unwrap();
+        assert_eq!(commands(), "lock\nsync\n");
+        assert!(manager.environment_ready());
+
+        // An unchanged older installation needs nothing.
+        std::fs::remove_file(manager.managed_root.join("uv.lock.inputs")).unwrap();
+        std::fs::remove_file(runtime_root.join(".meshharbor-environment.json")).unwrap();
+        assert!(manager.environment_ready());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

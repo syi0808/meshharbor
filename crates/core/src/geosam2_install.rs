@@ -12,6 +12,7 @@ use crate::{
     command_env::{isolated_command, network_variables},
     external_installer::Installer,
     huggingface_download::{link_snapshot_files, shared_hub_cache},
+    install_marker::{EnvironmentState, InstallMarker},
     job_execution::JobExecution,
     model_environment::ModelEnvironment,
     model_storage::{
@@ -22,7 +23,8 @@ use crate::{
 
 const MANAGED: &str = "runtimes/geosam2-managed";
 const OWNER: &str = ".meshharbor-managed";
-const STAMP: &str = ".environment-verified";
+/// Written by versions that did not use [`InstallMarker`] yet.
+const LEGACY_STAMP: &str = ".environment-verified";
 const ENVIRONMENT_VERSION: &[u8] = b"geosam2-environment-v1\n";
 const REPO: &str = "https://github.com/VAST-AI-Research/GeoSAM2";
 const REVISION: &str = "b5de23c60ab487d407b623d394a1614f9714761c";
@@ -116,7 +118,15 @@ impl Profile {
             && (!matches!(self, Self::Mlx)
                 || managed_file_size(root, &format!("{relative}/sam2-mlx/src/sam2/build.py"))?
                     .is_some())
-            && matches_file(root, &format!("{relative}/{STAMP}"), ENVIRONMENT_VERSION)?
+            && match environment_marker(&root.join(&relative)).state() {
+                EnvironmentState::Current => true,
+                EnvironmentState::Unrecorded => matches_file(
+                    root,
+                    &format!("{relative}/{LEGACY_STAMP}"),
+                    ENVIRONMENT_VERSION,
+                )?,
+                EnvironmentState::Incomplete | EnvironmentState::Stale => false,
+            }
             && WORKER_FILES.iter().all(|(name, contents)| {
                 matches_file(root, &format!("{relative}/worker/{name}"), contents).unwrap_or(false)
             }))
@@ -153,6 +163,79 @@ impl Profile {
         })
     }
 
+    fn prepare_environment(self, root: &Path, installer: &Installer<'_>) -> CoreResult<()> {
+        let Installer {
+            runtime, execution, ..
+        } = *installer;
+        let source = runtime.join("source");
+        let mlx_source = runtime.join("sam2-mlx");
+        let worker = runtime.join("worker");
+        let python = runtime.join(".venv/bin/python");
+        environment_marker(runtime).install(
+            execution,
+            || {
+                execution.stage("prepare_source")?;
+                installer.checkout(&source, REPO, REVISION, false)?;
+                if matches!(self, Self::Mlx) {
+                    installer.checkout(
+                        &mlx_source,
+                        SEGMENT_ANYTHING_MLX_REPO,
+                        SEGMENT_ANYTHING_MLX_REVISION,
+                        false,
+                    )?;
+                }
+                fs::create_dir_all(&worker)?;
+                for (name, bytes) in WORKER_FILES {
+                    managed_file_size(root, &format!("{}/worker/{name}", self.relative()))?;
+                    fs::write(worker.join(name), bytes)?;
+                }
+                execution.stage("install_dependencies")?;
+                installer.venv(&runtime.join(".venv"), "3.12")?;
+                match self {
+                    Self::Mlx => installer.pip(
+                        &python,
+                        &["torch==2.15.0", "torchvision==0.29.2", "mlx==0.31.2"],
+                    )?,
+                    Self::Cuda => installer.pip(
+                        &python,
+                        &[
+                            "torch==2.6.0",
+                            "torchvision==0.21.0",
+                            "--index-url",
+                            "https://download.pytorch.org/whl/cu124",
+                        ],
+                    )?,
+                }
+                installer.pip(&python, DEPENDENCIES)
+            },
+            |()| {
+                execution.stage("verify_environment")?;
+                let mut paths = vec![worker.clone(), source.clone()];
+                if matches!(self, Self::Mlx) {
+                    paths.push(mlx_source.clone());
+                }
+                let check_device = match self {
+                    Self::Mlx => {
+                        "import mlx.core as mx; from mlx_backend import Network; mx.set_default_device(mx.gpu); mx.eval(mx.ones(1) + 1)"
+                    }
+                    Self::Cuda => {
+                        "import torch; assert torch.cuda.is_available(), 'NVIDIA CUDA unavailable to PyTorch'; torch.ones(1, device='cuda').sum().item()"
+                    }
+                };
+                let paths = std::env::join_paths(paths)
+                    .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+                let mut command = installer.command(&python);
+                command.env("PYTHONPATH", paths).args([
+                    "-c",
+                    &format!(
+                        "from repart import configure_upstream; configure_upstream(); import inference; {check_device}"
+                    ),
+                ]);
+                execution.visible(command, "GeoSAM2 backend preflight failed")
+            },
+        )
+    }
+
     pub(crate) fn install(self, root: &Path, execution: JobExecution<'_>) -> CoreResult<Value> {
         self.require_supported(root)?;
         execution.stage("prepare_runtime")?;
@@ -168,66 +251,7 @@ impl Profile {
             }
             fs::create_dir_all(runtime.join("home"))?;
             let installer = Installer::new(&runtime, &environment, execution);
-            let source = runtime.join("source");
-            let mlx_source = runtime.join("sam2-mlx");
-            execution.stage("prepare_source")?;
-            installer.checkout(&source, REPO, REVISION, false)?;
-            if matches!(self, Self::Mlx) {
-                installer.checkout(
-                    &mlx_source,
-                    SEGMENT_ANYTHING_MLX_REPO,
-                    SEGMENT_ANYTHING_MLX_REVISION,
-                    false,
-                )?;
-            }
-            let worker = runtime.join("worker");
-            fs::create_dir_all(&worker)?;
-            for (name, bytes) in WORKER_FILES {
-                managed_file_size(&root, &format!("{}/worker/{name}", self.relative()))?;
-                fs::write(worker.join(name), bytes)?;
-            }
-            execution.stage("install_dependencies")?;
-            installer.venv(&runtime.join(".venv"), "3.12")?;
-            let python = runtime.join(".venv/bin/python");
-            match self {
-                Self::Mlx => installer.pip(
-                    &python,
-                    &["torch==2.15.0", "torchvision==0.29.2", "mlx==0.31.2"],
-                )?,
-                Self::Cuda => installer.pip(
-                    &python,
-                    &[
-                        "torch==2.6.0",
-                        "torchvision==0.21.0",
-                        "--index-url",
-                        "https://download.pytorch.org/whl/cu124",
-                    ],
-                )?,
-            }
-            installer.pip(&python, DEPENDENCIES)?;
-            execution.stage("verify_environment")?;
-            let mut paths = vec![worker, source];
-            if matches!(self, Self::Mlx) {
-                paths.push(mlx_source);
-            }
-            let check_device = match self {
-                Self::Mlx => {
-                    "import mlx.core as mx; from mlx_backend import Network; mx.set_default_device(mx.gpu); mx.eval(mx.ones(1) + 1)"
-                }
-                Self::Cuda => {
-                    "import torch; assert torch.cuda.is_available(), 'NVIDIA CUDA unavailable to PyTorch'; torch.ones(1, device='cuda').sum().item()"
-                }
-            };
-            let mut command = installer.command(&python);
-            command
-                .env("PYTHONPATH", std::env::join_paths(paths).map_err(|error| CoreError::InvalidInput(error.to_string()))?)
-                .args(["-c", &format!(
-                    "from repart import configure_upstream; configure_upstream(); import inference; {check_device}"
-                )]);
-            execution.visible(command, "GeoSAM2 backend preflight failed")?;
-            managed_file_size(&root, &format!("{}/{STAMP}", self.relative()))?;
-            execution.checkpoint()?;
-            fs::write(runtime.join(STAMP), ENVIRONMENT_VERSION)?;
+            self.prepare_environment(&root, &installer)?;
         }
         let token = crate::Pixal3dProfile::for_accelerator(self.id()).hf_token(&root);
         let file = install_weights(&root, &environment, &token, execution)?;
@@ -236,6 +260,10 @@ impl Profile {
             "runtime_root": runtime, "model_paths": [file],
         }))
     }
+}
+
+fn environment_marker(runtime: &Path) -> InstallMarker {
+    InstallMarker::new(runtime, &[ENVIRONMENT_VERSION])
 }
 
 fn install_weights(
@@ -456,6 +484,38 @@ mod tests {
             fs::read(external.join(WEIGHTS_NAME)).unwrap(),
             b"unmanaged data"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_update_is_not_installed_even_with_an_older_stamp() {
+        let root = test_directory();
+        ensure_owned(&root).unwrap();
+        let runtime = root.join(Profile::Cuda.relative());
+        for (name, contents) in WORKER_FILES {
+            let path = runtime.join("worker").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        for name in [".venv/bin/python", "source/sam2/build_sam.py"] {
+            let path = runtime.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        fs::write(runtime.join(LEGACY_STAMP), ENVIRONMENT_VERSION).unwrap();
+        assert!(Profile::Cuda.installed(&root).unwrap());
+        let marker = environment_marker(&runtime);
+        let execution = JobExecution::default();
+        marker
+            .install(
+                execution,
+                || Err::<(), _>(CoreError::Cancelled),
+                |()| Ok(()),
+            )
+            .unwrap_err();
+        assert!(!Profile::Cuda.installed(&root).unwrap());
+        marker.install(execution, || Ok(()), |()| Ok(())).unwrap();
+        assert!(Profile::Cuda.installed(&root).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 }

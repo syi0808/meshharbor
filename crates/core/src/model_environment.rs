@@ -11,7 +11,8 @@ use crate::{
     CoreError, CoreResult,
     command_env::{inherited, isolated_command, network_variables},
     huggingface_browser::PACKAGE,
-    job_execution::JobExecution,
+    install_marker::{EnvironmentState, InstallMarker},
+    job_execution::{JobExecution, Probe},
     model_storage::{managed_directory, managed_file_size, symlink_file},
     uv_bootstrap::{
         download_uv_tracked, is_executable, local_tool_dirs, managed_executable, uv_candidates,
@@ -19,7 +20,9 @@ use crate::{
     },
 };
 
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Tests get longer, because a busy computer can take seconds to start a script.
+const PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 const DIRECTORY: &str = "model-environment";
 const DOWNLOADS: &str = "model-environment/downloads";
 const MANIFEST: &str = "model-environment/tools-v2.json";
@@ -113,9 +116,15 @@ impl ModelEnvironment {
             .chain(legacy.uv.iter().cloned())
             .chain([managed_executable(&root)])
             .chain(uv_candidates());
-        detect_tools(&root, uv_sources, &previous, &legacy, |version| {
-            python_candidates(&root, version).collect()
-        })?;
+        let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
+        detect_tools(
+            &root,
+            uv_sources,
+            &previous,
+            &legacy,
+            execution,
+            |version| python_candidates(&root, version).collect(),
+        )?;
         Ok(Self::status(&root))
     }
 
@@ -187,46 +196,52 @@ impl ModelEnvironment {
         }
         write_tools(root, tools)?;
         if !tools.ready(&directory) {
-            execution.stage("install_account_tools")?;
-            let mut venv = tool_command(root, &uv);
-            venv.args([
-                "venv",
-                "--no-project",
-                "--allow-existing",
-                "--no-python-downloads",
-                "--python",
-            ])
-            .arg(
-                tools
-                    .python("3.12")
-                    .as_ref()
-                    .expect("prepared Python interpreter"),
-            )
-            .arg(directory.join("huggingface"));
-            execution.visible(
-                venv,
-                "Could not prepare the shared Hugging Face environment",
-            )?;
+            let install = || {
+                execution.stage("install_account_tools")?;
+                let mut venv = tool_command(root, &uv);
+                venv.args([
+                    "venv",
+                    "--no-project",
+                    "--allow-existing",
+                    "--no-python-downloads",
+                    "--python",
+                ])
+                .arg(
+                    tools
+                        .python("3.12")
+                        .as_ref()
+                        .expect("prepared Python interpreter"),
+                )
+                .arg(directory.join("huggingface"));
+                execution.visible(
+                    venv,
+                    "Could not prepare the shared Hugging Face environment",
+                )?;
 
-            let mut pip = network_tool_command(root, &uv);
-            pip.args(["pip", "install", "--no-python-downloads", "--python"])
-                .arg(hf_python(&directory))
-                .args([
-                    "--default-index",
-                    "https://pypi.org/simple",
-                    "--only-binary",
-                    ":all:",
-                    PACKAGE,
-                ]);
-            execution.visible(pip, "Could not install the shared Hugging Face tool")?;
-
-            execution.stage("verify_environment")?;
-            execution.capture(
-                tool_command(root, &hf_cli(&directory))
-                    .env("HF_HUB_OFFLINE", "1")
-                    .arg("--help"),
-                "Could not verify the shared Hugging Face tool",
-            )?;
+                let mut pip = network_tool_command(root, &uv);
+                pip.args(["pip", "install", "--no-python-downloads", "--python"])
+                    .arg(hf_python(&directory))
+                    .args([
+                        "--default-index",
+                        "https://pypi.org/simple",
+                        "--only-binary",
+                        ":all:",
+                        PACKAGE,
+                    ]);
+                execution.visible(pip, "Could not install the shared Hugging Face tool")
+            };
+            let verify = |(): &()| {
+                execution.stage("verify_environment")?;
+                execution
+                    .capture(
+                        tool_command(root, &hf_cli(&directory))
+                            .env("HF_HUB_OFFLINE", "1")
+                            .arg("--help"),
+                        "Could not verify the shared Hugging Face tool",
+                    )
+                    .map(drop)
+            };
+            account_tools_marker(root).install(execution, install, verify)?;
             tools.account_tools_ready = true;
             execution.begin_commit()?;
             write_tools(root, tools)?;
@@ -421,29 +436,15 @@ fn detect_tools(
     uv_sources: impl IntoIterator<Item = PathBuf>,
     previous: &Tools,
     legacy: &Tools,
+    execution: JobExecution<'_>,
     fallback_python: impl Fn(&str) -> Vec<PathBuf>,
 ) -> CoreResult<()> {
     let downloads = root.join(DOWNLOADS);
-    let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
-    let uv_usable = |path: &Path| {
-        execution
-            .capture(
-                tool_command(root, path).arg("--version"),
-                "Could not run uv",
-            )
-            .is_ok_and(|output| output.starts_with("uv "))
-            && execution
-                .capture(
-                    tool_command(root, path).args([
-                        "python",
-                        "install",
-                        "--offline",
-                        "--no-bin",
-                        "--help",
-                    ]),
-                    "uv does not support private Python installs",
-                )
-                .is_ok()
+    // On a busy machine a probe can run out of time. That must not replace or
+    // discard a tool that an earlier probe accepted.
+    let uv_usable = |path: &Path| match uv_is_usable(root, path, execution) {
+        Some(usable) => usable,
+        None => previous.uv.as_deref() == Some(path),
     };
     let uv = select_tool(
         uv_sources,
@@ -457,7 +458,10 @@ fn detect_tools(
     };
     for version in PYTHONS {
         let alias = downloads.join(python_binary_name(&format!("python{version}")));
-        let usable = |path: &Path| python_is_usable(root, path, version);
+        let usable = |path: &Path| match probe_python(root, path, version, execution) {
+            Some(usable) => usable,
+            None => previous.python(version).as_deref() == Some(path),
+        };
         let mut sources = previous
             .python(version)
             .iter()
@@ -487,18 +491,20 @@ fn detect_tools(
         *tools.python_mut(version) = selected;
     }
     let directory = root.join(DIRECTORY);
-    tools.account_tools_ready = (previous.account_tools_ready || legacy.uv.is_some())
-        && tools.python("3.12").is_some()
+    let state = account_tools_marker(root).state();
+    tools.account_tools_ready = tools.python("3.12").is_some()
         && hf_python(&directory).is_file()
         && hf_cli(&directory).is_file()
-        && execution
-            .capture(
-                tool_command(root, &hf_cli(&directory))
-                    .env("HF_HUB_OFFLINE", "1")
-                    .arg("--help"),
-                "Could not verify the shared Hugging Face tool",
-            )
-            .is_ok();
+        && state != EnvironmentState::Incomplete
+        && match probe_account_tools(root, execution) {
+            Probe::Passed(_) => true,
+            Probe::Failed => false,
+            Probe::TimedOut => {
+                previous.account_tools_ready
+                    || legacy.uv.is_some()
+                    || state == EnvironmentState::Current
+            }
+        };
     write_tools(root, &tools)
 }
 
@@ -593,21 +599,75 @@ fn python_candidates(root: &Path, version: &str) -> impl Iterator<Item = PathBuf
     managed.chain(system)
 }
 
+/// Whether uv works and can install a private Python; `None` if it did not
+/// answer in time.
+fn uv_is_usable(root: &Path, path: &Path, execution: JobExecution<'_>) -> Option<bool> {
+    let version = execution.probe(tool_command(root, path).arg("--version"));
+    if version == Probe::TimedOut {
+        return None;
+    }
+    let install = ["python", "install", "--offline", "--no-bin", "--help"];
+    if !matches!(version, Probe::Passed(output) if output.starts_with("uv ")) {
+        return Some(false);
+    }
+    match execution.probe(tool_command(root, path).args(install)) {
+        Probe::Passed(_) => Some(true),
+        Probe::Failed => Some(false),
+        Probe::TimedOut => None,
+    }
+}
+
+fn probe_account_tools(root: &Path, execution: JobExecution<'_>) -> Probe {
+    execution.probe(
+        tool_command(root, &hf_cli(&root.join(DIRECTORY)))
+            .env("HF_HUB_OFFLINE", "1")
+            .arg("--help"),
+    )
+}
+
+/// Records whether the shared Hugging Face tool was installed completely.
+fn account_tools_marker(root: &Path) -> InstallMarker {
+    InstallMarker::new(&root.join(DIRECTORY), &[b"huggingface-tools-v1"])
+}
+
 fn python_is_usable(root: &Path, path: &Path, version: &str) -> bool {
-    JobExecution::default().with_timeout(PROBE_TIMEOUT).capture(
+    let execution = JobExecution::default().with_timeout(PROBE_TIMEOUT);
+    probe_python(root, path, version, execution) == Some(true)
+}
+
+/// Whether an interpreter has the wanted version and architecture; `None` if it
+/// did not answer in time.
+fn probe_python(
+    root: &Path,
+    path: &Path,
+    version: &str,
+    execution: JobExecution<'_>,
+) -> Option<bool> {
+    let output = match execution.probe(
         tool_command(root, path).args(["-I", "-c",
             "import platform, struct, sys; print(sys.implementation.name, '%d.%d' % sys.version_info[:2], platform.machine().lower(), struct.calcsize('P'), sys.prefix == sys.base_prefix)"]),
-        "Could not inspect Python",
-    ).is_ok_and(|output| {
-        let arch = env::consts::ARCH;
-        let mut fields = output.split_whitespace();
+    ) {
+        Probe::Passed(output) => output,
+        Probe::Failed => return Some(false),
+        Probe::TimedOut => return None,
+    };
+    let arch = env::consts::ARCH;
+    let mut fields = output.split_whitespace();
+    Some(
         fields.next() == Some("cpython")
             && fields.next() == Some(version)
-            && fields.next().is_some_and(|machine| machine == arch || matches!((machine, arch),
-                ("amd64", "x86_64") | ("arm64", "aarch64") | ("i386" | "i686", "x86")))
-            && fields.next().is_some_and(|width| width.parse::<usize>() == Ok(std::mem::size_of::<usize>()))
-            && fields.next() == Some("True")
-    })
+            && fields.next().is_some_and(|machine| {
+                machine == arch
+                    || matches!(
+                        (machine, arch),
+                        ("amd64", "x86_64") | ("arm64", "aarch64") | ("i386" | "i686", "x86")
+                    )
+            })
+            && fields
+                .next()
+                .is_some_and(|width| width.parse::<usize>() == Ok(std::mem::size_of::<usize>()))
+            && fields.next() == Some("True"),
+    )
 }
 
 fn python_binary_name(name: &str) -> String {
@@ -709,6 +769,7 @@ esac
                 [uv.clone()],
                 &Tools::default(),
                 &Tools::default(),
+                JobExecution::default().with_timeout(PROBE_TIMEOUT),
                 |_| Vec::new(),
             )
             .unwrap();
@@ -836,5 +897,80 @@ esac
         let root = Path::new("/data");
         assert_online(&network_tool_command(root, Path::new("/uv")));
         assert_offline(&tool_command(root, Path::new("/uv")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_probe_keeps_working_tools_and_an_interrupted_install_does_not_count() {
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+        let root = env::temp_dir().join(format!("meshharbor-slow-probe-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let root = prepare_directories(&root).unwrap();
+        let directory = root.join(DIRECTORY);
+        let downloads = root.join(DOWNLOADS);
+        let mut selected = Tools {
+            uv: Some(downloads.join("uv-fixture")),
+            python310: Some(downloads.join("python/python3.10")),
+            python312: Some(downloads.join("python/python3.12")),
+            account_tools_ready: true,
+        };
+        // Every tool reads its working directory for a request to be slow.
+        let put_script = |path: &Path, output: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("#!/bin/sh\n[ ! -e slow ] || sleep 4\necho '{output}'\n"),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put_script(selected.uv.as_ref().unwrap(), "uv fixture");
+        for version in PYTHONS {
+            let identity = format!(
+                "cpython {version} {} {} True",
+                env::consts::ARCH,
+                std::mem::size_of::<usize>()
+            );
+            put_script(selected.python(version).as_ref().unwrap(), &identity);
+        }
+        put_script(&hf_python(&directory), "python");
+        put_script(&hf_cli(&directory), "hf");
+        let detect = |timeout: Duration| {
+            let previous = read_selected_tools(&root).unwrap();
+            detect_tools(
+                &root,
+                previous.uv.clone(),
+                &previous,
+                &Tools::default(),
+                JobExecution::default().with_timeout(timeout),
+                |_| Vec::new(),
+            )
+            .unwrap();
+            ModelEnvironment::status(&root).ready
+        };
+
+        write_tools(&root, &selected).unwrap();
+        assert!(detect(PROBE_TIMEOUT));
+        fs::write(directory.join("slow"), "").unwrap();
+        assert!(detect(Duration::from_millis(500)));
+        fs::remove_file(directory.join("slow")).unwrap();
+        assert!(detect(PROBE_TIMEOUT));
+
+        // Older versions stored the timeout as a permanent failure.
+        selected.account_tools_ready = false;
+        write_tools(&root, &selected).unwrap();
+        assert!(detect(PROBE_TIMEOUT));
+
+        account_tools_marker(&root).invalidate().unwrap();
+        assert!(!detect(PROBE_TIMEOUT));
+        put_script(&hf_cli(&directory), "hf");
+        account_tools_marker(&root)
+            .install(JobExecution::default(), || Ok(()), |()| Ok(()))
+            .unwrap();
+        assert!(detect(PROBE_TIMEOUT));
+        fs::write(hf_cli(&directory), "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!detect(PROBE_TIMEOUT));
+        fs::remove_dir_all(root).unwrap();
     }
 }

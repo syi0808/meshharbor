@@ -161,6 +161,28 @@ pub(crate) fn symlink_file(source: &Path, destination: &Path) -> io::Result<()> 
     return Err(ErrorKind::Unsupported.into());
 }
 
+/// Replace a file so that readers and a crash see the old or the new contents,
+/// never a part.
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use io::Write;
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let staged = path.with_file_name(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut file| {
+            file.write_all(contents)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
 pub(crate) fn is_real_directory(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

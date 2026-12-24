@@ -15,10 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoreError, CoreResult, HuggingFaceAccess, HuggingFaceConnection,
+    bundled_source::PIXAL3D_MLX,
     command_env::{isolated_command, network_variables, path_with},
     huggingface_access::{DINO_REVISION, check_connection, check_model_access, require_access},
     huggingface_browser::access_python,
     huggingface_download::{self, DINO_REPO, NAF_SHA256},
+    install_marker::{EnvironmentState, InstallMarker},
     job_execution::JobExecution,
     model_environment::ModelEnvironment,
 };
@@ -88,7 +90,7 @@ impl Pixal3dRuntimeManager {
             .unwrap_or_else(|| data_root.join("runtimes/pixal3d-mlx"));
         let source_root = env::var_os("MESHHARBOR_PIXAL3D_MLX_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| runtime_root.join("source/upstream"));
+            .unwrap_or_else(|| bundled_upstream(&runtime_root));
         Self {
             data_root,
             source_root,
@@ -107,11 +109,29 @@ impl Pixal3dRuntimeManager {
     /// Materialize the first-party source snapshot embedded in the binary
     /// beside the user-managed runtime. This makes installed binaries
     /// independent of the original checkout's `CARGO_MANIFEST_DIR`.
+    ///
+    /// If a developer explicitly overrides the upstream checkout, only the
+    /// reviewed MeshHarbor adapter scripts are written.
     pub fn ensure_source(&self) -> CoreResult<()> {
-        materialize_embedded_source(
-            &self.runtime_root,
-            env::var_os("MESHHARBOR_PIXAL3D_MLX_ROOT").is_none(),
-        )
+        if self.uses_bundled_source() {
+            PIXAL3D_MLX.materialize(&self.runtime_root)
+        } else {
+            PIXAL3D_MLX.materialize_where(&self.runtime_root, |file| !file.starts_with("upstream/"))
+        }
+    }
+
+    fn uses_bundled_source(&self) -> bool {
+        self.source_root == bundled_upstream(&self.runtime_root)
+    }
+
+    /// The record of the managed environment. A developer's own checkout gets a
+    /// record that never matches the bundled source.
+    fn environment_marker(&self) -> InstallMarker {
+        if self.uses_bundled_source() {
+            PIXAL3D_MLX.marker(&self.runtime_root)
+        } else {
+            InstallMarker::new(&self.runtime_root, &[b"developer checkout"])
+        }
     }
 
     pub fn python_path(&self) -> PathBuf {
@@ -182,49 +202,58 @@ impl Pixal3dRuntimeManager {
         std::fs::create_dir_all(&cache_dir)?;
         std::fs::create_dir_all(&home_dir)?;
 
-        let venv_python = prepare_managed_venv(
-            execution,
-            &python_dir,
-            &venv_dir,
-            ModelEnvironment::load(&self.data_root)
-                .as_ref()
-                .map(|environment| environment.python(PYTHON_REQUEST)),
-            || self.uv_command(uv, &home_dir, &cache_dir),
-            |path| self.python_command(path),
-        )?;
+        let install = || {
+            let venv_python = prepare_managed_venv(
+                execution,
+                &python_dir,
+                &venv_dir,
+                ModelEnvironment::load(&self.data_root)
+                    .as_ref()
+                    .map(|environment| environment.python(PYTHON_REQUEST)),
+                || self.uv_command(uv, &home_dir, &cache_dir),
+                |path| self.python_command(path),
+            )?;
 
-        execution.stage("sync_dependencies")?;
-        let mut sync = self.uv_command(uv, &home_dir, &cache_dir);
-        sync.env("UV_PROJECT_ENVIRONMENT", &venv_dir)
-            .arg("sync")
-            .arg("--project")
-            .arg(&self.source_root)
-            .arg("--python")
-            .arg(&venv_python)
-            .args(["--locked", "--no-dev", "--no-editable"]);
-        execution.visible(sync, "uv could not install the pinned MLX dependencies")?;
-
-        execution.stage("verify_environment")?;
-        let mut version_check = self.python_command(&venv_python);
-        version_check.arg("--version");
-        let verified_version = execution.capture(
-            &mut version_check,
-            "Could not verify the created MLX environment",
-        )?;
-        if !verified_version.starts_with("Python 3.12.") {
-            return Err(CoreError::OperationUnavailable(format!(
-                "The managed environment uses unexpected interpreter {verified_version}."
-            )));
-        }
-        let mut import_check = self.python_command(&venv_python);
-        import_check.args([
+            execution.stage("sync_dependencies")?;
+            let mut sync = self.uv_command(uv, &home_dir, &cache_dir);
+            sync.env("UV_PROJECT_ENVIRONMENT", &venv_dir)
+                .arg("sync")
+                .arg("--project")
+                .arg(&self.source_root)
+                .arg("--python")
+                .arg(&venv_python)
+                .args(["--locked", "--no-dev", "--no-editable"]);
+            execution.visible(sync, "uv could not install the pinned MLX dependencies")?;
+            Ok(venv_python)
+        };
+        let verify = |venv_python: &PathBuf| {
+            execution.stage("verify_environment")?;
+            let mut version_check = self.python_command(venv_python);
+            version_check.arg("--version");
+            let verified_version = execution.capture(
+                &mut version_check,
+                "Could not verify the created MLX environment",
+            )?;
+            if !verified_version.starts_with("Python 3.12.") {
+                return Err(CoreError::OperationUnavailable(format!(
+                    "The managed environment uses unexpected interpreter {verified_version}."
+                )));
+            }
+            let mut import_check = self.python_command(venv_python);
+            import_check.args([
             "-c",
             "import mlx, huggingface_hub, safetensors; print('MLX runtime imports are available')",
         ]);
-        execution.capture(
-            &mut import_check,
-            "The locked Python environment was created, but MLX imports failed",
-        )?;
+            execution
+                .capture(
+                    &mut import_check,
+                    "The locked Python environment was created, but MLX imports failed",
+                )
+                .map(drop)
+        };
+        let venv_python = self
+            .environment_marker()
+            .install(execution, install, verify)?;
         Ok(RuntimeSetupReport {
             backend_id: "pixal3d-mlx".into(),
             status: "python_environment_ready_models_not_installed".into(),
@@ -266,9 +295,9 @@ impl Pixal3dRuntimeManager {
         self.ensure_source()?;
         self.validate_source()?;
         let python = self.python_path();
-        if !python.is_file() {
+        if !environment_is_ready(&self.runtime_root, &self.source_root, &python) {
             return Err(CoreError::OperationUnavailable(format!(
-                "Managed Python environment not found at {}. Install the MLX backend in Studio → Settings → Models.",
+                "The managed Python environment at {} is missing or does not match this version. Install the MLX backend in Studio → Settings → Models.",
                 python.display()
             )));
         }
@@ -541,29 +570,21 @@ impl Pixal3dRuntimeManager {
     }
 }
 
-/// Populate a data-directory copy from the source snapshot linked into the
-/// executable. If a developer explicitly overrides the upstream checkout,
-/// only the reviewed MeshHarbor adapter scripts are materialized.
-pub(crate) fn materialize_embedded_source(
-    runtime_root: &Path,
-    include_upstream: bool,
-) -> CoreResult<()> {
-    let source_root = runtime_root.join("source");
-    for (relative, contents) in crate::runtime_bundle::PIXAL3D_MLX_FILES.iter().copied() {
-        if relative.starts_with("upstream/") && !include_upstream {
-            continue;
-        }
-        let target = source_root.join(relative);
-        if target.is_file() && std::fs::read(&target)?.as_slice() == contents {
-            continue;
-        }
-        let parent = target.parent().ok_or_else(|| {
-            CoreError::OperationUnavailable("Embedded backend file has no parent directory.".into())
-        })?;
-        std::fs::create_dir_all(parent)?;
-        std::fs::write(target, contents)?;
+fn bundled_upstream(runtime_root: &Path) -> PathBuf {
+    runtime_root.join("source/upstream")
+}
+
+/// Whether the interpreter exists and, unless a developer supplied it or the
+/// source, has the packages that the bundled source needs.
+pub(crate) fn environment_is_ready(runtime_root: &Path, source_root: &Path, python: &Path) -> bool {
+    if !python.is_file() || !python.starts_with(runtime_root.join(".venv")) {
+        return python.is_file();
     }
-    Ok(())
+    if source_root == bundled_upstream(runtime_root) {
+        PIXAL3D_MLX.environment_is_current(runtime_root)
+    } else {
+        PIXAL3D_MLX.marker(runtime_root).state() != EnvironmentState::Incomplete
+    }
 }
 
 fn huggingface_login_command(executable: &Path, runtime_root: &Path, home: &Path) -> Command {
@@ -741,7 +762,7 @@ mod tests {
     #[test]
     fn embedded_source_is_materialized_under_runtime_data() {
         let root = env::temp_dir().join(format!("meshharbor-embedded-source-{}", Uuid::new_v4()));
-        materialize_embedded_source(&root, true).unwrap();
+        PIXAL3D_MLX.materialize(&root).unwrap();
 
         assert!(root.join("source/upstream/uv.lock").is_file());
         assert!(root.join("source/upstream/LICENSE").is_file());
@@ -752,7 +773,7 @@ mod tests {
         );
 
         // Extraction is idempotent, as runtime setup may be retried.
-        materialize_embedded_source(&root, true).unwrap();
+        PIXAL3D_MLX.materialize(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -779,7 +800,7 @@ mod tests {
             source_root: runtime_root.join("source/upstream"),
             runtime_root: runtime_root.clone(),
         };
-        materialize_embedded_source(&runtime_root, true).unwrap();
+        PIXAL3D_MLX.materialize(&runtime_root).unwrap();
         manager.validate_source().unwrap();
 
         let fake_python = root.join("fake-python");
@@ -943,7 +964,7 @@ esac
             source_root: runtime_root.join("source/upstream"),
             runtime_root: runtime_root.clone(),
         };
-        materialize_embedded_source(&runtime_root, true).unwrap();
+        PIXAL3D_MLX.materialize(&runtime_root).unwrap();
         manager.validate_source().unwrap();
 
         let fake_python = root.join("fake-python");
@@ -1095,6 +1116,69 @@ fi
             JobExecution::default(),
         )
         .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_update_that_changes_locked_packages_asks_for_setup_and_then_is_ready() {
+        let root = env::temp_dir().join(format!("meshharbor-mlx-stale-{}", Uuid::new_v4()));
+        let manager = Pixal3dRuntimeManager {
+            data_root: root.clone(),
+            source_root: root.join("source/upstream"),
+            runtime_root: root.clone(),
+        };
+        PIXAL3D_MLX.materialize(&root).unwrap();
+        let lockfile = manager.source_root.join("uv.lock");
+        let bundled_lock = fs::read(&lockfile).unwrap();
+        let python = root.join(".venv/bin/python");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        write_test_script(&python, "#!/bin/sh\necho 'Python 3.12.9'\n");
+        fs::write(
+            root.join(".venv/pyvenv.cfg"),
+            "include-system-site-packages = false\n",
+        )
+        .unwrap();
+        let uv = root.join("uv");
+        write_test_script(&uv, "#!/bin/sh\n[ ! -e \"$HOME/offline\" ]\n");
+        let ready = || environment_is_ready(&root, &manager.source_root, &python);
+        let marker = root.join(".meshharbor-environment.json");
+
+        // Without a record, the source copy tells which version installed it.
+        fs::remove_file(&marker).unwrap();
+        assert!(ready());
+        fs::write(&lockfile, "the lock of an older version").unwrap();
+        assert!(!ready());
+        // Replacing the source alone must not hide that the packages are old.
+        manager.ensure_source().unwrap();
+        assert_eq!(fs::read(&lockfile).unwrap(), bundled_lock);
+        assert!(!ready());
+        let error = manager.install_models(true, true).unwrap_err();
+        assert!(matches!(error, CoreError::OperationUnavailable(_)));
+
+        let setup = || manager.setup_environment_with_uv(&uv, JobExecution::default());
+        setup().unwrap();
+        assert!(ready());
+        fs::write(manager.home_path().join("offline"), "").unwrap();
+        setup().unwrap_err();
+        assert!(
+            !ready(),
+            "a failed setup must not leave a ready environment"
+        );
+        fs::remove_file(manager.home_path().join("offline")).unwrap();
+        setup().unwrap();
+        assert!(ready());
+
+        // A developer's own interpreter or checkout is not compared.
+        let own_python = root.join("own-python");
+        fs::write(&own_python, "").unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::write(&lockfile, "edited").unwrap();
+        assert!(environment_is_ready(
+            &root,
+            &manager.source_root,
+            &own_python
+        ));
+        assert!(environment_is_ready(&root, &root.join("checkout"), &python));
         fs::remove_dir_all(root).unwrap();
     }
 }

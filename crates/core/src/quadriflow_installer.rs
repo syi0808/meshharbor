@@ -95,13 +95,9 @@ struct ActiveMarker {
     executable_sha256: String,
 }
 
-struct InstallLock(PathBuf);
-
-impl Drop for InstallLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+/// The operating system releases the lock with the file, also after a crash.
+/// The file itself stays: its presence says nothing about a running installer.
+struct InstallLock(#[allow(dead_code)] File);
 
 struct PrivateTempDir {
     path: PathBuf,
@@ -1092,24 +1088,63 @@ fn trim_active_history(directory: &Path) {
 
 fn acquire_lock(base: &Path) -> Result<InstallLock, QuadriFlowInstallError> {
     let path = base.join(".quadriflow-install.lock");
+    if let Some(metadata) = symlink_metadata_optional(&path)?
+        && !metadata.file_type().is_file()
+    {
+        return Err(QuadriFlowInstallError::UnsafeDirectory);
+    }
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(&path) {
-        Ok(mut file) => {
-            let lock = InstallLock(path.clone());
-            file.write_all(b"MeshHarbor QuadriFlow installer lock\n")?;
-            file.sync_all()?;
-            Ok(lock)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without sharing, a second open fails for as long as this one lives.
+        options.share_mode(0);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            return Err(QuadriFlowInstallError::Busy);
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            Err(QuadriFlowInstallError::Busy)
-        }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    lock_exclusively(&file)?;
+    Ok(InstallLock(file))
+}
+
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(unix)]
+fn lock_exclusively(file: &File) -> Result<(), QuadriFlowInstallError> {
+    use std::{
+        ffi::c_int,
+        os::fd::{AsRawFd, RawFd},
+    };
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    unsafe extern "C" {
+        fn flock(fd: RawFd, operation: c_int) -> c_int;
+    }
+
+    // SAFETY: the descriptor belongs to `file`, which outlives the call.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Err(QuadriFlowInstallError::Busy)
+    } else {
+        Err(error.into())
     }
 }
 
@@ -1906,10 +1941,12 @@ mod tests {
     }
 
     #[test]
-    fn create_new_lock_blocks_a_second_installer() {
+    fn only_a_running_installer_blocks_a_second_one() {
         let root = TestRoot::new();
         let base = prepare_install_base(&root.0).unwrap();
-        let _lock = acquire_lock(&base).unwrap();
+        // Left behind by an installer that crashed.
+        fs::write(base.join(".quadriflow-install.lock"), "stale").unwrap();
+        let lock = acquire_lock(&base).unwrap();
         let (manifest, archive) = test_package(
             QuadriFlowPlatform::LinuxX86_64,
             "quadriflow-v1.0.0",
@@ -1928,6 +1965,8 @@ mod tests {
         );
         assert!(matches!(result, Err(QuadriFlowInstallError::Busy)));
         assert!(!fetched);
+        drop(lock);
+        acquire_lock(&base).unwrap();
     }
 
     #[test]

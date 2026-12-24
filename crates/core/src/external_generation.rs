@@ -13,6 +13,7 @@ use crate::{
     command_env::{inherited, isolated_command, path_with},
     generation::run_generation_command_with_input,
     generation_catalog::generation_profile,
+    install_marker::{EnvironmentState, InstallMarker},
     job_execution::JobExecution,
     lato2,
     model_storage::model_path,
@@ -268,6 +269,13 @@ impl ExternalProfile {
         }
     }
 
+    /// Only managed installations have this record. Increase the version when
+    /// environments that are already installed must be built again; a new source
+    /// revision does that by itself.
+    pub(crate) fn environment_marker(&self, root: &Path) -> InstallMarker {
+        InstallMarker::new(root, &[b"environment-v1", self.revision.as_bytes()])
+    }
+
     pub(crate) fn needs_dinov3(&self) -> bool {
         matches!(self.id, "trellis2-mlx" | "trellis2-cuda")
     }
@@ -288,6 +296,19 @@ impl ExternalProfile {
                     )],
                 };
             }
+        }
+
+        if matches!(
+            self.environment_marker(root).state(),
+            EnvironmentState::Incomplete | EnvironmentState::Stale
+        ) {
+            return Readiness {
+                status: "installation_incomplete",
+                missing: vec![format!(
+                    "The last installation of {} did not finish. Install it again; downloaded model files are kept.",
+                    self.id
+                )],
+            };
         }
 
         let mut missing = Vec::new();
@@ -359,7 +380,11 @@ impl ExternalProfile {
     }
 
     pub fn is_ready(&self, data_root: &Path) -> bool {
-        self.host_supported() && self.check_local_files(&self.active_root(data_root)).ready()
+        self.host_supported() && self.local_files_ready(data_root)
+    }
+
+    pub(crate) fn local_files_ready(&self, data_root: &Path) -> bool {
+        self.check_local_files(&self.active_root(data_root)).ready()
     }
 
     pub fn status(&self, data_root: &Path, cuda_supported: bool) -> Value {
