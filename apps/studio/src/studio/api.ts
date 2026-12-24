@@ -1,4 +1,5 @@
 import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import { SubmissionKeys } from './submission-keys.ts';
 
 export const MAX_ASSET_IMPORT_FILES = 10;
 export const MAX_IMAGE_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -689,6 +690,7 @@ export function isMissingResponse(cause: unknown): boolean {
 }
 
 export class MeshHarborApi {
+  private readonly generationKeys = new SubmissionKeys();
   private readonly dashboardHeaders = { 'X-MeshHarbor-Dashboard': 'local-ui-v1' };
 
   private async requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
@@ -952,14 +954,23 @@ export class MeshHarborApi {
     });
   }
 
-  createModelGenerationJob(input: GenerationInput, backendId: string, parameters: GenerationParameters): Promise<Job> {
-    return this.request('/api/v1/generation', {
-      method: 'POST',
-      body: JSON.stringify({
-        input,
-        parameters: { ...parameters, backend_id: backendId },
-      }),
+  async createModelGenerationJob(input: GenerationInput, backendId: string, parameters: GenerationParameters): Promise<Job> {
+    const body = JSON.stringify({
+      input,
+      parameters: { ...parameters, backend_id: backendId },
     });
+    try {
+      const job = await this.request<Job>('/api/v1/generation', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': this.generationKeys.keyFor(body) },
+        body,
+      });
+      this.generationKeys.accepted(body);
+      return job;
+    } catch (cause) {
+      if (cause instanceof ApiResponseError) this.generationKeys.refused(body);
+      throw cause;
+    }
   }
 
   job(jobId: string): Promise<Job> {

@@ -4,6 +4,7 @@ import {
   previewFrameFromBounds,
   shouldPreserveComparisonCamera,
   shouldPreserveSourceTransition,
+  viewStepForKey,
 } from './preview-camera.ts';
 
 test('canonical source bounds center both sides in the same source-space frame', () => {
@@ -42,4 +43,17 @@ test('camera persists only within a comparison group, including late source-to-p
 test('malformed bounds are rejected rather than producing a broken camera fit', () => {
   assert.equal(previewFrameFromBounds({ min: [2, 0, 0], max: [1, 1, 1] }), null);
   assert.equal(previewFrameFromBounds({ min: [0, 0, Number.NaN], max: [1, 1, 1] }), null);
+});
+
+test('viewport keys cover orbit, pan, zoom and fit, and leave other keys alone', () => {
+  const left = viewStepForKey('ArrowLeft', false);
+  const right = viewStepForKey('ArrowRight', false);
+  assert.equal(left.kind, 'orbit');
+  assert.equal(left.azimuth, -right.azimuth);
+  assert.equal(viewStepForKey('ArrowUp', false).polar, -viewStepForKey('ArrowDown', false).polar);
+  assert.deepEqual(viewStepForKey('ArrowUp', true), { kind: 'pan', right: 0, up: 0.05 });
+  assert.equal(viewStepForKey('+', true).scale * viewStepForKey('-', false).scale, 1);
+  assert.deepEqual(viewStepForKey('=', false), viewStepForKey('+', true));
+  assert.deepEqual(viewStepForKey('Home', false), { kind: 'fit' });
+  for (const key of ['Tab', 'Escape', 'Enter', ' ', 'a']) assert.equal(viewStepForKey(key, false), null);
 });

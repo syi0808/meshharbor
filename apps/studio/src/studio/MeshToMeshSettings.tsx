@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { ActionButton } from './ActionButton';
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
@@ -76,11 +77,11 @@ export function MeshToMeshSettings({ models, disabled, running, onRun, onSetup }
         ? 'Change the seed to try a different mesh if topology checks fail.'
         : 'Enter a whole number from 0 to 4,294,967,295.'}</FieldDescription>
     </Field>
-    {!running && <Button className="w-full" disabled={disabled || !model?.ready || !trianglesValid || !seedValid}
+    <ActionButton className="w-full" disabled={disabled || !model?.ready || !trianglesValid || !seedValid}
       onClick={() => { if (model?.ready) onRun({
         backend_id: model.backendId, target_triangles: triangles, atlas_resolution: atlasResolution, seed: seedValue,
       }); }}>
       Run Mesh to Mesh
-    </Button>}
+    </ActionButton>
   </div>;
 }
