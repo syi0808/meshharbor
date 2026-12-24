@@ -1,4 +1,29 @@
 #include "xatlas.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+// stb inflates a whole IDAT stream before it looks at a pixel, so a tiny PNG can
+// ask for gigabytes. Refuse any allocation larger than the declared image needs.
+namespace {
+thread_local size_t png_allocation_limit = SIZE_MAX;
+thread_local bool png_limit_reached = false;
+
+bool png_allocation_allowed(size_t size) {
+    if (size <= png_allocation_limit) return true;
+    png_limit_reached = true;
+    return false;
+}
+void *png_malloc(size_t size) { return png_allocation_allowed(size) ? std::malloc(size) : nullptr; }
+void *png_realloc(void *data, size_t size) {
+    return png_allocation_allowed(size) ? std::realloc(data, size) : nullptr;
+}
+} // namespace
+
+#define STBI_MALLOC(size) png_malloc(size)
+#define STBI_REALLOC(data, size) png_realloc(data, size)
+#define STBI_FREE(data) std::free(data)
 #define STBI_FAILURE_USERMSG
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -17,6 +42,7 @@
 #include <memory>
 #include <string>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 struct MhAtlasResult {
@@ -52,7 +78,16 @@ Image decode_png(const uint8_t *bytes, size_t length) {
     if (!stbi_info_from_memory(bytes, static_cast<int>(length), &width, &height, &channels)
         || width <= 0 || height <= 0 || uint64_t(width) * uint64_t(height) > 16777216ull)
         throw std::runtime_error("PNG dimensions are invalid or exceed the 16M-pixel safety limit");
+    // Room for the compressed data and the largest decoded form of the declared
+    // image. Both buffers double when they grow, so allow twice the size.
+    const size_t sample_bytes = stbi_is_16_bit_from_memory(bytes, static_cast<int>(length)) ? 2 : 1;
+    const size_t decoded_bytes = size_t(width) * size_t(height) * 4 * sample_bytes + size_t(height);
+    png_limit_reached = false;
+    png_allocation_limit = 2 * std::max({length, decoded_bytes, size_t(4096)});
     stbi_uc *decoded = stbi_load_from_memory(bytes, static_cast<int>(length), &image.w, &image.h, &channels, 4);
+    png_allocation_limit = SIZE_MAX;
+    if (!decoded && png_limit_reached)
+        throw std::runtime_error("PNG data expands beyond its declared dimensions");
     if (!decoded) throw std::runtime_error(std::string("PNG decode failed: ") + stbi_failure_reason());
     if (image.w != width || image.h != height || image.w <= 0 || image.h <= 0 || uint64_t(image.w) * uint64_t(image.h) > 16777216ull) {
         stbi_image_free(decoded);
@@ -128,6 +163,59 @@ struct BakedTextures {
     float projection_max_distance = 0.0f, projection_distance_limit = 0.0f;
 };
 
+std::vector<uint8_t> chart_flags(const std::vector<uint32_t> &chart_ids) {
+    return std::vector<uint8_t>(chart_ids.empty() ? 0 : size_t(*std::max_element(chart_ids.begin(), chart_ids.end())) + 1, 0);
+}
+
+// A chart thinner than a texel can miss every texel centre. xatlas then reserves
+// no texels for it, and its triangles would sample unwritten black ones. Shade
+// the texels that bilinear filtering reads along its edges instead, except those
+// that belong to another chart. Charts marked in `rasterized` had texel centres,
+// even if all were rejected. `shade(face, weights, pixel)` writes one texel and
+// returns false to skip it.
+template <class Shade>
+void seed_unrasterized_charts(const std::vector<std::array<float, 2>> &atlas_uv,
+                              const std::vector<uint32_t> &chart_ids, const std::vector<uint32_t> &indices,
+                              int width, int height, std::vector<uint8_t> rasterized,
+                              const std::vector<uint8_t> &covered,
+                              std::vector<int32_t> &owner, std::vector<int32_t> &source,
+                              std::deque<int32_t> &queue, Shade shade) {
+    for (const int32_t pixel : queue) rasterized[owner[pixel]] = 1;
+    for (size_t face = 0; face < indices.size() / 3; ++face) {
+        const int32_t chart = static_cast<int32_t>(chart_ids[indices[face * 3]]);
+        if (rasterized[chart]) continue;
+        float x[3], y[3];
+        for (int corner = 0; corner < 3; ++corner) {
+            x[corner] = atlas_uv[indices[face * 3 + corner]][0] * width;
+            y[corner] = atlas_uv[indices[face * 3 + corner]][1] * height;
+        }
+        auto seed = [&](const std::array<float, 3> &weights) {
+            const int left = static_cast<int>(std::floor(weights[0] * x[0] + weights[1] * x[1] + weights[2] * x[2] - 0.5f));
+            const int top = static_cast<int>(std::floor(weights[0] * y[0] + weights[1] * y[1] + weights[2] * y[2] - 0.5f));
+            for (int py = std::max(0, top); py <= std::min(height - 1, top + 1); ++py)
+                for (int px = std::max(0, left); px <= std::min(width - 1, left + 1); ++px) {
+                    const int32_t pixel = py * width + px;
+                    if (covered[pixel] || source[pixel] >= 0 || (owner[pixel] >= 0 && owner[pixel] != chart)
+                        || !shade(face, weights, static_cast<size_t>(pixel))) continue;
+                    owner[pixel] = chart;
+                    source[pixel] = pixel;
+                    queue.push_back(pixel);
+                }
+        };
+        seed({1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f});
+        for (int from = 0; from < 3; ++from) {
+            const int to = (from + 1) % 3;
+            const int steps = 1 + static_cast<int>(2.0f * std::hypot(x[to] - x[from], y[to] - y[from]));
+            for (int step = 0; step < steps; ++step) {
+                std::array<float, 3> weights{};
+                weights[to] = float(step) / steps;
+                weights[from] = 1.0f - weights[to];
+                seed(weights);
+            }
+        }
+    }
+}
+
 BakedTextures bake_textures(const Image &source_base, const Image &source_mr,
                             const std::vector<std::array<float, 2>> &source_uv,
                             const std::vector<std::array<float, 2>> &atlas_uv,
@@ -194,6 +282,18 @@ BakedTextures bake_textures(const Image &source_base, const Image &source_mr,
             queue.push_back(static_cast<int32_t>(i));
         }
     }
+    seed_unrasterized_charts(atlas_uv, chart_ids, indices, width, height, chart_flags(chart_ids), covered, owner, source, queue,
+        [&](size_t face, const std::array<float, 3> &weights, size_t pixel) {
+            float u = 0, v = 0;
+            for (int corner = 0; corner < 3; ++corner) {
+                const auto &uv = source_uv[xref[indices[face * 3 + corner]]];
+                u += weights[corner] * uv[0];
+                v += weights[corner] * uv[1];
+            }
+            write_pixel(output_base, pixel, sample(source_base, u, v, true));
+            write_pixel(output_mr, pixel, sample(source_mr, u, v, false));
+            return true;
+        });
     const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
     while (!queue.empty()) {
         const int32_t current = queue.front(); queue.pop_front();
@@ -479,6 +579,62 @@ private:
     std::vector<ProjectionNode> nodes_;
 };
 
+enum class ProjectionOutcome { Accepted, NoNormal, NoHit, Backface, Ambiguous };
+
+// Nearest similarly-facing surface. Fails closed next to an opposing shell.
+ProjectionOutcome project_nearest(const ProjectionBvh &bvh, const Vec3 &point, const Vec3 &normal,
+    float distance_limit, float tolerance, ProjectionHit &hit) {
+    if (dot3(normal, normal) < 0.5f) return ProjectionOutcome::NoNormal;
+    const auto result = bvh.query(point, normal, distance_limit, tolerance);
+    if (!std::isfinite(result.nearest.distance2)) return ProjectionOutcome::NoHit;
+    if (result.nearest.normal_dot < 0.25f) return ProjectionOutcome::Backface;
+    if (std::isfinite(result.opposing_distance)
+        && std::abs(result.opposing_distance - std::sqrt(result.nearest.distance2)) <= tolerance)
+        return ProjectionOutcome::Ambiguous;
+    hit = result.nearest;
+    return ProjectionOutcome::Accepted;
+}
+
+// Surface along the face normal, or along the shading normal when that misses.
+ProjectionOutcome project_normal_ray(const ProjectionBvh &bvh, const Vec3 &point, const Vec3 &normal,
+    const Vec3 &face_normal, float distance_limit, float tolerance, ProjectionHit &hit) {
+    if (dot3(face_normal, face_normal) < 0.5f) return ProjectionOutcome::NoNormal;
+    auto safe_ray = [&](const ProjectionBvh::Result &candidate) {
+        return std::isfinite(candidate.nearest.distance2)
+            && candidate.opposing_distance > std::sqrt(candidate.nearest.distance2) + tolerance;
+    };
+    auto result = bvh.query_normal_segment(point, face_normal, face_normal, distance_limit, tolerance);
+    if (!safe_ray(result)) {
+        bool opposing = std::isfinite(result.opposing_distance);
+        const float alignment = dot3(normal, face_normal);
+        if (alignment > 0.5f && alignment < 0.9999f) {
+            const auto alternative = bvh.query_normal_segment(point, normal, face_normal, distance_limit, tolerance);
+            opposing = opposing || std::isfinite(alternative.opposing_distance);
+            if (safe_ray(alternative)) result = alternative;
+        }
+        if (!safe_ray(result)) return opposing ? ProjectionOutcome::Ambiguous : ProjectionOutcome::NoHit;
+    }
+    hit = result.nearest;
+    return ProjectionOutcome::Accepted;
+}
+
+float bounds_diagonal(const float *positions, uint32_t vertex_count) {
+    Vec3 lower = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+    Vec3 upper = {-lower[0], -lower[1], -lower[2]};
+    for (uint32_t i = 0; i < vertex_count; ++i) for (int axis = 0; axis < 3; ++axis) {
+        const float value = positions[size_t(i) * 3 + axis];
+        lower[axis] = std::min(lower[axis], value);
+        upper[axis] = std::max(upper[axis], value);
+    }
+    const float diagonal = std::sqrt(dot3(sub3(upper, lower), sub3(upper, lower)));
+    if (!std::isfinite(diagonal) || diagonal <= 1.0e-12f) throw std::runtime_error("source projection bounds are degenerate");
+    return diagonal;
+}
+
+float ambiguity_distance(float distance_limit, float diagonal, bool normal_rays) {
+    return std::max(distance_limit * (normal_rays ? 0.025f : 0.1f), diagonal * 1.0e-6f);
+}
+
 BakedTextures bake_projected_textures(
     const Image &source_base, const Image &source_mr,
     const float *target_positions, const float *target_normals, uint32_t target_vertex_count,
@@ -492,25 +648,58 @@ BakedTextures bake_projected_textures(
     if (!target_normals || !source_positions || !source_uv || !source_indices)
         throw std::runtime_error("projected rebaking requires target normals and source mesh streams");
     ProjectionBvh bvh(source_positions, source_indices, source_index_count);
-    Vec3 source_lo = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
-    Vec3 source_hi = {-source_lo[0], -source_lo[1], -source_lo[2]};
-    for (uint32_t i = 0; i < source_vertex_count; ++i) for (int axis = 0; axis < 3; ++axis) {
-        const float value = source_positions[size_t(i) * 3 + axis];
-        source_lo[axis] = std::min(source_lo[axis], value);
-        source_hi[axis] = std::max(source_hi[axis], value);
-    }
-    const float diagonal = std::sqrt(dot3(sub3(source_hi, source_lo), sub3(source_hi, source_lo)));
-    if (!std::isfinite(diagonal) || diagonal <= 1.0e-12f) throw std::runtime_error("source projection bounds are degenerate");
+    const float diagonal = bounds_diagonal(source_positions, source_vertex_count);
     const float distance_limit = diagonal * max_distance_ratio;
-    const float ambiguity_tolerance = std::max(distance_limit * (normal_rays ? 0.025f : 0.1f), diagonal * 1.0e-6f);
+    const float ambiguity_tolerance = ambiguity_distance(distance_limit, diagonal, normal_rays);
     const bool has_mr = !source_mr.rgba.empty();
     Image output_base{width, height, std::vector<uint8_t>(size_t(width) * height * 4, 0)};
     Image output_mr{width, height, std::vector<uint8_t>(has_mr ? size_t(width) * height * 4 : 0, 0)};
     std::vector<uint8_t> covered(size_t(width) * height, 0);
     std::vector<uint32_t> pixel_chart(size_t(width) * height, UINT32_MAX);
+    std::vector<uint8_t> attempted_charts = chart_flags(chart_ids);
     BakedTextures result;
     result.projection_distance_limit = distance_limit;
     uint64_t no_normal = 0, no_hit = 0, backface = 0;
+    struct TargetFace { Vec3 points[3], normals[3], normal; };
+    auto load_face = [&](size_t face) {
+        TargetFace target;
+        for (int corner = 0; corner < 3; ++corner) {
+            const uint32_t vertex = xref[indices[face * 3 + corner]];
+            if (vertex >= target_vertex_count)
+                throw std::runtime_error("xatlas returned an out-of-range target vertex reference");
+            const float *point = target_positions + size_t(vertex) * 3, *normal = target_normals + size_t(vertex) * 3;
+            target.points[corner] = {point[0], point[1], point[2]};
+            target.normals[corner] = {normal[0], normal[1], normal[2]};
+        }
+        target.normal = normal_rays ? normalize3(cross3(sub3(target.points[1], target.points[0]),
+            sub3(target.points[2], target.points[0]))) : Vec3{};
+        return target;
+    };
+    auto interpolate = [](const Vec3 (&corners)[3], const std::array<float, 3> &weights) {
+        return add3(scale3(corners[0], weights[0]), add3(scale3(corners[1], weights[1]), scale3(corners[2], weights[2])));
+    };
+    // Project one point of a target face and write the source colour to a texel.
+    auto shade = [&](const TargetFace &target, const std::array<float, 3> &weights, size_t pixel, float &distance) {
+        const Vec3 point = interpolate(target.points, weights);
+        const Vec3 normal = normalize3(interpolate(target.normals, weights));
+        ProjectionHit hit;
+        const auto outcome = normal_rays
+            ? project_normal_ray(bvh, point, normal, target.normal, distance_limit, ambiguity_tolerance, hit)
+            : project_nearest(bvh, point, normal, distance_limit, ambiguity_tolerance, hit);
+        if (outcome != ProjectionOutcome::Accepted) return outcome;
+        const auto &triangle = bvh.triangle(hit.triangle);
+        const uint32_t corners[3] = {triangle.a, triangle.b, triangle.c};
+        float u = 0, v = 0;
+        for (int corner = 0; corner < 3; ++corner) {
+            u += hit.bary[corner] * source_uv[size_t(corners[corner]) * 2];
+            v += hit.bary[corner] * source_uv[size_t(corners[corner]) * 2 + 1];
+        }
+        write_pixel(output_base, pixel, sample(source_base, u, v, true));
+        if (normal_rays) output_base.rgba[pixel * 4 + 3] = 255;
+        if (has_mr) write_pixel(output_mr, pixel, sample(source_mr, u, v, false));
+        distance = std::sqrt(hit.distance2);
+        return outcome;
+    };
     for (size_t face = 0; face < indices.size() / 3; ++face) {
         const uint32_t ids[3] = {indices[face * 3], indices[face * 3 + 1], indices[face * 3 + 2]};
         if (ids[0] >= xref.size() || ids[1] >= xref.size() || ids[2] >= xref.size())
@@ -529,16 +718,7 @@ BakedTextures bake_projected_textures(
         const uint32_t chart = chart_ids[ids[0]];
         if (chart_ids[ids[1]] != chart || chart_ids[ids[2]] != chart)
             throw std::runtime_error("xatlas output triangle spans multiple charts");
-        const uint32_t target_ids[3] = {xref[ids[0]], xref[ids[1]], xref[ids[2]]};
-        if (target_ids[0] >= target_vertex_count || target_ids[1] >= target_vertex_count || target_ids[2] >= target_vertex_count)
-            throw std::runtime_error("xatlas returned an out-of-range target vertex reference");
-        auto load_vector = [&](const float *stream, int corner) {
-            const size_t offset = size_t(target_ids[corner]) * 3;
-            return Vec3{stream[offset], stream[offset + 1], stream[offset + 2]};
-        };
-        const Vec3 points[] = {load_vector(target_positions, 0), load_vector(target_positions, 1), load_vector(target_positions, 2)};
-        const Vec3 normals[] = {load_vector(target_normals, 0), load_vector(target_normals, 1), load_vector(target_normals, 2)};
-        const Vec3 face_normal = normal_rays ? normalize3(cross3(sub3(points[1], points[0]), sub3(points[2], points[0]))) : Vec3{};
+        const TargetFace target = load_face(face);
         for (int py = ymin; py <= ymax; ++py) for (int px = xmin; px <= xmax; ++px) {
             const float qx = px + 0.5f, qy = py + 0.5f;
             const float a = ((x[1] - qx) * (y[2] - qy) - (y[1] - qy) * (x[2] - qx)) / determinant;
@@ -549,48 +729,15 @@ BakedTextures bake_projected_textures(
             if (covered[pixel] || (normal_rays && pixel_chart[pixel] != UINT32_MAX)) continue;
             if (normal_rays) pixel_chart[pixel] = chart;
             ++result.projection_attempted;
-            const Vec3 target_point = add3(scale3(points[0], a), add3(scale3(points[1], b), scale3(points[2], c)));
-            const Vec3 normal = normalize3(add3(scale3(normals[0], a), add3(scale3(normals[1], b), scale3(normals[2], c))));
-            const Vec3 primary_normal = normal_rays ? face_normal : normal;
-            if (dot3(primary_normal, primary_normal) < 0.5f) { ++no_normal; continue; }
-            auto hit = normal_rays
-                ? bvh.query_normal_segment(target_point, face_normal, face_normal, distance_limit, ambiguity_tolerance)
-                : bvh.query(target_point, normal, distance_limit, ambiguity_tolerance);
-            auto safe_ray = [&](const ProjectionBvh::Result &candidate) {
-                return std::isfinite(candidate.nearest.distance2)
-                    && candidate.opposing_distance > std::sqrt(candidate.nearest.distance2) + ambiguity_tolerance;
-            };
-            if (normal_rays && !safe_ray(hit)) {
-                bool opposing = std::isfinite(hit.opposing_distance);
-                const float alignment = dot3(normal, face_normal);
-                if (alignment > 0.5f && alignment < 0.9999f) {
-                    const auto alternative = bvh.query_normal_segment(target_point, normal, face_normal, distance_limit, ambiguity_tolerance);
-                    opposing = opposing || std::isfinite(alternative.opposing_distance);
-                    if (safe_ray(alternative)) hit = alternative;
-                }
-                if (!safe_ray(hit)) {
-                    if (opposing) ++result.projection_ambiguous;
-                    else ++no_hit;
-                    continue;
-                }
+            attempted_charts[chart] = 1;
+            float hit_distance = 0;
+            switch (shade(target, {a, b, c}, pixel, hit_distance)) {
+                case ProjectionOutcome::NoNormal: ++no_normal; continue;
+                case ProjectionOutcome::NoHit: ++no_hit; continue;
+                case ProjectionOutcome::Backface: ++backface; continue;
+                case ProjectionOutcome::Ambiguous: ++result.projection_ambiguous; continue;
+                case ProjectionOutcome::Accepted: break;
             }
-            if (!std::isfinite(hit.nearest.distance2)) {
-                ++no_hit;
-                continue;
-            }
-            const float hit_distance = std::sqrt(hit.nearest.distance2);
-            if (hit.nearest.normal_dot < 0.25f) { ++backface; continue; }
-            if (!normal_rays && std::isfinite(hit.opposing_distance) && std::abs(hit.opposing_distance - hit_distance) <= ambiguity_tolerance) {
-                ++result.projection_ambiguous;
-                continue;
-            }
-            const auto &source_triangle = bvh.triangle(hit.nearest.triangle);
-            const uint32_t tri_ids[3] = {source_triangle.a, source_triangle.b, source_triangle.c};
-            const float u = hit.nearest.bary[0] * source_uv[size_t(tri_ids[0]) * 2] + hit.nearest.bary[1] * source_uv[size_t(tri_ids[1]) * 2] + hit.nearest.bary[2] * source_uv[size_t(tri_ids[2]) * 2];
-            const float v = hit.nearest.bary[0] * source_uv[size_t(tri_ids[0]) * 2 + 1] + hit.nearest.bary[1] * source_uv[size_t(tri_ids[1]) * 2 + 1] + hit.nearest.bary[2] * source_uv[size_t(tri_ids[2]) * 2 + 1];
-            write_pixel(output_base, pixel, sample(source_base, u, v, true));
-            if (normal_rays) output_base.rgba[pixel * 4 + 3] = 255;
-            if (has_mr) write_pixel(output_mr, pixel, sample(source_mr, u, v, false));
             covered[pixel] = 1;
             pixel_chart[pixel] = chart;
             ++result.projection_projected;
@@ -626,6 +773,11 @@ BakedTextures bake_projected_textures(
             queue.push_back(static_cast<int32_t>(i));
         }
     }
+    seed_unrasterized_charts(atlas_uv, chart_ids, indices, width, height, std::move(attempted_charts), covered, owner, source, queue,
+        [&](size_t face, const std::array<float, 3> &weights, size_t pixel) {
+            float distance;
+            return shade(load_face(face), weights, pixel, distance) == ProjectionOutcome::Accepted;
+        });
     const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
     while (!queue.empty()) {
         const int32_t current = queue.front(); queue.pop_front();
@@ -677,7 +829,7 @@ extern "C" int meshharbor_atlas_bake(
     const float *positions, const float *normals, const float *original_uv,
     uint32_t vertex_count, const uint32_t *indices, uint32_t index_count,
     const uint8_t *base_png, size_t base_png_len, const uint8_t *mr_png, size_t mr_png_len,
-    uint32_t resolution, uint32_t padding,
+    uint32_t resolution, uint32_t padding, uint32_t max_texels,
     const float *source_positions, const float *source_uv, uint32_t source_vertex_count,
     const uint32_t *source_indices, uint32_t source_index_count,
     float max_distance_ratio, float min_coverage, uint32_t normal_rays,
@@ -691,7 +843,7 @@ extern "C" int meshharbor_atlas_bake(
             throw std::runtime_error("invalid atlas input arrays");
         if (resolution < 64 || resolution > 4096 || padding > 64)
             throw std::runtime_error("resolution must be 64..4096 and padding 0..64");
-        if (uint64_t(resolution) * resolution > 16777216ull)
+        if (max_texels > 16777216u || uint64_t(resolution) * resolution > max_texels)
             throw std::runtime_error("requested atlas exceeds the 16M-texel safety limit");
         if (projected && (!std::isfinite(max_distance_ratio) || max_distance_ratio < 0.0001f || max_distance_ratio > 0.05f
             || !std::isfinite(min_coverage) || min_coverage < 0.95f || min_coverage > 1.0f
@@ -768,6 +920,19 @@ extern "C" int meshharbor_atlas_bake(
             }
         } else {
             xatlas::Generate(atlas.get(), {}, pack);
+            // xatlas only aims for the requested resolution and can overshoot it.
+            // Repack at a lower density when that passes the texel limit.
+            for (int attempt = 0; attempt < 6 && atlas->atlasCount == 1; ++attempt) {
+                const float texels = float(atlas->width) * float(atlas->height);
+                if (texels <= float(max_texels)) break;
+                // Prefer a longest side equal to the largest resolution, unless
+                // that wastes much of the limit on a long, thin atlas.
+                const float by_area = std::sqrt(float(max_texels) / texels);
+                const float by_side = std::sqrt(float(max_texels)) / float(std::max(atlas->width, atlas->height));
+                pack.texelsPerUnit = atlas->texelsPerUnit * 0.98f * (by_side > 0.8f * by_area ? by_side : by_area);
+                pack.resolution = 0;
+                xatlas::PackCharts(atlas.get(), pack);
+            }
         }
         if (atlas->atlasCount != 1 || atlas->meshCount != 1 || !atlas->image || !atlas->meshes) {
             throw std::runtime_error("xatlas could not produce one packed image atlas");
@@ -790,7 +955,7 @@ extern "C" int meshharbor_atlas_bake(
             atlas_uv[i] = {mesh.vertexArray[i].uv[0] / atlas->width, mesh.vertexArray[i].uv[1] / atlas->height};
         }
         const int width = static_cast<int>(atlas->width), height = static_cast<int>(atlas->height);
-        if (width <= 0 || height <= 0 || uint64_t(width) * uint64_t(height) > 16777216ull)
+        if (width <= 0 || height <= 0 || uint64_t(width) * uint64_t(height) > max_texels)
             throw std::runtime_error("xatlas output exceeds the 16M-texel processing limit");
         std::vector<std::array<float, 2>> direct_uv;
         if (!projected) {
@@ -850,4 +1015,32 @@ extern "C" void meshharbor_atlas_free(MhAtlasResult *output) {
     std::free(output->uv); std::free(output->xref); std::free(output->indices);
     std::free(output->base_png); std::free(output->mr_png);
     std::memset(output, 0, sizeof(*output));
+}
+
+// The nearest-surface query used for each projected texel, for one point.
+// `outcome` follows ProjectionOutcome; the other outputs are set when it is 0.
+extern "C" int meshharbor_atlas_project_point(
+    const float *point, const float *normal, const float *positions, uint32_t vertex_count,
+    const uint32_t *indices, uint32_t index_count, float max_distance,
+    uint32_t *outcome, uint32_t *triangle, float *barycentric, float *distance,
+    char *error, size_t error_capacity) {
+    try {
+        const ProjectionBvh bvh(positions, indices, index_count);
+        const float tolerance = ambiguity_distance(max_distance, bounds_diagonal(positions, vertex_count), false);
+        ProjectionHit hit;
+        const auto result = project_nearest(bvh, {point[0], point[1], point[2]},
+            normalize3({normal[0], normal[1], normal[2]}), max_distance, tolerance, hit);
+        *outcome = static_cast<uint32_t>(result);
+        if (result != ProjectionOutcome::Accepted) return 0;
+        *triangle = hit.triangle;
+        std::copy(hit.bary.begin(), hit.bary.end(), barycentric);
+        *distance = std::sqrt(hit.distance2);
+        return 0;
+    } catch (const std::exception &exception) {
+        fail(error, error_capacity, exception.what());
+        return 1;
+    } catch (...) {
+        fail(error, error_capacity, "unknown native projection error");
+        return 2;
+    }
 }

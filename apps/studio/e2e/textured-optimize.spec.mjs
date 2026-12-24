@@ -156,10 +156,14 @@ test('Studio rebakes a supported GLB UV atlas and exports both PBR maps', async 
   const before = inspectTexturedGlb(source);
   const after = inspectTexturedGlb(await exportSelectedGlb(page, resultName));
   expect(after.triangles).toBe(before.triangles);
+  // The new maps replace the old ones instead of being stored next to them.
+  expect(after.appearance.images).toHaveLength(before.appearance.images.length);
+  const oldMaterial = before.appearance.materials[0].pbrMetallicRoughness;
   const material = after.appearance.materials[0].pbrMetallicRoughness;
   for (const role of ['baseColorTexture', 'metallicRoughnessTexture']) {
+    const oldImage = before.appearance.images[before.appearance.textures[oldMaterial[role].index].source];
+    expect(after.appearance.images.some(image => image.bytes.equals(oldImage.bytes))).toBe(false);
     const texture = after.appearance.textures[material[role].index];
-    expect(texture.source).toBeGreaterThanOrEqual(before.appearance.images.length);
     const image = after.appearance.images[texture.source];
     expect(image.mimeType).toBe('image/png');
     const { width, height } = PNG.sync.read(image.bytes);
