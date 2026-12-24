@@ -423,6 +423,13 @@ export class MeshHarborApi {
     });
   }
 
+  /** An open response that tells when jobs may have changed. */
+  async events(signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    const response = await this.requestResponse('/api/v1/events', { signal, cache: 'no-store' });
+    if (!response.body) throw new Error('This browser cannot read engine events.');
+    return response.body;
+  }
+
   jobs(limit = 20, options: { includeActive?: boolean; before?: string } = {}): Promise<Job[]> {
     const boundedLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.trunc(limit))) : 20;
     const params = new URLSearchParams({ limit: String(boundedLimit) });

@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 import { PNG } from 'pngjs';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
 async function chooseFile(page, button, name, mimeType, buffer) {
@@ -228,6 +228,7 @@ test('a backend can advertise text input without requiring an image asset', asyn
 });
 
 test('generation uses its explicit reference and opens and selects the new inventory card', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const parameters = (textureOptions, seedDefault) => [
     { id: 'resolution', kind: 'fixed', label: 'Geometry resolution', description: 'Fixed by the profile.', default: 512 },
     { id: 'texture_size', kind: 'choice', label: 'Texture size', description: 'Texture resolution.', default: textureOptions[0], values: textureOptions },
@@ -424,6 +425,7 @@ test('generation uses its explicit reference and opens and selects the new inven
 });
 
 test('generation can be queued, reordered and selected before its preview is ready', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const jobs = [];
   const steps = [];
   let order = [];

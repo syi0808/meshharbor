@@ -298,6 +298,13 @@ fn document() -> Value {
         "Get a job, optionally after waiting for it to finish",
     )
     .query::<JobQuery>();
+    api.add(
+        "get",
+        "/events",
+        "Stream a `jobs` event whenever jobs, their logs, or the generation queue may have changed",
+        200,
+        json!({"text/event-stream": {"schema": {"type": "string"}}}),
+    );
     api.get::<Vec<JobStep>>(
         "/jobs/{job_id}/steps",
         "Get execution steps and command logs",

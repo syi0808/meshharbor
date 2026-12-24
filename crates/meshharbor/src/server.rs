@@ -20,8 +20,8 @@ use crate::{
     asset_export, blender_bridge, browser_login, cloud_generation, data_dir_lock,
     huggingface_status::HuggingFaceStatuses,
     job_api::{
-        api_cancel_job, api_generate_model, api_generation_queue, api_get_job, api_job_steps,
-        api_list_jobs, api_retry_job, api_swap_generation_queue,
+        api_cancel_job, api_events, api_generate_model, api_generation_queue, api_get_job,
+        api_job_steps, api_list_jobs, api_retry_job, api_swap_generation_queue,
     },
     job_scheduler::JobScheduler,
     library, mesh_api, openapi,
@@ -377,6 +377,7 @@ fn api_router_with_statuses(
             post(api_retopology_preflight).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/v1/generation", post(api_generate_model))
+        .route("/api/v1/events", get(api_events))
         .route("/api/v1/jobs", get(api_list_jobs))
         .route(
             "/api/v1/generation/queue",

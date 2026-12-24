@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
 test('running and failed jobs put their status and actions below full-width details', async ({ page, studioOrigin }) => {
@@ -56,6 +56,7 @@ test('running and failed jobs put their status and actions below full-width deta
 });
 
 test('the Jobs panel polls engine activity, keeps stable completed durations, and loads older records', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const now = Date.now();
   const lastFinished = Array.from({ length: 20 }, (_, index) => ({
     id: `job_finished_${index}`, operation: 'mesh.compress', state: 'succeeded', progress: 100,
@@ -119,6 +120,7 @@ test('the Jobs panel polls engine activity, keeps stable completed durations, an
 });
 
 test('a generation moves from Stopping to Stopped and can start a new attempt', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const timestamp = Date.now();
   const record = {
     id: 'job_stop', operation: 'model.generate', state: 'running', progress: 5,
@@ -167,6 +169,7 @@ test('a generation moves from Stopping to Stopped and can start a new attempt', 
 });
 
 test('job details expand saved commands and update logs without closing the step', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const timestamp = String(Date.now());
   const job = {
     id: 'job_setup_logs', operation: 'runtime.pixal3d.setup', state: 'running', progress: 5,
@@ -216,6 +219,7 @@ test('job details expand saved commands and update logs without closing the step
 
 for (const state of ['succeeded', 'failed', 'cancelled']) {
   test('a selected generation outside the latest 20 jobs stops polling when ' + state, async ({ page, studioOrigin }) => {
+    await withoutEngineEvents(page);
     const now = Date.now();
     const pending = {
       id: 'job_selected', operation: 'model.generate', state: 'running', stage: 'shape_hr', progress: 20,
@@ -278,6 +282,7 @@ for (const state of ['succeeded', 'failed', 'cancelled']) {
 }
 
 test('a full page of new completions reopens the history cursor without losing cached jobs', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const now = Date.now();
   const all = Array.from({ length: 45 }, (_, i) => ({
     id: 'finished_' + i, operation: 'mesh.cleanup', state: 'succeeded', progress: 100,
@@ -305,4 +310,23 @@ test('a full page of new completions reopens the history cursor without losing c
   await expect(older).toHaveCount(0);
   expect(cursors).toEqual(['finished_44', 'finished_19', 'finished_39']);
   await expect(history.getByText(/^panel_\d+\.glb$/)).toHaveText(all.map(job => job.input_asset_name));
+});
+
+test('jobs started elsewhere appear at once, without polling while nothing changes', async ({ page, studioOrigin }) => {
+  const headers = { 'X-MeshHarbor-Dashboard': 'local-ui-v1', Origin: studioOrigin };
+  let polls = 0;
+  page.on('request', request => { if (request.url().includes('/api/v1/jobs?')) polls += 1; });
+  await page.goto(studioOrigin);
+  await page.getByRole('banner').getByRole('button', { name: 'Jobs', exact: true }).click();
+  await expect(page.getByText('No finished jobs yet.')).toBeVisible();
+  await page.waitForTimeout(500);
+  const idle = polls;
+  await page.waitForTimeout(4500);
+  expect(polls - idle).toBeLessThanOrEqual(1);
+
+  const upload = await page.request.post(`${studioOrigin}/api/v1/assets?filename=elsewhere.glb`, { headers, data: texturedGlb() });
+  const { id } = await upload.json();
+  const started = await page.request.post(`${studioOrigin}/api/v1/assets/${id}/optimize-rendering`, { headers, data: {} });
+  expect(started.status()).toBe(202);
+  await expect(page.getByRole('region', { name: 'History' }).getByRole('listitem')).toHaveCount(1, { timeout: 4000 });
 });

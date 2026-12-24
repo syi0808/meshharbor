@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
 const readyEnvironment = { ready: true, python_versions: ['3.10', '3.12'] };
@@ -526,6 +526,7 @@ test('refresh results use one global toast across settings and workbench', async
 });
 
 test('on a narrow viewport setup is accessible without an asset and never starts a model download', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   await page.setViewportSize({ width: 390, height: 844 });
   let finishSetup = false;
   let tokenSaved = false;

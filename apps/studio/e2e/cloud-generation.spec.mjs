@@ -1,9 +1,10 @@
 import { expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
 test('connected cloud models are selectable without a local model environment', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const connectedProviders = new Set();
   let models = [];
   const glb = texturedGlb();

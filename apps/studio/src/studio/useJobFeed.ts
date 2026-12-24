@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { cancelJobNotice, generationLabel, isActiveJob, isGenerationOperation, isMissingResponse, LatestRequestGuard, savedJobAssetId, type MeshHarborApi } from './api';
+import { pollEngine, type EngineEvents } from './engine-events';
 import type { AssetBrowserFilters } from './inventory';
 import { JOB_PAGE_SIZE, mergeJobRecords } from './job-activity';
 import { notify } from './notify';
@@ -7,6 +8,7 @@ import type { Asset, Job } from './types';
 
 type JobFeedOptions = {
   api: MeshHarborApi;
+  events: EngineEvents;
   connected: boolean;
   job: Job | null;
   jobRef: RefObject<Job | null>;
@@ -17,7 +19,7 @@ type JobFeedOptions = {
   operationLabel: (operation: string) => string;
 };
 
-export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAsset, onFailure, operationLabel }: JobFeedOptions) {
+export function useJobFeed({ api, events, connected, job, jobRef, assetFiltersRef, onAsset, onFailure, operationLabel }: JobFeedOptions) {
   const [jobSnapshot, setJobSnapshot] = useState<Job[]>([]);
   const [historyPage, setHistoryPage] = useState<Job[]>([]);
   const observedJobStates = useRef(new Map<string, Job['state']>());
@@ -185,34 +187,26 @@ export function useJobFeed({ api, connected, job, jobRef, assetFiltersRef, onAss
 
   useEffect(() => {
     if (!connected) return;
-    let timer: number;
     let stopped = false;
     let unavailable = false;
-    const poll = async () => {
-      window.clearTimeout(timer);
-      if (document.visibilityState === 'visible') {
-        try {
-          if (await refreshRecentJobs()) unavailable = false;
-        } catch (cause) {
-          if (stopped || await onFailure()) return;
-          if (!stopped && !unavailable) notify('error', cause instanceof Error ? cause.message : 'Could not refresh job history.');
-          unavailable = true;
-        }
+    const polling = pollEngine(events, 2000, async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        if (await refreshRecentJobs()) unavailable = false;
+      } catch (cause) {
+        if (stopped || await onFailure()) return false;
+        if (!stopped && !unavailable) notify('error', cause instanceof Error ? cause.message : 'Could not refresh job history.');
+        unavailable = true;
       }
-      if (!stopped) {
-        window.clearTimeout(timer);
-        timer = window.setTimeout(poll, 2000);
-      }
-    };
-    const onVisibilityChange = () => { if (document.visibilityState === 'visible') void poll(); };
-    void poll();
+    });
+    const onVisibilityChange = () => { if (document.visibilityState === 'visible') polling.run(); };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       stopped = true;
-      window.clearTimeout(timer);
+      polling.stop();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [connected, onFailure, refreshRecentJobs]);
+  }, [connected, events, onFailure, refreshRecentJobs]);
 
   return {
     recentJobs, historyJobs, historyPage, jobFeedLoaded, jobFeedFailed, selectedPendingJob, pendingSelectionRef, generationResult,

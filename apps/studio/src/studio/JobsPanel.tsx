@@ -7,6 +7,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
 import { Spinner } from '@/components/ui/spinner';
 import { savedJobAssetId, canRecoverCloudJob, isActiveJob, isGenerationOperation, isJobCancellable, isJobRetryable, type MeshHarborApi } from './api';
+import { pollEngine, type EngineEvents } from './engine-events';
 import { JOB_PAGE_SIZE, formatDuration, generationJobName, jobStage, jobTiming, lastGenerationStage, mergeJobRecords } from './job-activity';
 import { JobListItem } from './JobListItem';
 import { notify } from './notify';
@@ -67,9 +68,10 @@ function olderCursor(page: Job[]) {
   return page.length === JOB_PAGE_SIZE ? page[page.length - 1].id : null;
 }
 
-export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobId, selectedGeneration, connection, loaded, unavailable, resultBlocked, retryBlocked,
+export function JobsPanel({ api, events, jobs, historyPage, localActivities, focusedJobId, selectedGeneration, connection, loaded, unavailable, resultBlocked, retryBlocked,
   operationLabel, onReconnect, onRefresh, onLoadOlder, onViewResult, onStop, onDetails, onRetry }: {
   api: MeshHarborApi;
+  events: EngineEvents;
   jobs: Job[];
   historyPage: Job[];
   localActivities: StudioActivity[];
@@ -135,8 +137,7 @@ export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobI
       return;
     }
     const controller = new AbortController();
-    let timer = 0;
-    async function poll() {
+    const polling = pollEngine(events, 1000, async () => {
       const revision = queueRevision.current;
       if (!queueEditing.current) {
         try {
@@ -146,11 +147,9 @@ export function JobsPanel({ api, jobs, historyPage, localActivities, focusedJobI
           if (!controller.signal.aborted && revision === queueRevision.current) setQueue([]);
         }
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(poll, 1000);
-    }
-    void poll();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [api, connection, hasQueuedGeneration]);
+    });
+    return () => { controller.abort(); polling.stop(); };
+  }, [api, connection, events, hasQueuedGeneration]);
 
   async function moveQueued(job: Job, neighbor: Job) {
     if (queueEditing.current) return;
