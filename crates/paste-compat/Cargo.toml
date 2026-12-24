@@ -1,0 +1,14 @@
+# Stands in for the unmaintained `paste` crate (RUSTSEC-2024-0436), which faer's
+# gemm still needs. Only the optional remesher uses it. See [patch.crates-io] in
+# the workspace manifest.
+[package]
+name = "paste"
+version = "1.0.15"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pastey = "0.2.3"
