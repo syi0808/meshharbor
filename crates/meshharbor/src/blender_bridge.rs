@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     access::blender_key,
     data_dir_lock::DataDirLock,
-    server::{ApiError, AppState},
+    server::{ApiError, AppState, blocking},
 };
 
 const ADDON_FILENAME: &str = "meshharbor_bridge.py";
@@ -193,10 +193,8 @@ async fn send(
     Extension(bridge): Extension<Bridge>,
     Json(request): Json<SendRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let artifact = state
-        .core
-        .store()
-        .get_asset(&request.asset_id)?
+    let asset = blocking(move || state.core.store().get_asset(&request.asset_id)).await?;
+    let artifact = asset
         .ok_or_else(|| CoreError::NotFound("This model version no longer exists.".into()))?
         .artifacts
         .into_iter()

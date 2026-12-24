@@ -12,11 +12,9 @@ use meshharbor_core::{CoreError, LibraryAction, LibraryStatus, MAX_ASSET_BYTES, 
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use tokio::task;
-
 use crate::{
     BoxError, data_dir_lock,
-    server::{ApiError, AppState},
+    server::{ApiError, AppState, blocking},
 };
 
 #[derive(Debug, Subcommand)]
@@ -85,9 +83,7 @@ pub(super) async fn status(
     Query(query): Query<TrashQuery>,
 ) -> Result<Json<LibraryStatus>, ApiError> {
     let status =
-        task::spawn_blocking(move || state.core.store().library_status(query.cursor.as_deref()))
-            .await
-            .map_err(worker_error)??;
+        blocking(move || state.core.store().library_status(query.cursor.as_deref())).await?;
     Ok(Json(status))
 }
 
@@ -96,14 +92,8 @@ pub(super) async fn organize(
     Path(id): Path<String>,
     Json(action): Json<LibraryAction>,
 ) -> Result<Json<meshharbor_core::Asset>, ApiError> {
-    let asset = task::spawn_blocking(move || state.core.store().organize(&id, action))
-        .await
-        .map_err(worker_error)??;
+    let asset = blocking(move || state.core.store().organize(&id, action)).await?;
     Ok(Json(asset))
-}
-
-fn worker_error(_: task::JoinError) -> CoreError {
-    CoreError::OperationUnavailable("Library worker stopped unexpectedly.".into())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -115,7 +105,7 @@ pub(super) async fn api_list_asset_page(
     State(state): State<AppState>,
     Query(query): Query<AssetPageQuery>,
 ) -> Result<Json<meshharbor_core::AssetPage>, ApiError> {
-    let page = task::spawn_blocking(move || {
+    let page = blocking(move || {
         state.core.store().list_assets_page(
             query.limit.unwrap_or(50),
             query.cursor.as_deref(),
@@ -124,8 +114,7 @@ pub(super) async fn api_list_asset_page(
             query.derived,
         )
     })
-    .await
-    .map_err(worker_error)??;
+    .await?;
     Ok(Json(page))
 }
 
@@ -133,7 +122,7 @@ pub(super) async fn api_list_model_page(
     State(state): State<AppState>,
     Query(query): Query<ModelPageQuery>,
 ) -> Result<Json<meshharbor_core::AssetPage>, ApiError> {
-    let page = task::spawn_blocking(move || {
+    let page = blocking(move || {
         state.core.store().list_models_page(
             query.limit.unwrap_or(50),
             query.cursor.as_deref(),
@@ -141,8 +130,7 @@ pub(super) async fn api_list_model_page(
             query.generated,
         )
     })
-    .await
-    .map_err(worker_error)??;
+    .await?;
     Ok(Json(page))
 }
 
@@ -176,11 +164,14 @@ pub(super) async fn api_model_versions(
     Path(model_id): Path<String>,
     Query(query): Query<ModelVersionsQuery>,
 ) -> Result<Json<meshharbor_core::ModelVersionPage>, ApiError> {
-    Ok(Json(state.core.store().list_model_versions(
-        &model_id,
-        query.limit.unwrap_or(20),
-        query.before,
-    )?))
+    let page = blocking(move || {
+        state
+            .core
+            .store()
+            .list_model_versions(&model_id, query.limit.unwrap_or(20), query.before)
+    })
+    .await?;
+    Ok(Json(page))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -194,12 +185,14 @@ pub(super) async fn api_restore_model_version(
     Path(model_id): Path<String>,
     Json(body): Json<RestoreModelVersion>,
 ) -> Result<Json<meshharbor_core::Asset>, ApiError> {
-    Ok(Json(
+    let asset = blocking(move || {
         state
             .core
             .store()
-            .restore_model_version(&model_id, &body.asset_id)?,
-    ))
+            .restore_model_version(&model_id, &body.asset_id)
+    })
+    .await?;
+    Ok(Json(asset))
 }
 
 pub(super) async fn api_import_asset(
@@ -213,36 +206,30 @@ pub(super) async fn api_import_asset(
             MAX_ASSET_BYTES / (1024 * 1024)
         ))));
     }
-    Ok(Json(
-        task::spawn_blocking(move || state.core.import_asset(&query.filename, &body))
-            .await
-            .map_err(worker_error)??,
-    ))
+    let asset = blocking(move || state.core.import_asset(&query.filename, &body)).await?;
+    Ok(Json(asset))
 }
 
 pub(super) async fn api_get_asset(
     State(state): State<AppState>,
     Path(asset_id): Path<String>,
 ) -> Result<Json<meshharbor_core::Asset>, ApiError> {
-    state
-        .core
-        .store()
-        .get_asset(&asset_id)?
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError(CoreError::NotFound(format!(
-                "Asset '{asset_id}' was not found."
-            )))
-        })
+    let asset = blocking(move || {
+        state
+            .core
+            .store()
+            .get_asset(&asset_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Asset '{asset_id}' was not found.")))
+    })
+    .await?;
+    Ok(Json(asset))
 }
 
 pub(super) async fn api_read_artifact(
     State(state): State<AppState>,
     Path(artifact_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let content = task::spawn_blocking(move || state.core.store().read_artifact(&artifact_id))
-        .await
-        .map_err(worker_error)??;
+    let content = blocking(move || state.core.store().read_artifact(&artifact_id)).await?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

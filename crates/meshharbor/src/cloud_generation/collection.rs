@@ -34,9 +34,8 @@ impl Collection<'_> {
         attempt: Attempt,
         started: Instant,
     ) -> CoreResult<Value> {
-        let store = self.core.store();
-        check_cancellation(store, self.job)?;
-        client.check_connection(store)?;
+        check_cancellation(self.core, self.job).await?;
+        client.check_connection(self.core).await?;
         let provider = client.provider;
         let format = output_format(self.options);
         let primary = primary_format(provider, self.options);
@@ -44,7 +43,11 @@ impl Collection<'_> {
             Provider::Tripo => "tripo",
             Provider::Meshy => "meshy",
         };
-        let existing = store.cloud_asset(key, self.task)?;
+        let task = self.task.to_owned();
+        let existing = stored(self.core, self.job, move |store, _| {
+            store.cloud_asset(key, &task)
+        })
+        .await?;
         let mut output = None;
         let asset = if let Some(asset) = existing {
             if asset.metadata["backend"] != self.model.backend
@@ -136,15 +139,15 @@ impl Collection<'_> {
         client: &CloudClient,
         delay: Option<Duration>,
     ) -> CoreResult<(Value, Vec<u8>)> {
-        let store = self.core.store();
-        store.update_running_job_stage(self.job, "wait_for_cloud_task")?;
-        let files = while_active(store, self.job, client.poll(self.task, delay)).await?;
+        set_stage(self.core, self.job, "wait_for_cloud_task").await?;
+        let files = while_active(self.core, self.job, client.poll(self.task, delay)).await?;
         let url = client.download_url(match client.provider {
             Provider::Tripo => &files["model_url"],
             Provider::Meshy => &files["model_urls"]["glb"],
         })?;
-        store.update_running_job_stage(self.job, "download_cloud_model")?;
-        let bytes = while_active(store, self.job, client.download(url, MAX_ASSET_BYTES)).await?;
+        set_stage(self.core, self.job, "download_cloud_model").await?;
+        let bytes =
+            while_active(self.core, self.job, client.download(url, MAX_ASSET_BYTES)).await?;
         Ok((files, bytes))
     }
 
@@ -154,14 +157,14 @@ impl Collection<'_> {
             tokio::task::spawn_blocking(move || core.store().verify_stored_artifact(&file))
                 .await
                 .map_err(|_| CoreError::Conflict("Could not verify stored artifact.".into()))??;
-        check_cancellation(self.core.store(), self.job)?;
+        check_cancellation(self.core, self.job).await?;
         Ok(present)
     }
 
     async fn restore(&self, file: &Artifact, bytes: Vec<u8>) -> CoreResult<()> {
         let (core, job, file) = (self.core.clone(), self.job.to_owned(), file.clone());
         tokio::task::spawn_blocking(move || {
-            check_cancellation(core.store(), &job)?;
+            ensure_active(core.store(), &job)?;
             core.store().restore_missing_artifact(&file, &bytes)
         })
         .await
@@ -175,9 +178,8 @@ impl Collection<'_> {
         output: Option<Value>,
         attempt: Attempt,
     ) -> CoreResult<()> {
-        let store = self.core.store();
-        check_cancellation(store, self.job)?;
-        client.check_connection(store)?;
+        check_cancellation(self.core, self.job).await?;
+        client.check_connection(self.core).await?;
         let format = output_format(self.options);
         let existing = asset.artifacts.iter().find(|a| a.kind == "cloud_export");
         let attempt = if let Some(file) = existing {
@@ -198,12 +200,17 @@ impl Collection<'_> {
             })?;
         let data = match client.provider {
             Provider::Meshy => {
-                store.update_running_job_stage(self.job, "download_cloud_export")?;
+                set_stage(self.core, self.job, "download_cloud_export").await?;
                 let files = match output {
                     Some(files) => files,
-                    None => while_active(store, self.job, client.poll(self.task, None)).await?,
+                    None => while_active(self.core, self.job, client.poll(self.task, None)).await?,
                 };
-                while_active(store, self.job, client.meshy_export(&files, format, limit)).await?
+                while_active(
+                    self.core,
+                    self.job,
+                    client.meshy_export(&files, format, limit),
+                )
+                .await?
             }
             Provider::Tripo => {
                 let (id, delay) = match attempt {
@@ -216,7 +223,7 @@ impl Collection<'_> {
                         (id, None)
                     }
                     Attempt::Submitted(_) => {
-                        store.update_running_job_stage(self.job, "submit_cloud_conversion")?;
+                        set_stage(self.core, self.job, "submit_cloud_conversion").await?;
                         let mut args = Options::from([
                             ("input".into(), json!(self.task)),
                             (
@@ -227,18 +234,22 @@ impl Collection<'_> {
                         if let Some(orientation) = self.options.get("export_orientation") {
                             args.insert("export_orientation".into(), orientation.clone());
                         }
-                        check_cancellation(store, self.job)?;
+                        check_cancellation(self.core, self.job).await?;
                         let (id, delay) = client.submit_task("/models/convert", &args).await?;
                         self.conversion = Some(id.clone());
-                        store.record_cloud_conversion_task(self.job, &id)?;
+                        let accepted = id.clone();
+                        stored(self.core, self.job, move |store, job| {
+                            store.record_cloud_conversion_task(job, &accepted)
+                        })
+                        .await?;
                         (id, delay)
                     }
                 };
-                store.update_running_job_stage(self.job, "wait_for_cloud_conversion")?;
-                let converted = while_active(store, self.job, client.poll(&id, delay)).await?;
+                set_stage(self.core, self.job, "wait_for_cloud_conversion").await?;
+                let converted = while_active(self.core, self.job, client.poll(&id, delay)).await?;
                 let url = client.download_url(&converted["model_url"])?;
-                store.update_running_job_stage(self.job, "download_cloud_export")?;
-                while_active(store, self.job, client.download(url, limit)).await?
+                set_stage(self.core, self.job, "download_cloud_export").await?;
+                while_active(self.core, self.job, client.download(url, limit)).await?
             }
         };
         if let Some(file) = existing {
@@ -335,7 +346,12 @@ pub(crate) async fn recover(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<(StatusCode, Json<Job>), ApiError> {
-    let saved = crate::job_api::read_job_record(&state.core, &id)?;
+    let job = blocking(move || start_recovery(state, &id)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+fn start_recovery(state: AppState, id: &str) -> CoreResult<Job> {
+    let saved = crate::job_api::read_job_record(&state.core, id)?;
     let recovery = Recovery::from_job(&saved)?;
     let provider = recovery.model.provider;
     let key = provider
@@ -362,5 +378,5 @@ pub(crate) async fn recover(
         let result = recovery.run(&client, &state.core, &worker).await;
         crate::job_api::finish_job(&state.core, &worker.id, Ok(result));
     });
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    Ok(job)
 }
