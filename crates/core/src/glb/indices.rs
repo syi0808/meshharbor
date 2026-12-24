@@ -40,16 +40,16 @@ pub(super) fn read_primitive_indices(
     Ok(indices)
 }
 
-struct IndexEncoding {
-    component_type: u32,
+pub(super) struct IndexEncoding {
+    pub(super) component_type: u32,
     element_size: usize,
-    byte_length: usize,
-    minimum: u32,
-    maximum: u32,
+    pub(super) byte_length: usize,
+    pub(super) minimum: u32,
+    pub(super) maximum: u32,
 }
 
 impl IndexEncoding {
-    fn new(indices: &[u32]) -> Result<Self, CoreError> {
+    pub(super) fn new(indices: &[u32]) -> Result<Self, CoreError> {
         let minimum = indices.iter().min().copied().unwrap_or(0);
         let maximum = indices.iter().max().copied().unwrap_or(0);
         // glTF reserves the largest value of each index type for primitive restart.
@@ -77,7 +77,7 @@ impl IndexEncoding {
         })
     }
 
-    fn write(&self, destination: &mut [u8], indices: &[u32]) {
+    pub(super) fn write(&self, destination: &mut [u8], indices: &[u32]) {
         for (bytes, index) in destination.chunks_exact_mut(self.element_size).zip(indices) {
             bytes.copy_from_slice(&index.to_le_bytes()[..self.element_size]);
         }

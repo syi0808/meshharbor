@@ -134,6 +134,16 @@ const JOB_REPORT_SCHEMAS: Record<string, JobReportSchema> = {
       { key: 'output_bytes', label: 'Output size', formatter: 'bytes' },
     ],
   },
+  'mesh.prepare': {
+    title: 'Prepared model',
+    metrics: [
+      { key: 'preset', label: 'Preset', formatter: 'text' },
+      { key: 'triangles_before', label: 'Triangles before', formatter: 'count' },
+      { key: 'triangles_after', label: 'Triangles after', formatter: 'count' },
+      { key: 'input_bytes', label: 'Input size', formatter: 'bytes' },
+      { key: 'output_bytes', label: 'Output size', formatter: 'bytes' },
+    ],
+  },
   'mesh.separate_parts': {
     title: 'Connected parts',
     metrics: [
@@ -282,6 +292,32 @@ function readReportWarnings(object: Record<string, unknown> | null, prefix = '')
   return { available: true, formatIssue, values };
 }
 
+const preparationSteps: Record<string, string> = {
+  'mesh.cleanup': 'Cleanup',
+  'mesh.simplify': 'Simplification',
+  'texture.optimize': 'Texture optimization',
+  'render.optimize': 'Render optimization',
+  'mesh.compact': 'Unused data removal',
+  'mesh.compress': 'Compression',
+};
+
+function preparationLists(report: Record<string, unknown> | null): JobReportList[] {
+  const describe = (key: string, line: (entry: Record<string, unknown>) => string) => ({
+    [key]: Array.isArray(report?.[key]) ? report[key].map(entry => {
+      const object = reportObject(entry);
+      return object && line(object);
+    }) : undefined,
+  });
+  return [
+    reportList(describe('steps', step => {
+      const name = preparationSteps[String(step.step)] ?? String(step.step);
+      return typeof step.skipped === 'string' ? `${name} skipped: ${step.skipped}` : name;
+    }), { key: 'steps', label: 'Steps', formatter: 'text-list' }),
+    reportList(describe('lods', level => `Level ${formatReportField(level.level, 'count')}: ${formatReportField(level.triangles, 'count')} triangles, ${formatReportField(level.byte_size, 'bytes')}`),
+      { key: 'lods', label: 'Detail levels', formatter: 'text-list' }),
+  ];
+}
+
 /** Turn known operation reports into a curated, text-only card model. */
 export function jobResultCardModel(job: Job | null | undefined): JobReportCardModel | null {
   if (!job || job.state !== 'succeeded') return null;
@@ -340,6 +376,7 @@ export function jobResultCardModel(job: Job | null | undefined): JobReportCardMo
       }
     }
   }
+  if (job.operation === 'mesh.prepare') lists.push(...preparationLists(report));
   if (warningFormatIssue && warningValues.length === 0) warningsState = 'unavailable';
 
   return {

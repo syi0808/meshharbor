@@ -70,6 +70,26 @@ pub fn simplify_glb(
     target_triangles: u64,
     max_error: f32,
 ) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
+    simplify(bytes, target_triangles, max_error, true)
+}
+
+/// Like [`simplify_glb`], but comes as close to the triangle target as the error
+/// tolerance allows instead of failing. Returns `None` if nothing was reduced.
+pub(crate) fn reduce_triangles_glb(
+    bytes: &[u8],
+    target_triangles: u64,
+    max_error: f32,
+) -> Result<Option<(Vec<u8>, SimplificationReport)>, CoreError> {
+    let (output, report) = simplify(bytes, target_triangles, max_error, false)?;
+    Ok((report.triangles_after < report.triangles_before).then_some((output, report)))
+}
+
+fn simplify(
+    bytes: &[u8],
+    mut target_triangles: u64,
+    max_error: f32,
+    hard_limit: bool,
+) -> Result<(Vec<u8>, SimplificationReport), CoreError> {
     validate_simplify_options(target_triangles, max_error)?;
     let mut glb = GlbFile::parse(bytes)?;
     validate_static_glb(&glb.document)?;
@@ -114,6 +134,9 @@ pub fn simplify_glb(
         ));
     }
     let primitive_count = primitives.len() as u64;
+    if !hard_limit {
+        target_triangles = target_triangles.max(primitive_count);
+    }
     validate_triangle_budget(target_triangles, total_triangles, primitive_count)?;
     let simplify_primitive = |mesh_index, primitive_index, triangles, guide_colors| {
         let primitive = &array(&meshes[mesh_index], "primitives")[primitive_index];
@@ -184,7 +207,7 @@ pub fn simplify_glb(
     {
         (actual_triangles, per_primitive) = reduce_primitives(false)?;
     }
-    if actual_triangles > target_triangles {
+    if hard_limit && actual_triangles > target_triangles {
         return Err(CoreError::OperationUnavailable(format!(
             "Could not meet the {target_triangles}-triangle limit with the current error tolerance and locked borders (reached {actual_triangles}). Increase the triangle limit or the error tolerance. No result was saved."
         )));
@@ -201,6 +224,11 @@ pub fn simplify_glb(
         }
     }
     let mut warnings = Vec::new();
+    if actual_triangles > target_triangles {
+        warnings.push(format!(
+            "Stopped at {actual_triangles} triangles, above the target of {target_triangles}, to stay within the error tolerance and keep locked borders."
+        ));
+    }
     if !unguided.is_empty() {
         warnings.push(format!(
             "These vertex attributes did not guide the simplification and may look different: {}.",

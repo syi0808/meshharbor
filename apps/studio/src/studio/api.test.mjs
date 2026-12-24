@@ -707,6 +707,17 @@ test('operation result cards expose operation-specific metrics and every report 
       expectedWarnings: ['Texture warning.'],
     },
     {
+      operation: 'mesh.prepare',
+      report: {
+        preset: 'game', triangles_before: 900, triangles_after: 400, input_bytes: 4096, output_bytes: 2048,
+        steps: [{ step: 'mesh.cleanup', report: {} }, { step: 'texture.optimize', skipped: 'No textures.' }],
+        lods: [{ level: 1, artifact_kind: 'lod_1', triangles: 200, byte_size: 1024 }],
+        warnings: ['Preparation warning.'],
+      },
+      labels: ['Preset', 'Triangles before', 'Triangles after', 'Input size', 'Output size'],
+      expectedWarnings: ['Preparation warning.'],
+    },
+    {
       operation: 'mesh.separate_parts',
       report: {
         triangles_before: 3, connected_parts: 2, triangles_per_part: [2, 1],

@@ -1,8 +1,10 @@
 mod mesh;
 mod mesh_operation;
+mod prepare;
 
 pub use mesh::DEFAULT_SIMPLIFY_MAX_ERROR;
 pub use mesh_operation::MeshOperation;
+pub use prepare::MAX_LODS;
 
 use std::{
     path::{Path, PathBuf},

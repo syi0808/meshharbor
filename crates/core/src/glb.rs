@@ -3,6 +3,7 @@
 mod access;
 mod blender;
 mod cleanup;
+mod compact;
 mod compress;
 mod generated;
 mod geometry;
@@ -20,6 +21,7 @@ mod webp;
 pub use blender::{export_embedded_gltf, prepare_blender_glb};
 pub(crate) use cleanup::{MeshCleanupOptions, cleanup_glb_with_options};
 pub use cleanup::{MeshCleanupReport, cleanup_glb};
+pub(crate) use compact::compact_glb;
 pub use compress::{CompressionReport, compress_mesh_glb};
 pub(crate) use generated::validate_generated_glb;
 pub(crate) use geometry::{
@@ -35,7 +37,9 @@ pub(crate) use mlx::compact_mlx_output;
 pub(crate) use optimize::validate_overdraw_threshold;
 pub use optimize::{RenderOptimizationReport, optimize_render_glb};
 pub use simplify::{SimplificationReport, simplify_glb};
-pub(crate) use simplify::{validate_simplify_options, validate_triangle_budget};
+pub(crate) use simplify::{
+    reduce_triangles_glb, validate_simplify_options, validate_triangle_budget,
+};
 pub use textures::TextureFormat;
 pub(crate) use textures::{TextureOptions, optimize_textures_glb};
 

@@ -147,7 +147,7 @@ pub(crate) enum LocalCommand {
         /// Remove duplicate faces for retopology without simplifying the mesh. Requires mesh.cleanup.
         #[arg(long)]
         for_retopology: bool,
-        /// Operation parameters as a JSON object, with the names of the REST API. Use it for operations without their own options, such as texture.optimize.
+        /// Operation parameters as a JSON object, with the names of the REST API. Use it for operations without their own options, such as mesh.prepare.
         #[arg(long, value_parser = parse_cli_json::<serde_json::Map<String, Value>>, conflicts_with_all = ["target_quads", "resolution", "voxel_resolution", "padding", "overdraw_threshold", "for_retopology"])]
         parameters: Option<serde_json::Map<String, Value>>,
         /// Optional new path for a derived GLB or the triangulated retopology preview; existing files are never overwritten.

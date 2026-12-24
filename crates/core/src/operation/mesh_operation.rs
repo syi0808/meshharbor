@@ -19,6 +19,7 @@ pub enum MeshOperation {
     OptimizeRendering,
     Compress,
     OptimizeTextures,
+    Prepare,
 }
 
 struct Definition {
@@ -31,7 +32,7 @@ struct Definition {
 }
 
 impl MeshOperation {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Simplify,
         Self::Cleanup,
         Self::VoxelRemesh,
@@ -41,6 +42,7 @@ impl MeshOperation {
         Self::OptimizeRendering,
         Self::Compress,
         Self::OptimizeTextures,
+        Self::Prepare,
     ];
 
     const fn definition(self) -> &'static Definition {
@@ -107,6 +109,13 @@ impl MeshOperation {
                 category: "texture",
                 summary: "Shrink embedded textures to a size limit and store them as WebP, as KTX2 for GPU compression, or in their original format. Geometry, materials, and animations are unchanged.",
                 version_suffix: "textures-optimized",
+            },
+            Self::Prepare => &Definition {
+                id: "mesh.prepare",
+                title: "Prepare for web or game",
+                category: "export",
+                summary: "Run cleanup, simplification, texture and render optimization, and compression as one job that saves only the final version. The game preset skips compression and adds levels of detail as separate GLB files.",
+                version_suffix: "prepared",
             },
         }
     }

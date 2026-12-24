@@ -137,6 +137,12 @@ pub(crate) enum Mesh {
         #[serde(default)]
         options: actions::OptimizeTextures,
     },
+    /// Run every delivery edit for the web or a game engine and save one version.
+    Prepare {
+        asset_id: String,
+        #[command(flatten)]
+        options: actions::PrepareMesh,
+    },
     Retopology {
         asset_id: String,
         #[arg(long)]
@@ -685,6 +691,11 @@ impl Client {
             Mesh::OptimizeTextures { asset_id, options } => (
                 asset_id,
                 MeshOperation::OptimizeTextures,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::Prepare { asset_id, options } => (
+                asset_id,
+                MeshOperation::Prepare,
                 serde_json::to_value(options)?,
             ),
             Mesh::Retopology {

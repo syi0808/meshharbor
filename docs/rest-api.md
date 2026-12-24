@@ -77,6 +77,7 @@ Send JSON directly to the chosen `POST /assets/{asset_id}/…` endpoint. Success
 | `optimize-rendering` | `{}` or `{"overdraw_threshold":1.05}` |
 | `compress` | `{}` |
 | `optimize-textures` | `{}` or `{"max_size":2048,"format":"webp","quality":85}`; `format` is `webp`, `ktx2`, or `original` |
+| `prepare` | `{"preset":"web"}` or `{"preset":"game"}`, optionally with `target_triangles`, `max_error`, `texture_size`, `texture_format`, and `lods` (0–4) |
 | `retopology`, `retopology-preflight` | `{}` for automatic density, or `{"target_quads":1000}` |
 | `retopology-lato2` | `{}` or `{"backend_id":"lato2-mlx","target_triangles":4000,"atlas_resolution":1024,"seed":42}` |
 
@@ -166,7 +167,7 @@ Job submissions return `202 Accepted` with `state: "running"` and `started_at` s
 
 `texture.optimize` shrinks embedded PNG, JPEG, and WebP textures so that no side exceeds `max_size` (16–8192, default 2048) and never enlarges them. WebP output needs `EXT_texture_webp`. Color maps are lossy at `quality` 1–100 (default 85); normal and data maps lose only their lowest bits. KTX2 output needs `KHR_texture_basisu`, uses ETC1S for color and data maps and UASTC for normal maps, and stays compressed in video memory, but Blender cannot open it. The job fails without a new version if no texture would change.
 
-Generic high-to-low texture baking is not available. Model-install endpoints require explicit large-download and gated-access confirmation. Local generation requires a ready backend and local model files; readiness does not prove quality or general GPU-memory fit.
+`mesh.prepare` runs cleanup, simplification, texture optimization, render optimization, and unused-data removal in memory and saves one version. The `web` preset targets 100,000 triangles and WebP textures and adds meshopt compression. The `game` preset targets 50,000 triangles, keeps PNG and JPEG textures, skips compression, and adds three levels of detail. A preset's own triangle target gives way to `max_error` (default 0.02) with a warning; an explicit `target_triangles` is a hard limit, and the job fails if it cannot be met. Each level of detail is a complete GLB stored on the same version as an artifact named `lod_1`, `lod_2`, and so on, with about half the triangles and half the texture size of the one before. Levels that would look almost the same are left out, and the report's `lods` and `warnings` say so. The report's `steps` lists every edit or why it was skipped. Generic high-to-low texture baking is not available. Model-install endpoints require explicit large-download and gated-access confirmation. Local generation requires a ready backend and local model files; readiness does not prove quality or general GPU-memory fit.
 
 `POST /api/v1/jobs/{job_id}/cancel` stops queued jobs immediately. Running jobs enter `cancelling` until the worker exits, then become `cancelled`. QuadriFlow, LATO.2 inference, generation, and managed runtime commands terminate their worker (process group on Unix); LATO.2 CPU rebaking and other in-process mesh work stop at the next safe checkpoint. An asset already being committed cannot be cancelled. For tracked local generation and mesh edits, the asset, version history and successful job result are committed together; a failed job transition rolls back the asset changes. Runtime caches and partial downloads are retained.
 

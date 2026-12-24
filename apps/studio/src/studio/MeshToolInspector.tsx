@@ -137,6 +137,7 @@ export function MeshToolInspector({
             value={field.draft} aria-invalid={!field.valid} disabled={locked}
             onChange={event => form.setParameter(field.name, event.currentTarget.value)} />
           {!field.valid && <FieldDescription>Enter {field.step === '1' ? 'a whole number' : 'a number'} from {field.min} to {field.max}.</FieldDescription>}
+          {field.valid && field.emptyHint && <FieldDescription>{field.emptyHint}</FieldDescription>}
         </Field>)}
         {tool.id === 'mesh.voxel_remesh' && <Field>
           <FieldLabel htmlFor="voxel-resolution">Voxel resolution</FieldLabel>

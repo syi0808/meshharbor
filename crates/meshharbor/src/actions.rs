@@ -82,6 +82,40 @@ pub(crate) struct OptimizeTextures {
     pub quality: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PreparePreset {
+    /// One compressed GLB with WebP textures and up to 100,000 triangles.
+    Web,
+    /// An uncompressed GLB with up to 50,000 triangles and three levels of detail.
+    Game,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareMesh {
+    #[arg(long, value_enum)]
+    pub preset: PreparePreset,
+    /// Hard triangle limit. The preset's own limit gives way to the error tolerance instead.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triangles: Option<u64>,
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_error: Option<f32>,
+    /// Longest texture side in pixels (16 to 8192, default 2048).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_size: Option<u32>,
+    #[arg(long, value_enum)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_format: Option<TextureFormat>,
+    /// Levels of detail to save besides the model (0 to 4), each with half the triangles.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lods: Option<u32>,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RetopologizeLato2 {

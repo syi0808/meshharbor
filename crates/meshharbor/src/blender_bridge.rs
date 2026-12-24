@@ -198,7 +198,9 @@ async fn send(
         .ok_or_else(|| CoreError::NotFound("This model version no longer exists.".into()))?
         .artifacts
         .into_iter()
-        .find(|artifact| artifact.mime_type == "model/gltf-binary")
+        .find(|artifact| {
+            artifact.mime_type == "model/gltf-binary" && !artifact.kind.starts_with("lod_")
+        })
         .ok_or_else(|| CoreError::InvalidInput("Select a GLB model to send to Blender.".into()))?;
     let mut queue = bridge.queue.lock().unwrap();
     queue.refresh();
