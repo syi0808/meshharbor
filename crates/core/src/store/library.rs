@@ -85,7 +85,7 @@ pub(super) fn require_active_model(tx: &Transaction<'_>, root: &str) -> CoreResu
 
 impl Store {
     pub fn organize(&self, id: &str, action: LibraryAction) -> CoreResult<Asset> {
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let asset = Self::read_asset(&tx, id)?
             .ok_or_else(|| CoreError::NotFound("Library item not found.".into()))?;
@@ -138,7 +138,7 @@ impl Store {
     }
 
     fn read_library_status(&self, cursor: Option<&str>, all: bool) -> CoreResult<LibraryStatus> {
-        let conn = self.scan_reader.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.scan_reader);
         let tx = conn.unchecked_transaction()?;
         // Count shared files once, and only count a file as reclaimable when
         // every reference is in the trash.
@@ -268,7 +268,7 @@ impl Store {
     }
 
     fn purge_with(&self, remove: impl Fn(&Path) -> std::io::Result<()>) -> CoreResult<u64> {
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TEMP TABLE removed(id TEXT PRIMARY KEY);
@@ -357,10 +357,20 @@ impl Store {
                 "Choose a completed MeshHarbor backup.".into(),
             ));
         }
+        // Snapshots are written without a journal. The bundled SQLite can return
+        // stale process memory when a crafted one is present (CVE-2026-119375).
+        for journal in ["meshharbor.sqlite3-wal", "meshharbor.sqlite3-journal"] {
+            if fs::symlink_metadata(backup.join(journal)).is_ok() {
+                return Err(CoreError::InvalidInput(format!(
+                    "This backup contains an unexpected {journal} file. Choose an unmodified MeshHarbor backup."
+                )));
+            }
+        }
         let connection = Connection::open_with_flags(
             backup.join("meshharbor.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        schema::check_version(&connection)?;
         let store = Self::from_connection(backup.into(), connection)?;
         store.snapshot_to(destination)
     }
@@ -375,9 +385,9 @@ impl Store {
         // must never expose a half-restored store or remove a user's directory.
         let staging =
             destination.with_file_name(format!(".meshharbor-snapshot-{}", Uuid::new_v4()));
-        fs::create_dir(&staging)?;
+        private_directory().create(&staging)?;
         let result = self.copy_snapshot(&staging).and_then(|()| {
-            fs::create_dir(destination)?;
+            private_directory().create(destination)?;
             let artifacts = staging.join("artifacts");
             if artifacts.try_exists()? {
                 fs::rename(artifacts, destination.join("artifacts"))?;
@@ -397,7 +407,7 @@ impl Store {
         let db_name = db
             .to_str()
             .ok_or_else(|| CoreError::InvalidInput("Use a UTF-8 destination path.".into()))?;
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute("VACUUM INTO ?1", [db_name])?;
         drop(conn);
         let snapshot =
@@ -590,6 +600,14 @@ mod tests {
         let backup = root.join("snapshot");
         store.backup_snapshot(&backup).unwrap();
         let restored = root.join("restored");
+        let journal = backup.join("meshharbor.sqlite3-wal");
+        fs::write(&journal, b"not written by a backup").unwrap();
+        assert!(matches!(
+            Store::restore_snapshot(&backup, &restored),
+            Err(CoreError::InvalidInput(message)) if message.contains("sqlite3-wal")
+        ));
+        assert!(!restored.exists());
+        fs::remove_file(journal).unwrap();
         Store::restore_snapshot(&backup, &restored).unwrap();
         assert_eq!(
             Store::open(restored)

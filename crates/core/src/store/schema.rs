@@ -1,7 +1,22 @@
 //! Idempotent schema changes for both new libraries and existing stores.
-use super::{Connection, CoreResult, Transaction, TransactionBehavior, library};
+use super::{Connection, CoreError, CoreResult, Transaction, TransactionBehavior, library};
+
+/// Raise this only when an older MeshHarbor could misread or damage the result.
+/// Additive changes that older versions ignore do not need a new number.
+const SCHEMA_VERSION: i64 = 1;
+
+pub(super) fn check_version(connection: &Connection) -> CoreResult<()> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(CoreError::Conflict(
+            "This library was last opened by a newer version of MeshHarbor. Update MeshHarbor to open it.".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn migrate(connection: &mut Connection) -> CoreResult<()> {
+    check_version(connection)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS assets (
                 id TEXT PRIMARY KEY,
@@ -115,6 +130,7 @@ pub(super) fn migrate(connection: &mut Connection) -> CoreResult<()> {
              CREATE TABLE IF NOT EXISTS pending_artifact_deletions (sha256 TEXT PRIMARY KEY);",
         )?;
     library::migrate_model_views(&migration)?;
+    migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     migration.commit()?;
     Ok(())
 }

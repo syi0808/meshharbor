@@ -2,7 +2,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -247,6 +247,54 @@ pub struct Store {
     scan_reader: Mutex<Connection>,
 }
 
+/// Transactions roll back while unwinding, so a panic in one request leaves the
+/// connection usable. Do not let it fail every later request as well.
+fn lock(connection: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    connection.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn private_directory() -> fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
+/// Keep models, prompts and job history private to this OS user. An existing
+/// root is left alone because the user may have chosen a shared directory.
+fn prepare_private_storage(root: &Path, database: &Path) -> CoreResult<()> {
+    let directories = [root.join("artifacts"), root.join("staging")];
+    for directory in &directories {
+        private_directory().recursive(true).create(directory)?;
+    }
+    // SQLite gives its WAL files the mode of the database, so set that first.
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(database)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Libraries from older versions used the umask. Some external drives
+        // have no modes; that must not make a library impossible to open.
+        for (path, mode) in directories
+            .iter()
+            .map(|path| (path.as_path(), 0o700))
+            .chain([(database, 0o600)])
+        {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn data_root(&self) -> &Path {
         &self.root
@@ -255,9 +303,8 @@ impl Store {
     pub fn open(root: impl AsRef<Path>) -> CoreResult<Self> {
         // Workers change their cwd. Resolve relative roots once, without following venv symlinks.
         let root = std::path::absolute(root)?;
-        fs::create_dir_all(root.join("artifacts"))?;
-        fs::create_dir_all(root.join("staging"))?;
         let database = root.join("meshharbor.sqlite3");
+        prepare_private_storage(&root, &database)?;
         let mut connection = Connection::open(&database)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -509,7 +556,7 @@ impl Store {
         let artifact_id = format!("artifact_{}", Uuid::new_v4().simple());
         let created_at = timestamp()?;
         let metadata_json = serde_json::to_string(&metadata)?;
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let model_id = if descriptor.kind == AssetKind::Mesh {
             let source_model_id = match source_asset_id {
@@ -683,7 +730,7 @@ impl Store {
     }
 
     pub fn cloud_asset(&self, provider: &str, task: &str) -> CoreResult<Option<Asset>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         match cloud_asset_id(&conn, provider, task)? {
             Some(id) => Self::read_asset(&conn, &id),
             None => Ok(None),
@@ -700,7 +747,7 @@ impl Store {
         let hash = digest(bytes);
         let path = self.artifact_path_for_hash(&hash);
         let staged = StagedArtifact::prepare(&path, bytes)?;
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if job_state_from_transaction(&tx, job)? != JobState::Running {
             return Err(CoreError::Cancelled);
@@ -735,7 +782,7 @@ impl Store {
         self.write_content_addressed(&path, bytes)?;
         let id = format!("artifact_{}", Uuid::new_v4().simple());
         let created_at = timestamp()?;
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -751,7 +798,7 @@ impl Store {
     }
 
     pub fn get_asset(&self, id: &str) -> CoreResult<Option<Asset>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         Self::read_asset(&conn, id)
     }
 
@@ -829,7 +876,7 @@ impl Store {
     }
 
     pub fn list_assets(&self, limit: usize) -> CoreResult<Vec<Asset>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let transaction = conn.unchecked_transaction()?;
         let ids = {
             let mut statement =
@@ -893,7 +940,7 @@ impl Store {
         } else {
             &self.connection
         };
-        let conn = reader.lock().expect("SQLite mutex poisoned");
+        let conn = lock(reader);
         let transaction = conn.unchecked_transaction()?;
         let asset_ids = {
             let cursor_created_at = match cursor {
@@ -968,7 +1015,7 @@ impl Store {
         before: Option<u64>,
     ) -> CoreResult<ModelVersionPage> {
         let page_size = limit.clamp(1, 100);
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let transaction = conn.unchecked_transaction()?;
         let current_asset_id = transaction
             .query_row(
@@ -1018,7 +1065,7 @@ impl Store {
     }
 
     pub fn restore_model_version(&self, model_id: &str, asset_id: &str) -> CoreResult<Asset> {
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         library::require_active_model(&transaction, model_id)?;
         let written = transaction.execute(
@@ -1088,7 +1135,7 @@ impl Store {
         clause: &'static str,
         params: impl rusqlite::Params,
     ) -> CoreResult<Vec<Job>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let mut statement = conn.prepare_cached(&format!(
             "SELECT j.id,j.operation,j.state,j.input_asset_id,j.parameters_json,j.progress,
                     j.result_json,j.error_json,j.created_at,j.updated_at,j.started_at,j.stage,a.name
@@ -1123,7 +1170,7 @@ impl Store {
     }
 
     pub fn read_artifact(&self, artifact_id: &str) -> CoreResult<ArtifactContent> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let record = conn
             .query_row(
                 "SELECT id,kind,sha256,byte_size,mime_type FROM artifacts WHERE id=?1",
@@ -1151,7 +1198,7 @@ impl Store {
     }
 
     pub fn artifact_path(&self, artifact_id: &str) -> CoreResult<PathBuf> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let hash = conn
             .query_row(
                 "SELECT sha256 FROM artifacts WHERE id=?1",
@@ -1260,7 +1307,7 @@ impl Store {
         } else {
             JobState::Queued
         };
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "INSERT INTO jobs (id,operation,state,input_asset_id,parameters_json,progress,created_at,updated_at,started_at,service_owner)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)",
@@ -1288,7 +1335,7 @@ impl Store {
         let now = timestamp()?;
         let result_json = result.as_ref().map(serde_json::to_string).transpose()?;
         let error_json = error.as_ref().map(serde_json::to_string).transpose()?;
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = job_state_from_transaction(&transaction, id)?;
         if !valid_transition(&current, &next_state) {
@@ -1310,7 +1357,7 @@ impl Store {
     }
 
     pub fn update_running_job_stage(&self, id: &str, stage: &str) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "UPDATE jobs SET stage=?2,updated_at=?3 WHERE id=?1 AND state='running' AND stage IS NOT ?2",
             params![id, stage, timestamp()?],
@@ -1328,7 +1375,7 @@ impl Store {
     }
 
     fn record_cloud_task(&self, id: &str, task_id: &str, field: &str) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let updated = conn.execute(
             "UPDATE jobs SET parameters_json=json_set(parameters_json, ?4, ?2),updated_at=?3
              WHERE id=?1 AND operation='model.generate' AND state IN ('running','cancelling')
@@ -1345,7 +1392,7 @@ impl Store {
 
     pub fn finish_job(&self, id: &str, result: CoreResult<Value>) -> CoreResult<()> {
         let now = timestamp()?;
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = job_state_from_transaction(&transaction, id)?;
         if current.is_terminal() {
@@ -1378,7 +1425,7 @@ impl Store {
     }
 
     pub(crate) fn note_job_step(&self, job_id: &str, message: &str) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "UPDATE job_steps SET message=?2 WHERE id=(SELECT id FROM job_steps WHERE job_id=?1 ORDER BY id DESC LIMIT 1)",
             params![job_id, message],
@@ -1392,7 +1439,7 @@ impl Store {
         argv: &[String],
         cwd: Option<&str>,
     ) -> CoreResult<i64> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "INSERT INTO job_commands(step_id,argv_json,cwd,started_at)
              VALUES ((SELECT id FROM job_steps WHERE job_id=?1 ORDER BY id DESC LIMIT 1),?2,?3,?4)",
@@ -1408,7 +1455,7 @@ impl Store {
         tail: &str,
         truncated: bool,
     ) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             if stderr {
                 "UPDATE job_commands SET stderr=?2,truncated=truncated OR ?3 WHERE id=?1"
@@ -1421,7 +1468,7 @@ impl Store {
     }
 
     pub(crate) fn end_job_command(&self, id: i64, outcome: &str) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "UPDATE job_commands SET ended_at=?2,outcome=?3 WHERE id=?1",
             params![id, timestamp()?, outcome],
@@ -1430,7 +1477,7 @@ impl Store {
     }
 
     pub fn job_steps(&self, job_id: &str) -> CoreResult<Vec<JobStep>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         if !conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE id=?1)",
             [job_id],
@@ -1476,7 +1523,7 @@ impl Store {
     }
 
     pub fn job_cancellation_requested(&self, id: &str) -> CoreResult<bool> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         Ok(conn.query_row(
             "SELECT state IN ('cancelling','cancelled') FROM jobs WHERE id=?1",
             [id],
@@ -1489,7 +1536,7 @@ impl Store {
     }
 
     pub fn request_job_cancellation(&self, id: &str, queued_only: bool) -> CoreResult<Job> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END,
                 progress=CASE state WHEN 'queued' THEN 100 ELSE progress END,updated_at=?2
@@ -1528,7 +1575,7 @@ impl Store {
     }
 
     pub fn active_job_owners(&self) -> CoreResult<Vec<String>> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         let mut statement = conn.prepare(
             "SELECT DISTINCT service_owner FROM jobs WHERE service_owner IS NOT NULL
              AND state IN ('queued','running','validating','cancelling')",
@@ -1539,7 +1586,7 @@ impl Store {
     }
 
     pub fn stop_service_jobs(&self, owner: &str) -> CoreResult<()> {
-        let conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let conn = lock(&self.connection);
         conn.execute(
             "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END,
                 progress=CASE state WHEN 'queued' THEN 100 ELSE progress END,updated_at=?2
@@ -1550,7 +1597,7 @@ impl Store {
     }
 
     fn recover_jobs(&self, scope: Option<Option<&str>>) -> CoreResult<Vec<Job>> {
-        let mut conn = self.connection.lock().expect("SQLite mutex poisoned");
+        let mut conn = lock(&self.connection);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let unfinished_jobs = {
             let mut statement = transaction.prepare(
@@ -1841,6 +1888,85 @@ mod tests {
     pub(super) fn temp_dir() -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("meshharbor-core-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn a_panic_while_holding_the_connection_does_not_break_later_requests() {
+        let root = temp_dir();
+        let store = Store::open(&root).unwrap();
+        let panicked = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut connection = super::lock(&store.connection);
+                    let transaction = connection.transaction().unwrap();
+                    transaction
+                        .execute("INSERT INTO pending_artifact_deletions VALUES ('x')", [])
+                        .unwrap();
+                    panic!("request failed while writing");
+                })
+                .join()
+        });
+        assert!(panicked.is_err() && store.connection.is_poisoned());
+        assert!(store.list_assets(10).unwrap().is_empty());
+        let pending: u32 = super::lock(&store.connection)
+            .query_row("SELECT count(*) FROM pending_artifact_deletions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0, "the interrupted write must be rolled back");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_files_are_private_including_those_from_older_versions() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = temp_dir();
+        let database = root.join("meshharbor.sqlite3");
+        drop(Store::open(&root).unwrap());
+        assert_eq!(mode(&root), 0o700);
+
+        for (path, old) in [
+            (root.clone(), 0o755),
+            (root.join("artifacts"), 0o755),
+            (root.join("staging"), 0o755),
+            (database.clone(), 0o644),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(old)).unwrap();
+        }
+        let store = Store::open(&root).unwrap();
+        store
+            .import_asset("tiny.png", &crate::glb::test_png_with_dimensions(1, 1))
+            .unwrap();
+        assert_eq!(mode(&root.join("artifacts")), 0o700);
+        assert_eq!(mode(&root.join("staging")), 0o700);
+        assert_eq!(mode(&database), 0o600);
+        assert_eq!(mode(&root.join("meshharbor.sqlite3-wal")), 0o600);
+        assert_eq!(mode(&root), 0o755, "an existing root keeps its mode");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_library_from_a_newer_version_is_refused_unchanged() {
+        let root = temp_dir();
+        let store = Store::open(&root).unwrap();
+        super::lock(&store.connection)
+            .pragma_update(None, "user_version", 9_999)
+            .unwrap();
+        drop(store);
+        let Err(CoreError::Conflict(message)) = Store::open(&root) else {
+            panic!("a newer library must be refused");
+        };
+        assert!(message.contains("newer version of MeshHarbor"), "{message}");
+        let version: i64 = Connection::open(root.join("meshharbor.sqlite3"))
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 9_999);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
