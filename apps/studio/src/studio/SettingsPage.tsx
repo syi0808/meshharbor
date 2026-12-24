@@ -76,6 +76,8 @@ interface Props {
   onOpenJobs: () => void;
   onActivityChange: (activity: StudioActivity | null) => void;
   onReconnect: () => void;
+  /** Null when the engine does not require a token. */
+  onForgetToken: (() => void) | null;
   onRefreshJobs: () => Promise<boolean>;
   onThemeChange: (theme: StudioTheme) => void;
   onRuntimeChange: Dispatch<SetStateAction<RuntimeInfo | null>>;
@@ -83,7 +85,7 @@ interface Props {
   onSetupEnvironment: () => void;
 }
 
-export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, connection, busy, theme, jobs, operationLabel, onJobDetails, onVisit, onClose, onOpenJobs, onActivityChange, onReconnect, onRefreshJobs, onThemeChange, onRuntimeChange, onRuntimeAction, onSetupEnvironment }: Props) {
+export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, connection, busy, theme, jobs, operationLabel, onJobDetails, onVisit, onClose, onOpenJobs, onActivityChange, onReconnect, onForgetToken, onRefreshJobs, onThemeChange, onRuntimeChange, onRuntimeAction, onSetupEnvironment }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const removalTrigger = useRef<HTMLButtonElement | null>(null);
   const [checkingAccount, setCheckingAccount] = useState(false);
@@ -293,6 +295,13 @@ export function SettingsPage({ api, section, backendId, runtime, runtimeFailed, 
             notify('success', 'Local status refreshed.');
           })} disabled={disabled}><ArrowsClockwiseIcon aria-hidden="true" /> Refresh status</Button>}
         </div>
+        {section === 'connections' && onForgetToken && <Card role="region" aria-labelledby="engine-access">
+          <CardHeader>
+            <CardTitle className="text-base"><h2 id="engine-access">Local engine access</h2></CardTitle>
+            <CardDescription>This engine requires an API token. It is saved in this browser for this address only.</CardDescription>
+          </CardHeader>
+          <CardFooter><Button variant="outline" size="sm" onClick={onForgetToken}>Forget token</Button></CardFooter>
+        </Card>}
         {section === 'preferences' ? <Card>
           <CardHeader><CardTitle className="text-base"><h2>Appearance</h2></CardTitle></CardHeader>
           <CardContent>

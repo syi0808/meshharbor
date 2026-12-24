@@ -241,7 +241,9 @@ test('partial export shows task IDs and recovers on the same asset without gener
   const confirm = page.getByRole('alertdialog', { name: 'Retry this download?' });
   await expect(confirm).toContainText('does not submit a new generation or conversion');
   await confirm.getByRole('button', { name: 'Retry download' }).click();
-  await expect(page.getByRole('button', { name: 'Export FBX' })).toBeVisible();
+  // This is the first model the page draws, and starting software WebGL can take
+  // several seconds of main-thread time.
+  await expect(page.getByRole('button', { name: 'Export FBX' })).toBeVisible({ timeout: 30_000 });
   expect(posts).toEqual(['/api/v1/jobs/partial/recover-cloud']);
 });
 

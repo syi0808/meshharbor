@@ -1,4 +1,5 @@
 import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import { forgetApiToken, loadApiToken, saveApiToken } from './api-token.ts';
 import { SubmissionKeys } from './submission-keys.ts';
 
 export const MAX_ASSET_IMPORT_FILES = 10;
@@ -689,17 +690,58 @@ export function isMissingResponse(cause: unknown): boolean {
   return cause instanceof ApiResponseError && cause.status === 404;
 }
 
+/** The engine requires a token and did not accept the one sent, if any. */
+export function isUnauthorizedResponse(cause: unknown): boolean {
+  return cause instanceof ApiResponseError && cause.status === 401;
+}
+
+interface EngineHealth {
+  status: string;
+  service: string;
+  /** Older engines do not report this and never require a token. */
+  auth_required?: boolean;
+}
+
 export class MeshHarborApi {
   private readonly generationKeys = new SubmissionKeys();
-  private readonly dashboardHeaders = { 'X-MeshHarbor-Dashboard': 'local-ui-v1' };
+  private authRequired = false;
+  /** Called when the engine refuses a request, and whether it carried a token. */
+  onUnauthorized: ((hadToken: boolean) => void) | null = null;
+
+  private send(path: string, init: RequestInit = {}, token: string | null = null): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set('X-MeshHarbor-Dashboard', 'local-ui-v1');
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    return fetch(path, { ...init, headers, mode: 'cors' });
+  }
+
+  // The token goes out only when the engine asks for one, so a token left over
+  // from an earlier session changes nothing for an engine without that option.
+  private async sendSignedIn(path: string, init?: RequestInit): Promise<Response> {
+    const token = this.authRequired ? loadApiToken() : null;
+    const response = await this.send(path, init, token);
+    if (response.status === 401) {
+      if (token) forgetApiToken(token);
+      this.onUnauthorized?.(token !== null);
+    }
+    return response;
+  }
+
+  /** Tries a token on a real request and keeps it only if the engine accepts it. */
+  async signIn(token: string): Promise<boolean> {
+    const response = await this.send('/api/v1/jobs?limit=1', { cache: 'no-store', signal: AbortSignal.timeout(15_000) }, token);
+    if (response.status === 401) return false;
+    if (!response.ok) throw new ApiResponseError(`${response.status} ${response.statusText}`, response.status);
+    saveApiToken(token);
+    return true;
+  }
 
   private async requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
-    for (const [name, value] of Object.entries(this.dashboardHeaders)) headers.set(name, value);
     if (init.body && !(init.body instanceof Blob) && typeof init.body === 'string') {
       headers.set('Content-Type', 'application/json');
     }
-    const response = await fetch(path, { ...init, headers, mode: 'cors' });
+    const response = await this.sendSignedIn(path, { ...init, headers });
     if (!response.ok) {
       let detail = `${response.status} ${response.statusText}`;
       try {
@@ -718,15 +760,12 @@ export class MeshHarborApi {
     return (await response.json()) as T;
   }
 
-  async health(signal?: AbortSignal): Promise<{ status: string; service: string }> {
-    const response = await fetch('/api/v1/health', {
-      headers: this.dashboardHeaders,
-      mode: 'cors',
-      signal,
-    });
+  async health(signal?: AbortSignal): Promise<EngineHealth> {
+    const response = await this.send('/api/v1/health', { signal });
     if (!response.ok) throw new Error(`MeshHarbor server returned ${response.status}.`);
-    const health = (await response.json()) as { status: string; service: string };
+    const health = (await response.json()) as EngineHealth;
     if (health.service !== 'meshharbor' || health.status !== 'ok') throw new Error('This does not look like a MeshHarbor server.');
+    this.authRequired = health.auth_required === true;
     return health;
   }
 
@@ -919,11 +958,7 @@ export class MeshHarborApi {
   }
 
   private async requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
-    const response = await fetch(path, {
-      headers: this.dashboardHeaders,
-      mode: 'cors',
-      signal,
-    });
+    const response = await this.sendSignedIn(path, { signal });
     if (!response.ok) throw new Error(`Artifact download failed (${response.status}).`);
     return response.blob();
   }
