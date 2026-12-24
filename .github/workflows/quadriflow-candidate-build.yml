@@ -145,42 +145,42 @@ jobs:
           mkdir -p "$RUNNER_TEMP/quadriflow-pre-sign-gate/materials"
 
       - name: Download Linux primary build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_linux_primary.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/quadriflow-pre-sign-gate/linux-primary
 
       - name: Download Linux independent build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_linux_independent.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/quadriflow-pre-sign-gate/linux-independent
 
       - name: Download macOS primary build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_macos_primary.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/quadriflow-pre-sign-gate/macos-primary
 
       - name: Download macOS independent build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_macos_independent.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/quadriflow-pre-sign-gate/macos-independent
 
       - name: Download Windows primary build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_windows_primary.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/quadriflow-pre-sign-gate/windows-primary
 
       - name: Download Windows independent build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build_windows_independent.outputs.artifact_id }}
           merge-multiple: true
@@ -316,14 +316,14 @@ jobs:
           printf 'primary=%s\nindependent=%s\n' "$primary" "$independent" >> "$GITHUB_OUTPUT"
 
       - name: Download the primary unverified candidate by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ steps.select_artifact_ids.outputs.primary }}
           path: ${{ runner.temp }}/quadriflow-candidate/primary
           merge-multiple: true
 
       - name: Download the independent build by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ steps.select_artifact_ids.outputs.independent }}
           path: ${{ runner.temp }}/quadriflow-candidate/independent
@@ -446,7 +446,7 @@ jobs:
           python-version: "3.12.8"
 
       - name: Download the signed candidate without executing it
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: quadriflow-signed-${{ matrix.platform }}
           path: ${{ runner.temp }}/quadriflow-candidate/artifact
@@ -560,7 +560,7 @@ jobs:
             --name "$SIGNED_ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Download the signed candidate by immutable artifact ID
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ steps.select_signed_artifact.outputs.artifact_id }}
           merge-multiple: true
