@@ -38,7 +38,7 @@ GitHub Actions runs formatting, strict Clippy, full workspace tests, and Rust 1.
 
 ## Simplification and UV/baking boundary
 
-The product simplification path uses meshoptimizer with border locking and weighted `NORMAL` / `TEXCOORD_0` metrics when those accessors are compatible. It keeps original UVs, vertex buffers, materials, and embedded textures, so no atlas or texture rebake is needed. The triangle limit applies to the sum of all primitives in the GLB. The engine can redistribute the budget between primitives; if it cannot meet the limit without dropping a primitive or exceeding the error tolerance, the job fails without creating a derived asset.
+The product simplification path uses meshoptimizer with border locking and weighted `NORMAL` / `TEXCOORD_0` / `COLOR_0` metrics when those accessors are compatible. It keeps original UVs, vertex buffers, materials, and embedded textures, so no atlas or texture rebake is needed. The triangle limit applies to the sum of all primitives in the GLB. The engine can redistribute the budget between primitives; if it cannot meet the limit without dropping a primitive or exceeding the error tolerance, the job fails without creating a derived asset.
 
 Cleanup removes defective faces first, then tries the same simplifier on eligible primitives without a triangle target, using a fixed meshoptimizer error tolerance of `0.001`. It retains the cleaned indices if simplification cannot safely reduce them. Blended primitives, opposite-winding duplicate faces, and vertex attributes outside the supported error metric bypass this second pass. The measured error is an estimate, not a visual-equivalence guarantee.
 

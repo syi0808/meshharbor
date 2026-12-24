@@ -9,7 +9,7 @@ pub(crate) use generated::validate_generated_glb;
 use indices::{append_index_accessor, read_primitive_indices};
 pub(crate) use mlx::compact_mlx_output;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::{
     AssetKind, CoreError, RetopologyOptions, RetopologyReport, remesh_triangles_in_worker,
@@ -1457,12 +1457,16 @@ pub(crate) fn cleanup_glb_with_options(
                     primitive,
                     &positions,
                     &cleaned,
-                    0,
-                    CLEANUP_MAX_ERROR,
+                    ReductionGoal {
+                        triangles: 0,
+                        max_error: CLEANUP_MAX_ERROR,
+                        guide_colors: false,
+                    },
                 ) {
-                    Ok(Some((reduced, _))) => {
-                        simplified_removed += ((cleaned.len() - reduced.len()) / 3) as u64;
-                        cleaned = reduced;
+                    Ok(Some(reduction)) => {
+                        simplified_removed +=
+                            ((cleaned.len() - reduction.indices.len()) / 3) as u64;
+                        cleaned = reduction.indices;
                     }
                     Ok(None) | Err(CoreError::OperationUnavailable(_)) => {}
                     Err(error) => return Err(error),
@@ -1909,7 +1913,7 @@ pub fn simplify_glb(
     }
     let primitive_count = primitives.len() as u64;
     validate_triangle_budget(target_triangles, total_triangles, primitive_count)?;
-    let simplify_primitive = |mesh_index, primitive_index, triangle_budget, max_error| {
+    let simplify_primitive = |mesh_index, primitive_index, triangles, guide_colors| {
         let primitive = &array(&meshes[mesh_index], "primitives")[primitive_index];
         let indices = read_primitive_indices(&glb.document, binary, primitive)?;
         let positions = read_primitive_positions(&glb.document, binary, primitive)?;
@@ -1919,47 +1923,64 @@ pub fn simplify_glb(
             primitive,
             &positions,
             &indices,
-            triangle_budget,
-            max_error,
+            ReductionGoal {
+                triangles,
+                max_error,
+                guide_colors,
+            },
         )
     };
     let extra_budget = u128::from(target_triangles - primitive_count);
     let extra_triangles = u128::from(total_triangles - primitive_count);
-    let mut accumulated_triangles = 0u128;
-    let mut allocated_budget = 0u128;
-    let mut actual_triangles = 0u64;
-    let mut per_primitive = Vec::with_capacity(primitives.len());
-    for (mesh_index, primitive_index, original_count) in primitives {
-        accumulated_triangles += u128::from(original_count - 1);
-        let cumulative_budget = accumulated_triangles * extra_budget / extra_triangles;
-        let budget = (1 + cumulative_budget - allocated_budget) as usize;
-        allocated_budget = cumulative_budget;
-        let result = simplify_primitive(mesh_index, primitive_index, budget, max_error)?;
-        let actual = result.as_ref().map_or(original_count, reduction_count);
-        actual_triangles += actual;
-        per_primitive.push((mesh_index, primitive_index, budget, actual, result));
-    }
+    let reduce_primitives = |guide_colors| -> Result<_, CoreError> {
+        let mut accumulated_triangles = 0u128;
+        let mut allocated_budget = 0u128;
+        let mut actual_triangles = 0u64;
+        let mut per_primitive = Vec::with_capacity(primitives.len());
+        for &(mesh_index, primitive_index, original_count) in &primitives {
+            accumulated_triangles += u128::from(original_count - 1);
+            let cumulative_budget = accumulated_triangles * extra_budget / extra_triangles;
+            let budget = (1 + cumulative_budget - allocated_budget) as usize;
+            allocated_budget = cumulative_budget;
+            let result = simplify_primitive(mesh_index, primitive_index, budget, guide_colors)?;
+            let actual = result.as_ref().map_or(original_count, Reduction::triangles);
+            actual_triangles += actual;
+            per_primitive.push((mesh_index, primitive_index, budget, actual, result));
+        }
 
-    for (mesh_index, primitive_index, budget, actual, result) in &mut per_primitive {
-        if actual_triangles <= target_triangles {
-            break;
+        for (mesh_index, primitive_index, budget, actual, result) in &mut per_primitive {
+            if actual_triangles <= target_triangles {
+                break;
+            }
+            let revised_budget = actual
+                .saturating_sub(actual_triangles - target_triangles)
+                .max(1);
+            if revised_budget >= *actual || revised_budget >= *budget as u64 {
+                continue;
+            }
+            if let Some(reduced) = simplify_primitive(
+                *mesh_index,
+                *primitive_index,
+                revised_budget as usize,
+                guide_colors,
+            )? && reduced.triangles() < *actual
+            {
+                actual_triangles -= *actual - reduced.triangles();
+                *result = Some(reduced);
+            }
         }
-        let revised_budget = actual
-            .saturating_sub(actual_triangles - target_triangles)
-            .max(1);
-        if revised_budget >= *actual || revised_budget >= *budget as u64 {
-            continue;
-        }
-        if let Some(reduced) = simplify_primitive(
-            *mesh_index,
-            *primitive_index,
-            revised_budget as usize,
-            max_error,
-        )? && reduction_count(&reduced) < *actual
-        {
-            actual_triangles -= *actual - reduction_count(&reduced);
-            *result = Some(reduced);
-        }
+        Ok((actual_triangles, per_primitive))
+    };
+    let (mut actual_triangles, mut per_primitive) = reduce_primitives(true)?;
+    // The error tolerance also covers vertex colors. Meet the triangle limit
+    // without them rather than refuse it.
+    if actual_triangles > target_triangles
+        && meshes
+            .iter()
+            .flat_map(|mesh| array(mesh, "primitives"))
+            .any(|primitive| primitive["attributes"].get("COLOR_0").is_some())
+    {
+        (actual_triangles, per_primitive) = reduce_primitives(false)?;
     }
     if actual_triangles > target_triangles {
         return Err(CoreError::OperationUnavailable(format!(
@@ -1969,11 +1990,20 @@ pub fn simplify_glb(
 
     let mut report_error = 0.0f32;
     let mut updates = Vec::new();
+    let mut unguided = BTreeSet::new();
     for (mesh_index, primitive_index, _, _, result) in per_primitive {
-        if let Some((indices, error)) = result {
-            report_error = report_error.max(error);
-            updates.push((mesh_index, primitive_index, indices));
+        if let Some(reduction) = result {
+            report_error = report_error.max(reduction.error);
+            unguided.extend(reduction.unguided);
+            updates.push((mesh_index, primitive_index, reduction.indices));
         }
+    }
+    let mut warnings = Vec::new();
+    if !unguided.is_empty() {
+        warnings.push(format!(
+            "These vertex attributes did not guide the simplification and may look different: {}.",
+            Vec::from_iter(unguided).join(", ")
+        ));
     }
     let optimized_primitives = updates.len() as u64;
     glb.rewrite_indices(updates)?;
@@ -1993,13 +2023,29 @@ pub fn simplify_glb(
                 "materials and textures".into(),
                 "primitive and node hierarchy".into(),
             ],
-            warnings: Vec::new(),
+            warnings,
         },
     ))
 }
 
-fn reduction_count(reduction: &(Vec<u32>, f32)) -> u64 {
-    (reduction.0.len() / 3) as u64
+#[derive(Clone, Copy)]
+struct ReductionGoal {
+    triangles: usize,
+    max_error: f32,
+    guide_colors: bool,
+}
+
+struct Reduction {
+    indices: Vec<u32>,
+    error: f32,
+    /// Vertex attributes left out of the error metric.
+    unguided: Vec<String>,
+}
+
+impl Reduction {
+    fn triangles(&self) -> u64 {
+        (self.indices.len() / 3) as u64
+    }
 }
 
 fn reduce_primitive_indices(
@@ -2008,9 +2054,8 @@ fn reduce_primitive_indices(
     primitive: &Value,
     positions: &[[f32; 3]],
     indices: &[u32],
-    target_triangles: usize,
-    max_error: f32,
-) -> Result<Option<(Vec<u32>, f32)>, CoreError> {
+    goal: ReductionGoal,
+) -> Result<Option<Reduction>, CoreError> {
     if indices
         .iter()
         .any(|index| *index as usize >= positions.len())
@@ -2019,7 +2064,7 @@ fn reduce_primitive_indices(
             "Primitive index refers to a vertex outside POSITION.".into(),
         ));
     }
-    let target_indices = target_triangles * 3;
+    let target_indices = goal.triangles * 3;
     if target_indices >= indices.len() {
         return Ok(None);
     }
@@ -2031,15 +2076,20 @@ fn reduce_primitive_indices(
     }
     let adapter = VertexDataAdapter::new(&position_bytes, 12, 0)
         .map_err(|error| CoreError::InvalidInput(format!("Invalid POSITION data: {error}")))?;
-    let (attributes, weights) =
-        decode_simplification_attributes(document, binary, primitive, positions.len())?;
+    let (attributes, weights, unguided) = decode_simplification_attributes(
+        document,
+        binary,
+        primitive,
+        positions.len(),
+        goal.guide_colors,
+    )?;
     let mut error = 0.0;
     let reduced = if attributes.is_empty() {
         meshopt::simplify(
             indices,
             &adapter,
             target_indices,
-            max_error,
+            goal.max_error,
             SimplifyOptions::LockBorder,
             Some(&mut error),
         )
@@ -2052,7 +2102,7 @@ fn reduce_primitive_indices(
             weights.len() * size_of::<f32>(),
             &vec![SimplifyVertex::None; positions.len()],
             target_indices,
-            max_error,
+            goal.max_error,
             SimplifyOptions::LockBorder,
             Some(&mut error),
         )
@@ -2060,8 +2110,12 @@ fn reduce_primitive_indices(
     Ok((!reduced.is_empty()
         && reduced.len() < indices.len()
         && reduced.len().is_multiple_of(3)
-        && error <= max_error)
-        .then_some((reduced, error)))
+        && error <= goal.max_error)
+        .then_some(Reduction {
+            indices: reduced,
+            error,
+            unguided,
+        }))
 }
 
 const MAX_RETOPOLOGY_INPUT_BYTES: usize = 64 * 1024 * 1024;
@@ -2873,12 +2927,13 @@ fn decode_simplification_attributes(
     binary: &[u8],
     primitive: &Value,
     vertex_count: usize,
-) -> Result<(Vec<f32>, Vec<f32>), CoreError> {
+    guide_colors: bool,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<String>), CoreError> {
     let attributes = primitive
         .get("attributes")
         .and_then(Value::as_object)
         .ok_or_else(|| CoreError::InvalidInput("Primitive attributes are missing.".into()))?;
-    let mut streams: Vec<(String, Vec<Vec<f32>>, f32)> = Vec::new();
+    let mut streams: Vec<(&str, Vec<Vec<f32>>, f32)> = Vec::new();
     for (semantic, shape, weight) in [("NORMAL", "VEC3", 1.0f32), ("TEXCOORD_0", "VEC2", 25.0f32)] {
         let Some(index) = attributes.get(semantic).and_then(Value::as_u64) else {
             continue;
@@ -2889,14 +2944,24 @@ fn decode_simplification_attributes(
                 "{semantic} count does not match POSITION count."
             )));
         }
-        streams.push((semantic.to_string(), values, weight));
+        streams.push((semantic, values, weight));
     }
+    if guide_colors
+        && let Some(values) = decode_vertex_colors(document, binary, attributes, vertex_count)
+    {
+        streams.push(("COLOR_0", values, 0.2));
+    }
+    let unguided = attributes
+        .keys()
+        .filter(|name| *name != "POSITION" && !streams.iter().any(|(used, ..)| name == used))
+        .cloned()
+        .collect();
     let stride = streams
         .iter()
         .map(|(_, values, _)| values.first().map(Vec::len).unwrap_or(0))
         .sum::<usize>();
     if stride == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), unguided));
     }
     let mut flat = Vec::with_capacity(vertex_count * stride);
     let mut weights = Vec::with_capacity(stride);
@@ -2909,7 +2974,30 @@ fn decode_simplification_attributes(
             flat.extend(values[vertex].iter().copied());
         }
     }
-    Ok((flat, weights))
+    Ok((flat, weights, unguided))
+}
+
+/// Vertex colors on a 0 to 1 scale, or `None` if the accessor is not a usable
+/// color stream. Colors only guide the reduction, so they never stop it.
+fn decode_vertex_colors(
+    document: &Value,
+    binary: &[u8],
+    attributes: &Map<String, Value>,
+    vertex_count: usize,
+) -> Option<Vec<Vec<f32>>> {
+    let index = attributes.get("COLOR_0")?.as_u64()? as usize;
+    let accessor = array(document, "accessors").get(index)?;
+    let shape = accessor.get("type")?.as_str()?;
+    let normalized = accessor.get("normalized").and_then(Value::as_bool) == Some(true);
+    let is_color = matches!(shape, "VEC3" | "VEC4")
+        && match accessor.get("componentType")?.as_u64()? {
+            5126 => !normalized,
+            5121 | 5123 => normalized,
+            _ => false,
+        };
+    is_color
+        .then(|| decode_float_vectors(document, binary, index, shape, "COLOR_0").ok())?
+        .filter(|values| values.len() == vertex_count)
 }
 
 fn decode_component(bytes: &[u8], component_type: u64, normalized: bool) -> Result<f32, CoreError> {
@@ -3468,6 +3556,98 @@ mod tests {
                 &binary[old..old + len]
             );
         }
+    }
+
+    /// A flat grid with an RGBA8 vertex color for each cell corner.
+    fn colored_grid_glb(side: usize, color: impl Fn(usize, usize) -> [u8; 4]) -> GlbFile {
+        let mut glb = GlbFile::parse(&grid_glb(side)).unwrap();
+        let colors: Vec<_> = (0..side * side)
+            .flat_map(|vertex| color(vertex % side, vertex / side))
+            .collect();
+        let accessor = append_vertex_stream(&mut glb, &colors, 4);
+        accessor["normalized"] = json!(true);
+        accessor["componentType"] = json!(5121);
+        accessor["type"] = json!("VEC4");
+        glb.document["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(2);
+        glb
+    }
+
+    fn append_vertex_stream<'a>(
+        glb: &'a mut GlbFile,
+        bytes: &[u8],
+        element_size: usize,
+    ) -> &'a mut Value {
+        let binary = glb.binary.as_mut().unwrap();
+        let offset = binary.len();
+        binary.extend_from_slice(bytes);
+        glb.document["buffers"][0]["byteLength"] = json!(binary.len());
+        let views = glb.document["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({
+            "buffer": 0, "byteOffset": offset, "byteLength": bytes.len(),
+            "byteStride": element_size, "target": 34962
+        }));
+        let view = views.len() - 1;
+        let accessors = glb.document["accessors"].as_array_mut().unwrap();
+        accessors.push(json!({ "bufferView": view, "count": bytes.len() / element_size }));
+        accessors.last_mut().unwrap()
+    }
+
+    #[test]
+    fn simplification_keeps_vertex_color_boundaries() {
+        let side = 33;
+        let is_red = |x: usize| x < 16;
+        let original = colored_grid_glb(side, |x, _| {
+            if is_red(x) {
+                [255, 0, 0, 255]
+            } else {
+                [255; 4]
+            }
+        });
+        let (output, report) = simplify_glb(&original.write().unwrap(), 200, 0.02).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        // Only the column of cells between the two colors may blend them.
+        let output = GlbFile::parse(&output).unwrap();
+        let primitive = &output.document["meshes"][0]["primitives"][0];
+        let binary = output.binary.as_ref().unwrap();
+        let blended_area: f32 = read_primitive_indices(&output.document, binary, primitive)
+            .unwrap()
+            .chunks_exact(3)
+            .map(|face| [face[0], face[1], face[2]].map(|index| index as usize))
+            .filter(|face| {
+                let red = face.map(|index| is_red(index % side));
+                red.contains(&true) && red.contains(&false)
+            })
+            .map(|face| {
+                let [a, b, c] = face.map(|index| ((index % side) as f32, (index / side) as f32));
+                ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs() / 2.0
+            })
+            .sum();
+        assert_eq!(blended_area, (side - 1) as f32);
+    }
+
+    #[test]
+    fn simplification_reports_attributes_that_did_not_guide_it() {
+        // Colors with no coherent regions cannot stay within the tolerance.
+        // They must not make a reachable triangle limit fail.
+        let noise = colored_grid_glb(33, |x, y| {
+            [(x * 97 + y * 57) as u8, (x * 31 + y * 211) as u8, 0, 255]
+        });
+        let (_, report) = simplify_glb(&noise.write().unwrap(), 140, 0.001).unwrap();
+        assert!(report.triangles_after <= 140);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains(": COLOR_0."));
+
+        let mut glb = colored_grid_glb(12, |_, _| [255; 4]);
+        let accessor = append_vertex_stream(&mut glb, &[0; 12 * 12 * 8], 8);
+        accessor["componentType"] = json!(5126);
+        accessor["type"] = json!("VEC2");
+        // Integer colors have no defined scale, so they cannot be weighed.
+        glb.document["accessors"][2]["normalized"] = json!(false);
+        glb.document["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_1"] = json!(3);
+        let (_, report) = simplify_glb(&glb.write().unwrap(), 80, 1.0).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains(": COLOR_0, TEXCOORD_1."));
     }
 
     #[test]
