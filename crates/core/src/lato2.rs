@@ -110,13 +110,6 @@ impl Default for Lato2Options {
 }
 
 impl Lato2Options {
-    pub(crate) fn parse(parameters: serde_json::Value) -> CoreResult<Self> {
-        let options: Option<Self> = serde_json::from_value(parameters).map_err(|error| {
-            CoreError::InvalidInput(format!("Invalid {LATO2_OPERATION} parameters: {error}"))
-        })?;
-        Ok(options.unwrap_or_default())
-    }
-
     fn validate(&self) -> CoreResult<()> {
         if self.target_triangles < 4 {
             return Err(CoreError::InvalidInput(
@@ -1003,7 +996,8 @@ mod tests {
 
     #[test]
     fn mesh_seed_defaults_to_42_and_accepts_the_upstream_numpy_range() {
-        let parse = |params| Lato2Options::parse(params).map(|options| options.seed);
+        let parse =
+            |params| serde_json::from_value::<Lato2Options>(params).map(|options| options.seed);
         assert_eq!(parse(serde_json::json!({})).unwrap(), 42);
         for seed in [0, 43, u32::MAX] {
             assert_eq!(parse(serde_json::json!({ "seed": seed })).unwrap(), seed);

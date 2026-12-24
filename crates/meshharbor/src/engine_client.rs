@@ -7,10 +7,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use meshharbor_core::{GenerationInput, GenerationOptions};
+use meshharbor_core::{GenerationInput, GenerationOptions, MAX_ASSET_BYTES, MeshOperation};
 
-use crate::{DEFAULT_LISTEN, actions, server::ApiErrorBody};
-use meshharbor_core::MAX_ASSET_BYTES;
+use crate::{DEFAULT_LISTEN, actions, mesh_api, server::ApiErrorBody};
 
 pub(crate) const SERVER_ENV: &str = "MESHHARBOR_SERVER";
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -649,46 +648,63 @@ impl Client {
     }
 
     pub(crate) async fn mesh(&self, action: Mesh) -> Result<Value, crate::BoxError> {
-        let (asset_id, path, body) = match action {
-            Mesh::Simplify { asset_id, options } => {
-                (asset_id, "simplify", serde_json::to_value(options)?)
-            }
-            Mesh::Cleanup { asset_id, options } => {
-                (asset_id, "cleanup", serde_json::to_value(options)?)
-            }
-            Mesh::VoxelRemesh { asset_id, options } => {
-                (asset_id, "voxel-remesh", serde_json::to_value(options)?)
-            }
-            Mesh::UnwrapUv { asset_id, options } => {
-                (asset_id, "unwrap-uv", serde_json::to_value(options)?)
-            }
-            Mesh::OptimizeRendering { asset_id, options } => (
+        let (asset_id, operation, body) = match action {
+            Mesh::Simplify { asset_id, options } => (
                 asset_id,
-                "optimize-rendering",
+                MeshOperation::Simplify,
                 serde_json::to_value(options)?,
             ),
-            Mesh::Compress { asset_id } => (asset_id, "compress", json!({})),
+            Mesh::Cleanup { asset_id, options } => (
+                asset_id,
+                MeshOperation::Cleanup,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::VoxelRemesh { asset_id, options } => (
+                asset_id,
+                MeshOperation::VoxelRemesh,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::UnwrapUv { asset_id, options } => (
+                asset_id,
+                MeshOperation::UnwrapUv,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::OptimizeRendering { asset_id, options } => (
+                asset_id,
+                MeshOperation::OptimizeRendering,
+                serde_json::to_value(options)?,
+            ),
+            Mesh::Compress { asset_id } => (asset_id, MeshOperation::Compress, json!({})),
             Mesh::Retopology {
                 asset_id,
                 target_quads,
             } => (
                 asset_id,
-                "retopology",
+                MeshOperation::Retopology,
                 json!({"target_quads": target_quads}),
             ),
-            Mesh::RetopologyLato2 { asset_id, options } => {
-                (asset_id, "retopology-lato2", serde_json::to_value(options)?)
-            }
+            Mesh::RetopologyLato2 { asset_id, options } => (
+                asset_id,
+                MeshOperation::RetopologyLato2,
+                serde_json::to_value(options)?,
+            ),
             Mesh::Preflight {
                 asset_id,
                 target_quads,
-            } => (
-                asset_id,
-                "retopology-preflight",
-                json!({"target_quads": target_quads}),
-            ),
+            } => {
+                return self
+                    .post(
+                        &["assets", &asset_id, "retopology-preflight"],
+                        Some(json!({"target_quads": target_quads})),
+                    )
+                    .await;
+            }
         };
-        self.post(&["assets", &asset_id, path], Some(body)).await
+        self.post(
+            &["assets", &asset_id, mesh_api::segment(operation)],
+            Some(body),
+        )
+        .await
     }
 
     pub(crate) async fn generate(

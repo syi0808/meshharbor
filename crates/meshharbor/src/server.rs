@@ -20,13 +20,11 @@ use crate::{
     asset_export, blender_bridge, browser_login, cloud_generation, data_dir_lock,
     huggingface_status::HuggingFaceStatuses,
     job_api::{
-        api_cancel_job, api_cleanup, api_compress, api_generate_model, api_generation_queue,
-        api_get_job, api_job_steps, api_lato2_retopology, api_list_jobs, api_optimize_rendering,
-        api_retopology, api_retry_job, api_simplify, api_swap_generation_queue, api_unwrap_uv,
-        api_voxel_remesh,
+        api_cancel_job, api_generate_model, api_generation_queue, api_get_job, api_job_steps,
+        api_list_jobs, api_retry_job, api_swap_generation_queue,
     },
     job_scheduler::JobScheduler,
-    library, openapi,
+    library, mesh_api, openapi,
     runtime_api::{
         acquire_runtime_write_lock, api_check_huggingface_connection, api_disconnect_huggingface,
         api_huggingface_connection, api_install_quadriflow_backend, api_model_access,
@@ -188,7 +186,7 @@ impl RuntimeDiscovery {
     }
 }
 
-async fn wait_for_runtime(
+pub(crate) async fn wait_for_runtime(
     Extension(discovery): Extension<RuntimeDiscovery>,
     request: Request,
     next: Next,
@@ -327,12 +325,9 @@ fn api_router_with_statuses(
             "/api/v1/runtime/{backend}/install",
             post(api_start_catalog_install).layer(DefaultBodyLimit::max(1024)),
         )
-        .route(
-            "/api/v1/assets/{asset_id}/retopology-lato2",
-            post(api_lato2_retopology),
-        )
         .route_layer(middleware::from_fn(wait_for_runtime))
         .merge(blender_bridge::routes(listen))
+        .merge(mesh_api::routes())
         .merge(openapi::routes())
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/runtime", get(api_runtime))
@@ -377,19 +372,6 @@ fn api_router_with_statuses(
             "/api/v1/assets/{asset_id}/exports",
             post(asset_export::export).layer(DefaultBodyLimit::max(1024)),
         )
-        .route("/api/v1/assets/{asset_id}/simplify", post(api_simplify))
-        .route("/api/v1/assets/{asset_id}/cleanup", post(api_cleanup))
-        .route(
-            "/api/v1/assets/{asset_id}/voxel-remesh",
-            post(api_voxel_remesh),
-        )
-        .route("/api/v1/assets/{asset_id}/unwrap-uv", post(api_unwrap_uv))
-        .route(
-            "/api/v1/assets/{asset_id}/optimize-rendering",
-            post(api_optimize_rendering),
-        )
-        .route("/api/v1/assets/{asset_id}/compress", post(api_compress))
-        .route("/api/v1/assets/{asset_id}/retopology", post(api_retopology))
         .route(
             "/api/v1/assets/{asset_id}/retopology-preflight",
             post(api_retopology_preflight).layer(DefaultBodyLimit::max(1024)),

@@ -58,7 +58,8 @@ pub use meshharbor_atlas_baker::{AtlasBakeError, AtlasBakeOptions, AtlasBakeRepo
 pub use model_environment::ModelEnvironmentStatus;
 pub use model_storage::Pixal3dProfile;
 pub use operation::{
-    MeshOperationResult, OperationCore, OperationDescriptor, RuntimeDoctor, SimplificationResult,
+    DEFAULT_SIMPLIFY_MAX_ERROR, MeshOperation, MeshOperationResult, OperationCore,
+    OperationDescriptor, RuntimeDoctor,
 };
 pub use quadriflow::{
     LINKED_QUADRIFLOW_WORKER_ARG, MAX_LINKED_QUADRIFLOW_REQUEST_BYTES,

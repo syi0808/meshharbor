@@ -1451,7 +1451,7 @@ mod tests {
                 core.clone(),
                 scheduler.clone(),
                 &source.id,
-                "mesh.cleanup",
+                meshharbor_core::MeshOperation::Cleanup,
                 json!({}),
             )
             .unwrap();

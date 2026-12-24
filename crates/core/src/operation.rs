@@ -1,4 +1,8 @@
 mod mesh;
+mod mesh_operation;
+
+pub use mesh::DEFAULT_SIMPLIFY_MAX_ERROR;
+pub use mesh_operation::MeshOperation;
 
 use std::{
     path::{Path, PathBuf},
@@ -13,10 +17,10 @@ use crate::{
     GenerationOptions, GenerationResult, HuggingFaceAccess, HuggingFaceConnection,
     IMAGE_GENERATION_OPERATION, MODEL_GENERATION_OPERATION, Pixal3dCudaRuntimeManager,
     Pixal3dMlxRuntime, Pixal3dProfile, Pixal3dRuntimeManager, QuadriFlowBackendStatus,
-    QuadriFlowInstallResult, RuntimeSetupReport, SimplificationReport, Store, external_generation,
-    geosam2_install, inspect_asset, install_bundled_quadriflow_sidecar,
+    QuadriFlowInstallResult, RuntimeSetupReport, Store, external_generation, geosam2_install,
+    inspect_asset, install_bundled_quadriflow_sidecar,
     job_execution::JobExecution,
-    lato2::{self, LATO2_OPERATION, Lato2Runtime},
+    lato2::{self, Lato2Runtime},
     model_environment::{ModelEnvironment, ModelEnvironmentStatus},
     model_storage::model_path,
 };
@@ -47,12 +51,6 @@ pub struct OperationCore {
     store: Arc<Store>,
     linked_quadriflow_worker: Option<PathBuf>,
     pub(crate) mlx_samples: Arc<crate::generation::MlxSampleCache>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimplificationResult {
-    pub asset: Asset,
-    pub report: SimplificationReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,20 +484,14 @@ impl OperationCore {
     }
 
     fn operation_descriptors(&self, generation_ready: bool) -> Vec<OperationDescriptor> {
-        vec![
+        let mut operations = vec![
             OperationDescriptor { id: "asset.import".into(), title: "Import asset".into(), category: "asset".into(), summary: "Import PNG, JPEG, or GLB files while retaining an immutable content-addressed source artifact.".into(), implemented: true },
             OperationDescriptor { id: "asset.inspect".into(), title: "Inspect asset".into(), category: "asset".into(), summary: "Inspect supported GLB metadata and triangle counts.".into(), implemented: true },
             OperationDescriptor { id: MODEL_GENERATION_OPERATION.into(), title: "Generate 3D model".into(), category: "generation".into(), summary: "Generate a local GLB with a ready backend that supports the requested input. Inference does not install packages or download weights.".into(), implemented: generation_ready },
-            OperationDescriptor { id: "mesh.simplify".into(), title: "Simplify mesh".into(), category: "mesh".into(), summary: "Reduce indexed static GLB triangles to a hard upper limit with meshoptimizer while retaining original vertex streams, materials, and textures. No result is saved if the limit cannot be met.".into(), implemented: true },
-            OperationDescriptor { id: "mesh.cleanup".into(), title: "Mesh cleanup".into(), category: "mesh".into(), summary: "Remove repeated-index, exactly zero-area, and same-winding duplicate faces, then simplify eligible primitives within a conservative error tolerance without a triangle target.".into(), implemented: true },
-            OperationDescriptor { id: "mesh.voxel_remesh".into(), title: "Voxel Remesh".into(), category: "mesh".into(), summary: "Rebuild one static indexed triangle GLB with meshoptimizer and validate the closed result before saving a geometry-only version. Does not copy UVs, materials, or textures.".into(), implemented: true },
-            OperationDescriptor { id: "mesh.retopology".into(), title: "Quad retopology".into(), category: "mesh".into(), summary: "Experimental QuadriFlow quad remeshing in an isolated worker. Accepts one closed static triangle GLB; textured inputs also require TEXCOORD_0, optional NORMAL, and the narrow supported embedded base-color/metallic-roughness PNG maps. Those maps are projected only into a triangulated GLB preview with distance, normal, coverage, and ambiguity gates; the editable quad OBJ remains geometry-only. Other attributes/maps, self-intersection freedom, and a measured surface-error tolerance are not supported or certified.".into(), implemented: self.quadriflow_ready() },
-            OperationDescriptor { id: LATO2_OPERATION.into(), title: "LATO.2 retopology + texture rebake (experimental)".into(), category: "mesh".into(), summary: "Use the requested face count to guide LATO.2 retopology, then rebake embedded PNG PBR maps with xatlas and CPU normal rays. Never falls back to standard simplification.".into(), implemented: Lato2Runtime::mesh_ready(self.store.root()) },
-            OperationDescriptor { id: "uv.unwrap".into(), title: "Atlas UV unwrap".into(), category: "uv".into(), summary: "Use xatlas to unwrap one supported static textured mesh and rebake its embedded base-color and metallic/roughness PNG maps from its existing UVs. Zero-area faces are omitted from the result. This is not high-to-low projection.".into(), implemented: true },
-            OperationDescriptor { id: "texture.bake".into(), title: "Texture bake".into(), category: "texture".into(), summary: "Generic high-to-low and arbitrary texture baking is not implemented; uv.unwrap only rebakes supported same-mesh embedded base-color and metallic/roughness PNG maps.".into(), implemented: false },
-            OperationDescriptor { id: "render.optimize".into(), title: "Render optimization".into(), category: "mesh".into(), summary: "Use meshoptimizer vertex-cache and overdraw reordering on opaque/masked indexed triangles; translucent order is preserved.".into(), implemented: true },
-            OperationDescriptor { id: "mesh.compress".into(), title: "Mesh compression".into(), category: "export".into(), summary: "Encode supported geometry bufferViews with required KHR_meshopt_compression while retaining the original editable source asset.".into(), implemented: true },
-        ]
+        ];
+        operations.extend(self.mesh_operation_descriptors());
+        operations.push(OperationDescriptor { id: "texture.bake".into(), title: "Texture bake".into(), category: "texture".into(), summary: "Generic high-to-low and arbitrary texture baking is not implemented; uv.unwrap only rebakes supported same-mesh embedded base-color and metallic/roughness PNG maps.".into(), implemented: false });
+        operations
     }
 
     pub fn runtime_doctor(&self) -> RuntimeDoctor {
