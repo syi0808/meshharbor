@@ -1,4 +1,6 @@
 //! Job records, their steps and command logs, and state changes.
+use std::time::Duration;
+
 use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -87,6 +89,15 @@ pub struct JobCommand {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
+}
+
+/// Finished jobs older than an age limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct JobHistoryPrune {
+    /// Jobs that can be deleted, or that were.
+    pub jobs: u64,
+    /// Old cloud jobs whose files may still be retrievable.
+    pub kept_cloud_jobs: u64,
 }
 
 impl Store {
@@ -476,6 +487,53 @@ impl Store {
         self.recover_jobs(Some(owner))
     }
 
+    /// Empties the command logs of jobs that finished longer than `age` ago. The
+    /// jobs, their steps and the commands themselves stay. Returns the commands changed.
+    pub fn clear_job_logs(&self, age: Duration) -> CoreResult<usize> {
+        let conn = self.writer();
+        Ok(conn.execute(
+            "UPDATE job_commands SET stdout='',stderr='',truncated=1
+             WHERE (stdout<>'' OR stderr<>'') AND step_id IN (
+                SELECT job_steps.id FROM job_steps JOIN jobs ON jobs.id=job_steps.job_id
+                WHERE jobs.state IN ('succeeded','failed','cancelled') AND jobs.updated_at<?1
+             )",
+            [timestamp_before(age)?],
+        )?)
+    }
+
+    /// Counts the jobs that finished longer than `age` ago, and deletes them with
+    /// their steps and logs if `confirm` is set. Models and images are not affected.
+    ///
+    /// Unsuccessful cloud jobs are kept: their record is the only way to retrieve
+    /// files that the provider may have finished and charged for.
+    pub fn prune_job_history(&self, age: Duration, confirm: bool) -> CoreResult<JobHistoryPrune> {
+        const OLD: &str = "state IN ('succeeded','failed','cancelled') AND updated_at<?1";
+        const RETRIEVABLE: &str =
+            "(state<>'succeeded' AND json_extract(parameters_json,'$.cloud_task_id') IS NOT NULL)";
+        let before = timestamp_before(age)?;
+        let mut conn = self.writer();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = |condition: &str| {
+            transaction.query_row(
+                &format!("SELECT COUNT(*) FROM jobs WHERE {OLD} AND {condition}"),
+                [&before],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        let summary = JobHistoryPrune {
+            jobs: count(&format!("NOT {RETRIEVABLE}"))? as u64,
+            kept_cloud_jobs: count(RETRIEVABLE)? as u64,
+        };
+        if confirm {
+            transaction.execute(
+                &format!("DELETE FROM jobs WHERE {OLD} AND NOT {RETRIEVABLE}"),
+                [&before],
+            )?;
+            transaction.commit()?;
+        }
+        Ok(summary)
+    }
+
     pub fn active_job_owners(&self) -> CoreResult<Vec<String>> {
         let conn = self.writer();
         let mut statement = conn.prepare(
@@ -554,6 +612,15 @@ pub(super) fn job_state_from_transaction(
         .optional()?
         .ok_or_else(|| CoreError::NotFound(format!("Job '{id}' was not found.")))?;
     JobState::parse(&state)
+}
+
+/// The time `age` ago, in the text form that records are compared by.
+fn timestamp_before(age: Duration) -> CoreResult<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CoreError::Clock)?;
+    // Text compares like numbers only at equal length. That holds until 2286.
+    Ok(format!("{:013}", now.saturating_sub(age).as_millis()))
 }
 
 fn valid_transition(current: &JobState, next: &JobState) -> bool {

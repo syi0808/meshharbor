@@ -35,7 +35,7 @@ pub use artifacts::Artifact;
 pub use assets::{
     Asset, AssetKind, AssetPage, ModelIdentity, ModelVersion, ModelVersionPage, output_filename,
 };
-pub use jobs::{Job, JobCommand, JobState, JobStep};
+pub use jobs::{Job, JobCommand, JobHistoryPrune, JobState, JobStep};
 pub(crate) use library::trashed_model_error;
 pub use library::{LibraryAction, LibraryStatus};
 

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use axum::{
     Json,
@@ -8,7 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clap::Subcommand;
-use meshharbor_core::{CoreError, LibraryAction, LibraryStatus, MAX_ASSET_BYTES, Store};
+use meshharbor_core::{
+    CoreError, LibraryAction, LibraryStatus, MAX_ASSET_BYTES, OperationCore, Store,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,56 @@ pub(super) enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Preview old finished jobs; --confirm permanently removes their records and
+    /// logs. Models, images and cloud jobs that may still be retrievable are kept.
+    PruneJobs {
+        /// Keep jobs that finished within this many days.
+        #[arg(long, value_name = "DAYS")]
+        older_than: u32,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const LOG_DAYS_ENV: &str = "MESHHARBOR_JOB_LOG_DAYS";
+
+/// How long to keep the command logs of finished jobs. `None` keeps them forever.
+fn job_log_age(configured: Option<&str>) -> Result<Option<Duration>, BoxError> {
+    let days = match configured {
+        None | Some("") => 30,
+        Some(days) => days.parse::<u32>().map_err(|_| {
+            format!("{LOG_DAYS_ENV} must be a number of days, or 0 to keep job logs.")
+        })?,
+    };
+    Ok((days > 0).then(|| Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)))
+}
+
+/// Empties old command logs now and once a day, which are most of the history's size.
+pub(super) fn clear_old_job_logs(core: OperationCore) -> Result<Option<AbortOnDrop>, BoxError> {
+    let configured = std::env::var(LOG_DAYS_ENV).ok();
+    let Some(age) = job_log_age(configured.as_deref())? else {
+        return Ok(None);
+    };
+    Ok(Some(AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let core = core.clone();
+            match blocking(move || core.store().clear_job_logs(age)).await {
+                Ok(0) => {}
+                Ok(commands) => tracing::info!(commands, "Cleared old job logs"),
+                Err(error) => tracing::warn!(%error, "Could not clear old job logs"),
+            }
+            tokio::time::sleep(Duration::from_secs(SECONDS_PER_DAY)).await;
+        }
+    }))))
+}
+
+pub(super) struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub(super) fn run(command: Command, root: &std::path::Path) -> Result<(), BoxError> {
@@ -69,6 +121,17 @@ pub(super) fn run(command: Command, root: &std::path::Path) -> Result<(), BoxErr
         }
         Command::EmptyTrash { confirm: true } => {
             println!("Removed {} unshared files.", store.empty_trash(None)?)
+        }
+        Command::PruneJobs {
+            older_than,
+            confirm,
+        } => {
+            let age = Duration::from_secs(u64::from(older_than) * SECONDS_PER_DAY);
+            let summary = store.prune_job_history(age, confirm)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if !confirm {
+                eprintln!("Preview only. --confirm permanently removes these job records.");
+            }
         }
         Command::Restore { .. } => unreachable!(),
     }
@@ -320,6 +383,16 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn job_logs_are_kept_for_a_month_unless_configured() {
+        let days = |days: u64| Some(Duration::from_secs(days * SECONDS_PER_DAY));
+        assert_eq!(job_log_age(None).unwrap(), days(30));
+        assert_eq!(job_log_age(Some("")).unwrap(), days(30));
+        assert_eq!(job_log_age(Some("7")).unwrap(), days(7));
+        assert_eq!(job_log_age(Some("0")).unwrap(), None);
+        assert!(job_log_age(Some("never")).is_err());
+    }
 
     #[tokio::test]
     async fn emptying_trash_needs_the_owners_confirmation_of_what_is_in_it() {

@@ -246,6 +246,8 @@ pub(crate) async fn serve(
     } else {
         ApiAccess::open(token.value().into())
     };
+    let _log_cleanup = library::clear_old_job_logs(state.core.clone())
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     let statuses = HuggingFaceStatuses::default();
     let discovery = RuntimeDiscovery::start(state.core.clone(), statuses.clone());
     let app = api_router_with_statuses(state.clone(), access, statuses, discovery.clone(), listen);

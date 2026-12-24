@@ -189,4 +189,17 @@ In Studio, open **Manage library** to rename models, move a model with all versi
 
 `library status` and the unconfirmed preview report `required_by` (one model still using an image) and `missing_artifacts` (missing file IDs per affected item). Stored byte counts use inventory sizes. Purging can remove stale records for missing files, but not unsafe paths; backups still require every file. All posed views are protected, including secondary inputs. For older generations only links recoverable from completed job history or the original source ID are known.
 
+### Job history
+
+The engine empties the saved command output of jobs that finished more than 30 days ago, when it starts and once a day. The jobs, their steps, commands, and results stay. Set `MESHHARBOR_JOB_LOG_DAYS` to another number of days before `meshharbor serve`, or to `0` to keep all output. Job records themselves are only removed on request:
+
+```sh
+meshharbor library prune-jobs --older-than 90            # preview
+meshharbor library prune-jobs --older-than 90 --confirm
+```
+
+This permanently deletes the records and logs of jobs that finished more than 90 days ago, and can run while the engine does. Models and images are not affected. Unfinished jobs are kept, and so are cloud jobs that did not succeed (`kept_cloud_jobs`), because only their record can retrieve files that the provider may have finished. SQLite reuses the freed space without shrinking the file.
+
+### Interrupted purges
+
 If a purge is interrupted or cannot delete a file, `pending_deletions` counts outstanding cleanup records. Correct any file access errors, then empty Trash again to retry; this also deletes the current items in Trash. Files reused by a new import are kept. Pending deletions are not transferred to backups. The CLI also lists `untracked_artifacts` (content hashes not in the inventory or the deletion queue) when found. This is a read-only check, not a deletion list; recheck with imports stopped as a file may still be in the process of being saved.
