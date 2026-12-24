@@ -27,7 +27,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use crate::{
     cloud_catalog::{MODELS, Model, Options, Parameter, output_format},
     model_format::ModelFormat as OutputFormat,
-    server::{ApiError, AppState},
+    server::{ApiError, AppState, blocking},
 };
 
 mod collection;
@@ -282,12 +282,16 @@ pub(crate) async fn connect(
     Json(body): Json<Connect>,
 ) -> Result<Json<CloudModel>, ApiError> {
     let provider = Provider::from_path(&provider)?;
-    let key = body.api_key.trim();
-    let client = CloudClient::new(provider, api_key(key)?)?;
+    let key = body.api_key.trim().to_owned();
+    let client = CloudClient::new(provider, api_key(&key)?)?;
     client.verify_key().await?;
-    let root = state.core.store().root();
-    provider.save_key(root, key)?;
-    Ok(Json(provider.connection_status(root)))
+    let status = blocking(move || {
+        let root = state.core.store().root();
+        provider.save_key(root, &key)?;
+        Ok(provider.connection_status(root))
+    })
+    .await?;
+    Ok(Json(status))
 }
 
 pub(crate) async fn disconnect(
@@ -295,9 +299,13 @@ pub(crate) async fn disconnect(
     RoutePath(provider): RoutePath<String>,
 ) -> Result<Json<CloudModel>, ApiError> {
     let provider = Provider::from_path(&provider)?;
-    let root = state.core.store().root();
-    provider.remove_key(root)?;
-    Ok(Json(provider.connection_status(root)))
+    let status = blocking(move || {
+        let root = state.core.store().root();
+        provider.remove_key(root)?;
+        Ok(provider.connection_status(root))
+    })
+    .await?;
+    Ok(Json(status))
 }
 
 fn api_key(key: &str) -> CoreResult<header::HeaderValue> {
@@ -783,8 +791,10 @@ impl CloudClient {
         Ok(bytes)
     }
 
-    fn check_connection(&self, store: &Store) -> CoreResult<()> {
-        if self.provider.read_key(store.root())?.as_ref() != Some(&self.authorization) {
+    async fn check_connection(&self, core: &OperationCore) -> CoreResult<()> {
+        let (core, provider) = (core.clone(), self.provider);
+        let saved = blocking(move || provider.read_key(core.store().root())).await?;
+        if saved.as_ref() != Some(&self.authorization) {
             return Err(self.provider.error(
                 "The connection changed after this job was queued. Select the model and start again.",
             ));
@@ -801,11 +811,10 @@ impl CloudClient {
         options: &Options,
     ) -> CoreResult<Value> {
         let started = Instant::now();
-        let store = core.store();
         let primary_format = primary_format(self.provider, options);
-        check_cancellation(store, job_id)?;
+        check_cancellation(core, job_id).await?;
         model.check_availability()?;
-        self.check_connection(store)?;
+        self.check_connection(core).await?;
         let (provider_input, name) = match input {
             GenerationInput::Text { prompt } => (
                 prompt.trim().to_owned(),
@@ -816,31 +825,30 @@ impl CloudClient {
                 )?,
             ),
             GenerationInput::Image { asset_id } => {
-                store.update_running_job_stage(job_id, "prepare_references")?;
+                set_stage(core, job_id, "prepare_references").await?;
                 let source_id = asset_id.clone();
                 let image_core = core.clone();
-                let (asset, bytes, extension) = tokio::task::spawn_blocking(move || {
+                let (asset, bytes, extension) = blocking(move || {
                     let asset = reference_asset(image_core.store(), &source_id)?;
                     let (bytes, extension) = image_core.read_generation_reference(&asset)?;
-                    Ok::<_, CoreError>((asset, bytes, extension))
+                    Ok((asset, bytes, extension))
                 })
-                .await
-                .map_err(|_| self.provider.error("Could not read the reference image."))??;
-                check_cancellation(store, job_id)?;
+                .await?;
+                check_cancellation(core, job_id).await?;
                 let name = meshharbor_core::output_filename(
                     &asset.name,
                     "generated",
                     primary_format.extension(),
                 )?;
-                store.update_running_job_stage(job_id, "send_cloud_reference")?;
+                set_stage(core, job_id, "send_cloud_reference").await?;
                 let data = self.image_input(bytes, extension, &asset.mime_type).await?;
                 (data, name)
             }
         };
-        check_cancellation(store, job_id)?;
+        check_cancellation(core, job_id).await?;
         model.check_availability()?;
-        self.check_connection(store)?;
-        store.update_running_job_stage(job_id, "submit_cloud_task")?;
+        self.check_connection(core).await?;
+        set_stage(core, job_id, "submit_cloud_task").await?;
         let (task_id, poll_delay) = self
             .submit(
                 &model.version,
@@ -849,7 +857,12 @@ impl CloudClient {
                 options,
             )
             .await?;
-        if let Err(error) = store.record_cloud_generation_task(job_id, &task_id) {
+        let accepted = task_id.clone();
+        if let Err(error) = stored(core, job_id, move |store, job| {
+            store.record_cloud_generation_task(job, &accepted)
+        })
+        .await
+        {
             // The task is already paid for and nothing else remembers its ID.
             // It is not a secret; also log it in case the job cannot be updated.
             let lost = self.provider.error(&format!(
@@ -896,7 +909,28 @@ fn retry_after(response: &Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds.clamp(1, POLL_LIMIT.as_secs())))
 }
 
-fn check_cancellation(store: &Store, job_id: &str) -> CoreResult<()> {
+/// Use the store from the async worker without blocking other requests.
+async fn stored<T: Send + 'static>(
+    core: &OperationCore,
+    job_id: &str,
+    work: impl FnOnce(&Store, &str) -> CoreResult<T> + Send + 'static,
+) -> CoreResult<T> {
+    let (core, job_id) = (core.clone(), job_id.to_owned());
+    blocking(move || work(core.store(), &job_id)).await
+}
+
+async fn set_stage(core: &OperationCore, job_id: &str, stage: &'static str) -> CoreResult<()> {
+    stored(core, job_id, move |store, job| {
+        store.update_running_job_stage(job, stage)
+    })
+    .await
+}
+
+async fn check_cancellation(core: &OperationCore, job_id: &str) -> CoreResult<()> {
+    stored(core, job_id, ensure_active).await
+}
+
+fn ensure_active(store: &Store, job_id: &str) -> CoreResult<()> {
     if store.job_cancellation_requested(job_id)? {
         return Err(CoreError::Cancelled);
     }
@@ -904,16 +938,16 @@ fn check_cancellation(store: &Store, job_id: &str) -> CoreResult<()> {
 }
 
 async fn while_active<T>(
-    store: &Store,
+    core: &OperationCore,
     job_id: &str,
     work: impl Future<Output = CoreResult<T>>,
 ) -> CoreResult<T> {
-    check_cancellation(store, job_id)?;
+    check_cancellation(core, job_id).await?;
     tokio::pin!(work);
     loop {
         tokio::select! {
             result = &mut work => return result,
-            () = sleep(Duration::from_secs(1)) => check_cancellation(store, job_id)?,
+            () = sleep(Duration::from_secs(1)) => check_cancellation(core, job_id).await?,
         }
     }
 }

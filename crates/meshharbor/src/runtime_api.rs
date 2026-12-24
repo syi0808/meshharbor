@@ -80,8 +80,10 @@ pub(crate) async fn api_retopology_preflight(
 
 pub(crate) async fn api_quadriflow_backend_status(
     State(state): State<AppState>,
-) -> Json<meshharbor_core::QuadriFlowBackendStatus> {
-    Json(state.core.quadriflow_backend_status())
+) -> Result<Json<meshharbor_core::QuadriFlowBackendStatus>, ApiError> {
+    Ok(Json(
+        blocking(move || Ok(state.core.quadriflow_backend_status())).await?,
+    ))
 }
 
 pub(crate) async fn api_install_quadriflow_backend(
@@ -270,20 +272,23 @@ pub(crate) async fn api_start_catalog_install(
         )
         .into());
     }
-    let kind = match confirmation.package {
-        actions::RuntimePackage::Base => state
-            .core
-            .catalog_install_job(&backend, confirmation.confirm_gated_access)?,
-        actions::RuntimePackage::Multiview if backend == "pixal3d-cuda" => {
-            RuntimeJobKind::CudaInstallMultiview
-        }
-        actions::RuntimePackage::Multiview => {
-            return Err(
-                CoreError::InvalidInput("This backend has no multiview package.".into()).into(),
-            );
-        }
-    };
-    let job = blocking(move || start_runtime_job(state.core, state.scheduler, kind)).await?;
+    let job = blocking(move || {
+        let kind = match confirmation.package {
+            actions::RuntimePackage::Base => state
+                .core
+                .catalog_install_job(&backend, confirmation.confirm_gated_access)?,
+            actions::RuntimePackage::Multiview if backend == "pixal3d-cuda" => {
+                RuntimeJobKind::CudaInstallMultiview
+            }
+            actions::RuntimePackage::Multiview => {
+                return Err(CoreError::InvalidInput(
+                    "This backend has no multiview package.".into(),
+                ));
+            }
+        };
+        start_runtime_job(state.core, state.scheduler, kind)
+    })
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
