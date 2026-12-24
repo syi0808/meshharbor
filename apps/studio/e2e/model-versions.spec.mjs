@@ -257,6 +257,44 @@ test('Trash identifies the retained model that still needs a reference image', a
   await expect(dialog).toContainText('Required by Desk');
   await expect(dialog).toContainText('Pending file deletions: 2');
   await expect(dialog.getByRole('button', { name: 'Restore' })).toBeEnabled();
+  await expect(dialog.getByRole('button', { name: 'Empty Trash' })).toBeDisabled();
+});
+
+test('emptying Trash deletes its models for good after a confirmation and keeps the rest', async ({ page, studioOrigin }) => {
+  await page.goto(studioOrigin);
+  await openPanels(page, 'kept.glb');
+  await openPanels(page, 'panels.glb');
+  const inventory = page.getByRole('complementary', { name: 'Inventory' });
+  const manage = page.getByRole('button', { name: 'Manage library' });
+  const dialog = page.getByRole('dialog', { name: 'Manage library' });
+  await page.getByRole('button', { name: 'Cleanup', exact: true }).click();
+  await page.getByRole('button', { name: 'Run Cleanup' }).click();
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  await expect(selected.getByTitle('panels-cleaned.glb')).toBeVisible();
+  await manage.click();
+  await dialog.getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(dialog.getByText('Trash (1)')).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('button', { name: 'View result' }).click();
+  await expect(selected.getByText(/This model is in Trash/)).toBeVisible();
+  await page.getByRole('button', { name: 'Inventory', exact: true }).click();
+
+  await manage.click();
+  await dialog.getByRole('button', { name: 'Empty Trash' }).click();
+  const confirm = page.getByRole('alertdialog', { name: 'Permanently delete 1 item?' });
+  await confirm.getByRole('button', { name: 'Keep items' }).click();
+  await expect(dialog.getByText('Trash (1)')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Empty Trash' }).click();
+  await confirm.getByRole('button', { name: 'Delete permanently' }).click();
+  await expect(dialog.getByText('Trash (0)')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Empty Trash' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(selected).toHaveCount(0);
+  await inventory.getByRole('button', { name: /^kept\.glb/ }).click();
+  await expect(selected.getByTitle('kept.glb')).toBeVisible();
+  await expect(selected.getByRole('group', { name: 'Viewport controls' })).toBeVisible();
 });
 
 test('animated GLBs stay exportable but cannot start static mesh edits', async ({ page, studioOrigin }) => {

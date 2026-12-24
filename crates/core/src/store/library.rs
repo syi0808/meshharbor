@@ -261,15 +261,33 @@ impl Store {
         Ok(untracked)
     }
 
-    /// Called only by the offline CLI with the exclusive service lock. Deleting
-    /// files while another importer is deduplicating them would be unsafe.
-    pub fn empty_trash_exclusive(&self) -> CoreResult<u64> {
-        self.purge_with(|path| fs::remove_file(path))
+    /// Permanently delete what is in Trash and return how many files were removed.
+    /// Refused if Trash no longer holds the `expected_items` the owner agreed to.
+    ///
+    /// Other processes may keep using the library: files are only published and
+    /// deleted by whoever holds the database's write transaction.
+    pub fn empty_trash(&self, expected_items: Option<u64>) -> CoreResult<u64> {
+        self.purge_with(expected_items, |path| fs::remove_file(path))
     }
 
-    fn purge_with(&self, remove: impl Fn(&Path) -> std::io::Result<()>) -> CoreResult<u64> {
+    fn purge_with(
+        &self,
+        expected_items: Option<u64>,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> CoreResult<u64> {
         let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let items: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM library_items WHERE trashed=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if expected_items.is_some_and(|expected| expected != items as u64) {
+            return Err(CoreError::Conflict(
+                "Trash changed since it was shown. Check its items again before emptying it."
+                    .into(),
+            ));
+        }
         tx.execute_batch(
             "CREATE TEMP TABLE removed(id TEXT PRIMARY KEY);
             INSERT INTO removed SELECT id FROM assets WHERE COALESCE(model_id,id)
@@ -315,26 +333,43 @@ impl Store {
             DROP TABLE removed;",
         )?;
         tx.commit()?;
-        let mut failures = Vec::new();
+        drop(conn);
+        let mut failures = 0;
         let mut removed_files = 0;
-        for (hash, path) in files.iter().zip(paths) {
-            let Some(path) = path else { continue };
-            match remove(&path) {
-                Ok(()) => removed_files += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => failures.push(hash),
+        let files = files.into_iter().zip(paths).collect::<Vec<_>>();
+        // Let other writes in between, as deleting many files can take a while.
+        for batch in files.chunks(64) {
+            let mut conn = self.writer();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (hash, path) in batch {
+                // An import may have adopted the file since the last commit. No other
+                // can until this one, because it needs the write transaction too.
+                let adopted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE sha256=?1)",
+                    [hash],
+                    |row| row.get(0),
+                )?;
+                if let (false, Some(path)) = (adopted, path) {
+                    match remove(path) {
+                        Ok(()) => removed_files += 1,
+                        // Already gone, perhaps in a purge that was interrupted here.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            failures += 1;
+                            continue;
+                        }
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM pending_artifact_deletions WHERE sha256=?1",
+                    [hash],
+                )?;
             }
+            tx.commit()?;
         }
-        // Missing files are already gone, including after a crash before this
-        // acknowledgement. The exclusive service lock spans both commits.
-        conn.execute(
-            "DELETE FROM pending_artifact_deletions WHERE sha256 NOT IN (SELECT value FROM json_each(?1))",
-            [serde_json::to_string(&failures)?],
-        )?;
-        if !failures.is_empty() {
+        if failures > 0 {
             return Err(CoreError::Conflict(format!(
-                "Trash entries removed, but {} unreferenced files could not be deleted. Fix file access and retry library empty-trash --confirm.",
-                failures.len()
+                "Trash entries removed, but {failures} unreferenced files could not be deleted. Fix file access, then empty Trash again."
             )));
         }
         Ok(removed_files)
@@ -512,7 +547,7 @@ mod tests {
                     .organize(&view.asset_id, LibraryAction::Trash)
                     .unwrap();
                 assert!(matches!(
-                    store.empty_trash_exclusive(),
+                    store.empty_trash(None),
                     Err(CoreError::Conflict(_))
                 ));
             }
@@ -526,7 +561,7 @@ mod tests {
                 count as usize
             );
             store.organize(&second.id, LibraryAction::Trash).unwrap();
-            assert_eq!(store.empty_trash_exclusive().unwrap(), u64::from(count) + 1);
+            assert_eq!(store.empty_trash(None).unwrap(), u64::from(count) + 1);
             drop(store);
             fs::remove_dir_all(root).unwrap();
         }
@@ -564,7 +599,7 @@ mod tests {
             Some(model.name)
         );
         assert!(matches!(
-            store.empty_trash_exclusive(),
+            store.empty_trash(None),
             Err(CoreError::Conflict(_))
         ));
         drop(store);
@@ -582,7 +617,7 @@ mod tests {
             paths.push(store.stored_path(&asset.sha256).unwrap());
             store.organize(&asset.id, LibraryAction::Trash).unwrap();
         }
-        let result = store.purge_with(|path| {
+        let result = store.purge_with(None, |path| {
             if path == paths[0] {
                 fs::remove_file(path)
             } else {
@@ -634,7 +669,7 @@ mod tests {
                 .untracked_artifacts
                 .is_empty()
         );
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 1);
+        assert_eq!(store.empty_trash(None).unwrap(), 1);
         assert!(!paths[3].exists());
         assert!(untracked.exists());
         assert_eq!(
@@ -642,7 +677,55 @@ mod tests {
             png(3)
         );
         assert_eq!(store.library_overview().unwrap().pending_deletions, 0);
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 0);
+        assert_eq!(store.empty_trash(None).unwrap(), 0);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_purge_never_takes_a_file_that_an_import_is_adopting() {
+        let root = super::super::tests::temp_dir();
+        let store = Store::open(&root).unwrap();
+        let png = crate::glb::test_png_with_dimensions(1, 1);
+        let trash = |store: &Store| {
+            let asset = store.import_asset("old.png", &png).unwrap();
+            store.organize(&asset.id, LibraryAction::Trash).unwrap();
+            asset
+        };
+
+        trash(&store);
+        assert!(matches!(
+            store.empty_trash(Some(2)),
+            Err(CoreError::Conflict(message)) if message.contains("changed")
+        ));
+        // The import found the file, which is then deleted before it commits.
+        let staged = store.stage(&png).unwrap();
+        assert!(staged.temporary.is_none());
+        assert_eq!(store.empty_trash(Some(1)).unwrap(), 1);
+        let path = staged.destination.clone();
+        assert!(!path.exists());
+        staged.publish().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), png);
+
+        // Another process with the same library imports while this one purges.
+        std::thread::scope(|scope| {
+            let importer = scope.spawn(|| {
+                let other = Store::open(&root).unwrap();
+                for _ in 0..40 {
+                    let asset = other.import_asset("new.png", &png).unwrap();
+                    let artifact = other.read_artifact(&asset.artifacts[0].id).unwrap();
+                    assert_eq!(artifact.bytes, png);
+                    other.organize(&asset.id, LibraryAction::Trash).unwrap();
+                }
+            });
+            while !importer.is_finished() {
+                store.empty_trash(None).unwrap();
+                // SQLite has no queue, so leave the other process a turn.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        store.empty_trash(None).unwrap();
+        assert!(!path.exists());
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
@@ -672,7 +755,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("missing", &path).unwrap();
-            assert!(store.empty_trash_exclusive().is_err());
+            assert!(store.empty_trash(None).is_err());
             fs::remove_file(&path).unwrap();
         }
         let preview = store.library_overview().unwrap();
@@ -685,7 +768,7 @@ mod tests {
                 .all(|item| item.missing_artifacts.len() == 1)
         );
         assert!(store.backup_snapshot(&root.join("backup")).is_err());
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 0);
+        assert_eq!(store.empty_trash(None).unwrap(), 0);
         assert!(store.library_overview().unwrap().trash.is_empty());
         drop(store);
         fs::remove_dir_all(root).unwrap();
@@ -731,7 +814,7 @@ mod tests {
         assert_eq!(edited.name, "image-generated-cleaned.glb");
         store.organize(&image.id, LibraryAction::Trash).unwrap();
         assert!(matches!(
-            store.empty_trash_exclusive(),
+            store.empty_trash(None),
             Err(CoreError::Conflict(_))
         ));
         assert!(store.read_artifact(&image.artifacts[0].id).is_ok());
@@ -740,11 +823,11 @@ mod tests {
             .unwrap();
         store.organize(&model.id, LibraryAction::Trash).unwrap();
         assert!(matches!(
-            store.empty_trash_exclusive(),
+            store.empty_trash(None),
             Err(CoreError::Conflict(_))
         ));
         store.finish_job(&job.id, Ok(json!({}))).unwrap();
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 2);
+        assert_eq!(store.empty_trash(None).unwrap(), 2);
         assert!(
             store
                 .get_job(&job.id)
@@ -848,14 +931,14 @@ mod tests {
         let copy = store.import_asset("copy.glb", &mesh).unwrap();
         store.organize(&first.id, LibraryAction::Trash).unwrap();
         assert_eq!(store.library_status(None).unwrap().trash_bytes, 0);
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 0);
+        assert_eq!(store.empty_trash(None).unwrap(), 0);
         assert!(store.get_asset(&first.id).unwrap().is_none());
         assert_eq!(
             store.read_artifact(&copy.artifacts[0].id).unwrap().bytes,
             mesh
         );
         store.organize(&copy.id, LibraryAction::Trash).unwrap();
-        assert_eq!(store.empty_trash_exclusive().unwrap(), 1);
+        assert_eq!(store.empty_trash(None).unwrap(), 1);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

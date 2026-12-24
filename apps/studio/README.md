@@ -190,7 +190,7 @@ The Studio bundle and local browser workflow can be tested without a model runti
 
 ### Library and cloud recovery
 
-Select an item in **Inventory → Manage** to rename a model or move it (all versions together) or a reference image to Trash. Shared files count once. **Restore** brings an item back. See [library maintenance](../../docs/cli.md#library-maintenance) for portable snapshots and permanent deletion.
+Select an item in **Inventory → Manage** to rename a model or move it (all versions together) or a reference image to Trash. Shared files count once. **Restore** brings an item back. See [library maintenance](../../docs/cli.md#library-maintenance) for portable snapshots. **Empty Trash** permanently deletes all trashed items after a confirmation.
 
 Cloud generation shows an offline estimate based on [Tripo](https://developers.tripo3d.ai/en/pricing) and [Meshy](https://docs.meshy.ai/en/api/pricing) list prices checked 2026-12-12, not a quote. Settings and conversion can affect the cost. Unknown rates are not treated as free. Local and cloud queue positions are independent.
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -7,11 +8,12 @@ import { formatSize } from './inventory';
 import { notify } from './notify';
 import type { Asset, LibraryAction, LibraryStatus } from './types';
 
-export function LibraryManager({ api, selected, disabled, onChange }: {
+export function LibraryManager({ api, selected, disabled, onChange, onEmptied }: {
   api: MeshHarborApi;
   selected: Asset | null;
   disabled: boolean;
   onChange: (asset: Asset) => Promise<void>;
+  onEmptied: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<LibraryStatus | null>(null);
@@ -47,6 +49,25 @@ export function LibraryManager({ api, selected, disabled, onChange }: {
     }
   }
 
+  async function emptyTrash(shown: LibraryStatus) {
+    setPending(true);
+    setProblem('');
+    try {
+      await api.emptyTrash(shown.trash_count);
+      notify('success', 'Trash emptied.');
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : 'Could not empty Trash.');
+    }
+    // Some files may be gone even if others could not be deleted.
+    await onEmptied();
+    try {
+      setStatus(await api.library());
+    } catch {
+      setStatus(null);
+    }
+    setPending(false);
+  }
+
   async function more() {
     if (!status?.next_cursor) return;
     setPending(true);
@@ -70,7 +91,7 @@ export function LibraryManager({ api, selected, disabled, onChange }: {
           : problem ? 'Library storage' : 'Checking storage…'}</DialogDescription>
       </DialogHeader>
       {status && status.pending_deletions > 0 && <p role="status" className="text-sm">
-        Pending file deletions: {status.pending_deletions}. Check file access and preview Trash in the CLI before emptying it again.
+        Pending file deletions: {status.pending_deletions}. Check file access, then empty Trash again.
       </p>}
       {problem && <p role="alert" className="text-destructive wrap-anywhere">{problem}
         <Button variant="link" size="sm" onClick={() => setRevision(value => value + 1)}>Reload</Button></p>}
@@ -98,12 +119,29 @@ export function LibraryManager({ api, selected, disabled, onChange }: {
           <Button size="sm" variant="outline" disabled={pending} onClick={() => void change(item.id, { action: 'restore' })}>Restore</Button>
         </div>)}
         {status.next_cursor && <Button size="sm" variant="outline" disabled={pending} onClick={() => void more()}>Show more</Button>}
+        {(status.trash_count > 0 || status.pending_deletions > 0) && <AlertDialog>
+          <AlertDialogTrigger asChild><Button className="justify-self-start" size="sm" variant="destructive"
+            disabled={pending || status.trash.some(item => item.required_by)}>Empty Trash</Button></AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{status.trash_count > 0
+                ? `Permanently delete ${status.trash_count} item${status.trash_count === 1 ? '' : 's'}?`
+                : 'Delete the remaining files?'}</AlertDialogTitle>
+              <AlertDialogDescription>
+                Every version of the models in Trash is deleted, which frees {formatSize(status.trash_bytes)}. This cannot be undone. Files that other models use and the job history are kept.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Keep items</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" onClick={() => void emptyTrash(status)}>Delete permanently</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>}
       </section>}
       <details className="grid gap-2 text-xs text-muted-foreground">
-        <summary className="cursor-pointer">Back up, restore or empty Trash</summary>
+        <summary className="cursor-pointer">Back up or restore the library</summary>
         <p>Run locally using new destination folders. Snapshots include history but not keys or runtimes.</p>
         <code className="block wrap-anywhere">meshharbor library backup ./snapshot<br />meshharbor --data-dir ./restored library restore ./snapshot</code>
-        <p>Preview removal with <code>meshharbor library empty-trash</code>. Stop the engine and add <code>--confirm</code> to permanently remove all trashed items.</p>
       </details>
     </DialogContent>
   </Dialog>;
