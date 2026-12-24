@@ -37,6 +37,7 @@ use collection::{Attempt, Collection, primary_format};
 const MAX_KEY_BYTES: usize = 512;
 const MAX_API_BYTES: usize = 256 * 1024;
 const POLL_LIMIT: Duration = Duration::from_secs(60 * 60);
+const MAX_UNREADABLE_POLLS: usize = 5;
 pub(crate) const CREDENTIALS_DIR: &str = "cloud-connections";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -664,6 +665,7 @@ impl CloudClient {
         if let Some(delay) = first_delay {
             sleep(delay).await;
         }
+        let mut unreadable = 0;
         loop {
             let request = self.request(reqwest::Method::GET, &path);
             let response = timeout_at(deadline, request.send()).await.map_err(|_| {
@@ -675,9 +677,21 @@ impl CloudClient {
             if let Ok(response) = response {
                 delay = retry_after(&response).unwrap_or(default_delay);
                 if response.status().is_success() {
-                    let body = self.json(response).await?;
-                    if let Some(output) = self.task_output(body, task_id)? {
-                        return Ok(output);
+                    // A read is safe to repeat. One dropped or truncated body must
+                    // not fail a task that is already paid for.
+                    match self.json(response).await {
+                        Ok(body) => {
+                            unreadable = 0;
+                            if let Some(output) = self.task_output(body, task_id)? {
+                                return Ok(output);
+                            }
+                        }
+                        Err(error) => {
+                            unreadable += 1;
+                            if unreadable == MAX_UNREADABLE_POLLS {
+                                return Err(error);
+                            }
+                        }
                     }
                 } else if response.status() != StatusCode::TOO_MANY_REQUESTS
                     && !response.status().is_server_error()
@@ -835,7 +849,15 @@ impl CloudClient {
                 options,
             )
             .await?;
-        store.record_cloud_generation_task(job_id, &task_id)?;
+        if let Err(error) = store.record_cloud_generation_task(job_id, &task_id) {
+            // The task is already paid for and nothing else remembers its ID.
+            // It is not a secret; also log it in case the job cannot be updated.
+            let lost = self.provider.error(&format!(
+                "Task {task_id} was accepted, but MeshHarbor could not save its ID ({error}). Collect the model from the provider dashboard before generating again."
+            ));
+            tracing::error!(job = job_id, "{lost}");
+            return Err(lost);
+        }
         drop(provider_input);
         Collection {
             core,
@@ -914,7 +936,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::JobScheduler;
+    use crate::job_scheduler::JobScheduler;
     use crate::tests::{minimal_png, minimal_triangle_glb};
 
     const KEY: &str = "test-provider-key";
@@ -944,6 +966,79 @@ mod tests {
             let err = client.submit_task(path, &Options::new()).await.unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn polling_survives_a_damaged_response_but_reports_a_persistent_one() {
+        for (damaged, expected_polls) in [(1, 2), (usize::MAX, MAX_UNREADABLE_POLLS)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = CloudClient::new(Provider::Meshy, api_key(KEY).unwrap()).unwrap();
+            client.base = format!("http://{}", listener.local_addr().unwrap());
+            let polls = Arc::new(AtomicUsize::new(0));
+            let count = polls.clone();
+            let server = Router::new().route(
+                "/tasks/{id}",
+                axum::routing::get(move || {
+                    let poll = count.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let body = if poll < damaged {
+                            "{\"id\":\"provider-task".to_owned()
+                        } else {
+                            json!({"id":TASK_ID,"status":"SUCCEEDED","output":{"ok":true}})
+                                .to_string()
+                        };
+                        // Keep the test fast; the default delay is five seconds.
+                        ([(header::RETRY_AFTER, "1")], body)
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+            let result = client.poll(TASK_ID, None).await;
+            assert_eq!(result.is_ok(), damaged == 1, "{result:?}");
+            assert_eq!(polls.load(Ordering::Relaxed), expected_polls);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paid_task_id_that_cannot_be_saved_is_shown_to_the_user() {
+        let root = tempfile::tempdir().unwrap();
+        let core = OperationCore::open(root.path()).unwrap();
+        let model = Model::for_backend("tripo-h35").unwrap();
+        model.provider.save_key(root.path(), KEY).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = CloudClient::new(model.provider, api_key(KEY).unwrap()).unwrap();
+        client.base = origin;
+        let server = Router::new().route(
+            "/generation/text-to-model",
+            axum::routing::post(|| async { Json(json!({"code":0,"data":{"task_id":TASK_ID}})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let job = core
+            .store()
+            .create_running_job(
+                MODEL_GENERATION_OPERATION,
+                None,
+                &json!({"provider":"tripo"}),
+            )
+            .unwrap();
+        // A task is already recorded, so saving this one is refused.
+        core.store()
+            .record_cloud_generation_task(&job.id, "earlier-task")
+            .unwrap();
+        let input = GenerationInput::Text {
+            prompt: PROMPT.into(),
+        };
+        let error = client
+            .run(&core, &job.id, model, &input, &Options::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(TASK_ID), "{error}");
+        assert!(error.contains("before generating again"), "{error}");
+        assert!(!error.contains(KEY) && !error.contains(PROMPT));
         server.abort();
     }
 

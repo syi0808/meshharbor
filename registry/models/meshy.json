@@ -10,7 +10,7 @@
   "models": [
     {"backend":"meshy-75","version":"meshy-7.5","title":"Meshy 7.5","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
     {"backend":"meshy-71","version":"meshy-7.1","title":"Meshy 7.1","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
-    {"backend":"meshy-6","version":"meshy-6","title":"Meshy 6","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
+    {"backend":"meshy-6","version":"meshy-6","title":"Meshy 6 (legacy)","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"],"retire_at_unix":1801094400},
     {"backend":"meshy-6-lite","version":"meshy-6-lite","title":"Meshy 6 Lite","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
     {"backend":"meshy-t25","version":"meshy-t2.5","title":"Meshy T2.5","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},
     {"backend":"meshy-t2","version":"meshy-t2","title":"Meshy T2","output_formats":["glb","fbx","obj","stl","usdz","3mf"],"input_modes":["image","text"]},

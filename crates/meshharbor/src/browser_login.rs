@@ -17,7 +17,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::huggingface_status::HuggingFaceStatuses;
-use crate::{ApiError, AppState, acquire_runtime_write_lock, actions::AccountScope};
+use crate::{ApiError, AppState, acquire_generation_runtime_lock, actions::AccountScope};
 
 #[derive(Clone, Default)]
 pub(crate) struct BrowserLoginSessions(Arc<Mutex<Option<Session>>>);
@@ -169,7 +169,10 @@ async fn run_login(
 ) -> Result<LoginPhase, CoreError> {
     let status_root = root.clone();
     let (runtime_lock, tool) = task::spawn_blocking(move || {
-        let runtime_lock = acquire_runtime_write_lock(&root)?;
+        // Keep installs from changing the CLI while the user signs in, which can
+        // take half an hour, but let generation run. The credentials are staged
+        // privately and renamed into place; offline inference never reads them.
+        let runtime_lock = acquire_generation_runtime_lock(&root)?;
         let tool = HuggingFaceBrowserTool::new(profile, &root)?;
         Ok::<_, CoreError>((runtime_lock, tool))
     })
