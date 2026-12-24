@@ -15,10 +15,10 @@ use serde::Deserialize;
 use tokio::{sync::Semaphore, task, time::timeout};
 
 use crate::{
-    ApiError, AppState,
     blender_bridge::{blender_command, find_blender},
+    cli::read_bounded_asset,
     model_format::ModelFormat,
-    read_bounded_asset,
+    server::{ApiError, AppState},
 };
 
 const SCRIPT: &str = include_str!("../blender/export_asset.py");
@@ -258,7 +258,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::{api_router, job_scheduler::JobScheduler, tests::minimal_triangle_glb};
+    use crate::{job_scheduler::JobScheduler, server::api_router, tests::minimal_triangle_glb};
 
     #[tokio::test]
     async fn exports_a_stored_version_without_a_new_job_or_asset() {

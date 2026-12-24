@@ -18,9 +18,13 @@ use serde_json::{Value, json};
 use utoipa_swagger_ui::Config;
 
 use crate::{
-    ApiErrorBody, AppState, CancelJobQuery, EnvironmentSetupConfirmation, GenerationQueueSwap,
-    HuggingFaceConnectionRequest, JobHistoryQuery, RuntimeRemovalConfirmation, actions,
-    asset_export, blender_bridge, browser_login, cloud_generation, library,
+    actions, asset_export, blender_bridge, browser_login, cloud_generation,
+    job_api::{CancelJobQuery, GenerationQueueSwap, JobHistoryQuery},
+    library,
+    runtime_api::{
+        EnvironmentSetupConfirmation, HuggingFaceConnectionRequest, RuntimeRemovalConfirmation,
+    },
+    server::{ApiErrorBody, AppState},
 };
 
 const SPEC_PATH: &str = "/openapi.json";
@@ -577,7 +581,7 @@ mod tests {
     }
 
     fn app(root: &std::path::Path) -> Router {
-        crate::api_router(
+        crate::server::api_router(
             AppState {
                 core: meshharbor_core::OperationCore::open(root).unwrap(),
                 scheduler: Arc::default(),

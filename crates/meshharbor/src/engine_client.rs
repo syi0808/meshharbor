@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use meshharbor_core::{GenerationInput, GenerationOptions};
 
-use crate::{ApiErrorBody, DEFAULT_LISTEN, actions};
+use crate::{DEFAULT_LISTEN, actions, server::ApiErrorBody};
 use meshharbor_core::MAX_ASSET_BYTES;
 
 pub(crate) const SERVER_ENV: &str = "MESHHARBOR_SERVER";
@@ -500,10 +500,10 @@ impl Client {
         limit: usize,
     ) -> Result<Value, crate::BoxError> {
         let output = match mcp_data_dir {
-            Some(root) => crate::canonical_mcp_export_path(root, output)?,
-            None => crate::canonical_cli_output_path(output)?,
+            Some(root) => crate::output_files::canonical_mcp_export_path(root, output)?,
+            None => crate::output_files::canonical_cli_output_path(output)?,
         };
-        crate::preflight_cli_output_paths(Some(&output), None)?;
+        crate::output_files::preflight_cli_output_paths(Some(&output), None)?;
         let reply = self.send(self.http.get(self.url(path)?)).await?;
         let media_type = reply
             .headers()
@@ -512,8 +512,10 @@ impl Client {
             .map(str::to_owned);
         let bytes = read_response(reply, limit).await?;
         let byte_size = bytes.len();
-        let destination =
-            tokio::task::spawn_blocking(move || crate::write_cli_output(&output, &bytes)).await??;
+        let destination = tokio::task::spawn_blocking(move || {
+            crate::output_files::write_cli_output(&output, &bytes)
+        })
+        .await??;
         Ok(
             json!({"output_path": destination, "byte_size": byte_size, "mime_type": media_type, "overwritten": false}),
         )
@@ -555,7 +557,7 @@ impl Client {
             }
             Assets::Show { asset_id } => self.get(&["assets", &asset_id]).await,
             Assets::Import { file } => {
-                let bytes = crate::read_bounded_asset(&file, MAX_ASSET_BYTES).await?;
+                let bytes = crate::cli::read_bounded_asset(&file, MAX_ASSET_BYTES).await?;
                 let filename = file
                     .file_name()
                     .and_then(|name| name.to_str())

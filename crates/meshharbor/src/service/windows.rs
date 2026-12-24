@@ -187,7 +187,7 @@ pub(crate) async fn serve(
         if unsafe { FreeConsole() } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        crate::serve(root, listen, require_auth, stop.wait(), |message| {
+        crate::server::serve(root, listen, require_auth, stop.wait(), |message| {
             tracing::info!("{message}")
         })
         .await

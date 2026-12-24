@@ -14,7 +14,10 @@ use serde::Deserialize;
 
 use tokio::task;
 
-use crate::{ApiError, AppState, BoxError, data_dir_lock};
+use crate::{
+    BoxError, data_dir_lock,
+    server::{ApiError, AppState},
+};
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
