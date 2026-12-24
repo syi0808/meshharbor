@@ -1,0 +1,3 @@
+# The shadcn CLI pulls in minimatch 10 through ts-morph. Its fixes are only in 11.0.8 and later.
+overrides:
+  "@ts-morph/common>minimatch": ^11.0.8
