@@ -66,7 +66,7 @@ def _meshharbor_accelerate(model, args, metadata, stage):
             self.original = original
 
         def __call__(self, x, rope_phases):
-            nonlocal verified, kernel
+            nonlocal verified
             layer = self.original
             n = x.shape[0]
             if (verified is False or not 1 <= n <= 4096 or x.shape != (n, 1536)
@@ -79,27 +79,34 @@ def _meshharbor_accelerate(model, args, metadata, stage):
             if (packed.dtype != mx.float32 or qnorm.gamma.shape != (12, 128)
                     or knorm.gamma.shape != (12, 128)):
                 return layer(x, rope_phases=rope_phases)
-            try:
+
+            def fuse():
+                nonlocal kernel
                 if kernel is None:
                     kernel = _meshharbor_qk_kernel()
-                q, k = kernel(
+                return kernel(
                     inputs=[packed, qnorm.gamma.astype(mx.float32), knorm.gamma.astype(mx.float32), rope_phases],
                     grid=(n * 12 * 32, 1, 1), threadgroup=(128, 1, 1),
                     output_shapes=[(n, 12, 128)] * 2, output_dtypes=[mx.float32] * 2,
                 )
-                if verified is None:
-                    verified = all(
-                        mx.array_equal(fused.view(mx.uint32),
-                                       apply_rope(norm(packed[:, i]), rope_phases).view(mx.uint32)).item()
-                        for i, (fused, norm) in enumerate(((q, qnorm), (k, knorm)))
-                    )
-                    metadata[metric] = verified
-            except RuntimeError:
-                if verified:
-                    raise
-                verified = False
-            if not verified:
-                return layer(x, rope_phases=rope_phases)
+
+            def check():
+                fused = fuse()
+                matches = all(
+                    mx.array_equal(value.view(mx.uint32),
+                                   apply_rope(norm(packed[:, i]), rope_phases).view(mx.uint32)).item()
+                    for i, (value, norm) in enumerate(zip(fused, (qnorm, knorm), strict=True))
+                )
+                return fused if matches else None
+
+            if verified:
+                heads = fuse()
+            else:
+                heads = _meshharbor_probe(f"Pixal3D {stage} Q/K kernel", check)
+                verified = metadata[metric] = bool(heads)
+                if not verified:
+                    return layer(x, rope_phases=rope_phases)
+            q, k = heads
 
             attended = scaled_dot_product_attention(
                 *(value[None].transpose(0, 2, 1, 3) for value in (q, k, packed[:, 2])))

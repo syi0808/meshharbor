@@ -1,8 +1,10 @@
 """Model-free Metal parity checks against the pinned Pixal3D MLX operators."""
+import io
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 try:
@@ -16,12 +18,14 @@ class TransformerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[1]
-        for path in ("crates/core/src", "runtimes/pixal3d/mlx/upstream"):
-            sys.path.insert(0, str(root / path))
-            cls.addClassCleanup(sys.path.pop, 0)
-        import pixal3d_mlx_transformer as transformer
+        sys.path.insert(0, str(root / "runtimes/pixal3d/mlx/upstream"))
+        cls.addClassCleanup(sys.path.pop, 0)
         from pixalmlx.models.sparse_structure_flow import MultiHeadAttention
-        cls.transformer = transformer
+        # The job entrypoint holds both files in one namespace.
+        cls.transformer = ModuleType("pixal3d_overlay")
+        for name in ("mlx_fallback.py", "pixal3d_mlx_transformer.py"):
+            path = root / "crates/core/src" / name
+            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), cls.transformer.__dict__)
         cls.attention = MultiHeadAttention
 
     def setUp(self):
@@ -77,17 +81,33 @@ class TransformerTests(unittest.TestCase):
             q = apply_rope(self.layer.q_rms_norm(packed[:, 0]), phases)
             return q, mx.zeros_like(q)
 
-        for reason in (RuntimeError("Metal compilation failed"), wrong_key):
+        for reason, message in ((RuntimeError("Metal compilation failed"), "Metal compilation failed"),
+                                (ValueError("threadgroup too large"), "threadgroup too large"),
+                                (wrong_key, "its output differs from the reference")):
             with self.subTest(reason=reason):
                 self.block.self_attn = self.layer
                 kernel = Mock(side_effect=reason)
-                with patch.object(self.transformer, "_meshharbor_qk_kernel", return_value=kernel):
+                with (patch.object(self.transformer, "_meshharbor_qk_kernel", return_value=kernel),
+                      redirect_stderr(io.StringIO()) as log):
                     self.install()
                     for _ in range(2):
                         actual = self.block.self_attn(x, rope_phases=phases)
                         self.assertTrue(mx.array_equal(actual, original).item())
                 self.assertIs(self.metadata["ss_fused_qk"], False)
                 kernel.assert_called_once()
+                self.assertEqual(log.getvalue(), "MeshHarbor: Pixal3D ss Q/K kernel disabled, "
+                                                 f"using the slower reference path: {message}\n")
+
+    def test_errors_after_a_successful_check_are_not_hidden(self):
+        x, phases = mx.random.normal((17, 1536)), mx.random.normal((17, 64, 2))
+        kernel = Mock(wraps=self.transformer._meshharbor_qk_kernel())
+        with patch.object(self.transformer, "_meshharbor_qk_kernel", return_value=kernel):
+            self.install()
+            self.block.self_attn(x, rope_phases=phases)
+            self.assertIs(self.metadata["ss_fused_qk"], True)
+            kernel.side_effect = RuntimeError("out of memory")
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                self.block.self_attn(x, rope_phases=phases)
 
     def test_paired_structure_ffn_preserves_chunks_weights_and_final_values(self):
         from pixalmlx.models.sparse_structure_flow import FeedForward
