@@ -42,8 +42,9 @@ function CommandDetails({ command, active }: { command: JobCommand; active: bool
     <p className="text-xs text-muted-foreground"><JobTime value={command.started_at} /> · {command.outcome ?? (active ? 'Running' : 'No exit status recorded')}</p>
     {command.stdout && <><p className="font-medium">Stdout</p><JobLog>{command.stdout}</JobLog></>}
     {command.stderr && <><p className="font-medium">Stderr</p><JobLog>{command.stderr}</JobLog></>}
-    {!command.stdout && !command.stderr && <p className="text-muted-foreground">No output recorded.</p>}
-    {command.truncated && <p className="text-muted-foreground">Earlier output was truncated.</p>}
+    {!command.stdout && !command.stderr
+      ? <p className="text-muted-foreground">{command.truncated ? 'This output is no longer stored.' : 'No output recorded.'}</p>
+      : command.truncated && <p className="text-muted-foreground">Earlier output was truncated.</p>}
   </div>;
 }
 

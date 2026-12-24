@@ -1296,3 +1296,87 @@ fn cancellation_is_terminal_and_cannot_cross_the_asset_commit_boundary() {
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn old_logs_and_records_go_but_active_and_retrievable_jobs_stay() {
+    use std::time::Duration;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let root = temp_dir();
+    let store = Store::open(&root).unwrap();
+    let job = |parameters: Value, result: Option<CoreResult<Value>>| {
+        let job = store
+            .create_running_job("model.generate", None, &parameters)
+            .unwrap();
+        let command = store
+            .begin_job_command(&job.id, &["python3".into()], None)
+            .unwrap();
+        store
+            .update_job_command_log(command, false, "some output", false)
+            .unwrap();
+        if let Some(result) = result {
+            store.finish_job(&job.id, result).unwrap();
+        }
+        job.id
+    };
+    let log = |id: &str| {
+        let command = store.job_steps(id).unwrap()[0].commands.remove(0);
+        (command.argv, command.stdout, command.truncated)
+    };
+    let done = || Some(Ok(json!({})));
+    let failed = || Some(Err(CoreError::Cancelled));
+    let cloud = || json!({"provider": "p", "cloud_task_id": "task"});
+
+    let recent = job(json!({}), done());
+    let old = [
+        job(json!({}), done()),
+        job(json!({}), failed()),
+        job(cloud(), done()),
+    ];
+    let retrievable = job(cloud(), failed());
+    let active = job(json!({}), None);
+    lock(&store.connection)
+        .execute(
+            "UPDATE jobs SET updated_at=updated_at-?1 WHERE id<>?2",
+            params![40 * DAY.as_millis() as i64, recent],
+        )
+        .unwrap();
+
+    assert_eq!(store.clear_job_logs(41 * DAY).unwrap(), 0);
+    assert_eq!(store.clear_job_logs(30 * DAY).unwrap(), 4);
+    assert_eq!(store.clear_job_logs(30 * DAY).unwrap(), 0);
+    for id in old.iter().chain([&retrievable]) {
+        assert_eq!(log(id), (vec!["python3".into()], String::new(), true));
+    }
+    for id in [&recent, &active] {
+        assert_eq!(log(id).1, "some output");
+    }
+
+    let expected = JobHistoryPrune {
+        jobs: 3,
+        kept_cloud_jobs: 1,
+    };
+    let none = store.prune_job_history(41 * DAY, true).unwrap();
+    assert_eq!((none.jobs, none.kept_cloud_jobs), (0, 0));
+    assert_eq!(store.prune_job_history(30 * DAY, false).unwrap(), expected);
+    assert!(store.get_job(&old[0]).unwrap().is_some(), "only a preview");
+    assert_eq!(store.prune_job_history(30 * DAY, true).unwrap(), expected);
+    for id in &old {
+        assert!(store.get_job(id).unwrap().is_none());
+    }
+    for id in [&recent, &retrievable, &active] {
+        assert!(store.get_job(id).unwrap().is_some());
+    }
+    let orphans: i64 = lock(&store.connection)
+        .query_row(
+            "SELECT COUNT(*) FROM job_steps WHERE job_id NOT IN (SELECT id FROM jobs)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphans, 0);
+    // An age before the epoch means everything is recent.
+    assert_eq!(store.clear_job_logs(Duration::MAX).unwrap(), 0);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
