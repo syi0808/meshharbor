@@ -18,10 +18,14 @@ use crate::{
     job_execution::JobExecution,
     lato2,
     model_environment::ModelEnvironment,
-    model_storage::{managed_directory, remove_managed_directories, weight_matches_sha},
+    model_storage::{
+        managed_directory, remove_managed_directories, weight_matches_sha, write_atomically,
+    },
 };
 
 const OWNER_FILE: &str = ".meshharbor-managed";
+/// Names the source that a finished checkout holds.
+const CHECKOUT_RECORD: &str = ".git/meshharbor-checkout";
 const IMAGE_REPO: &str = "microsoft/TRELLIS-image-large";
 const IMAGE_REVISION: &str = "25e0d31ffbebe4b5a97464dd851910efc3002d96";
 const TRIPOSG_PORT: &str = "src/mlx_agent/resources/ports/mlx-3d";
@@ -202,6 +206,63 @@ impl ExternalProfile {
         Ok(())
     }
 
+    /// Bring the source and the Python environment to this version's pins.
+    fn prepare_environment(
+        &self,
+        root: &Path,
+        installer: &Installer<'_>,
+        python_version: &str,
+    ) -> CoreResult<()> {
+        let (runtime, execution) = (installer.runtime, installer.execution);
+        execution.stage("prepare_source")?;
+        installer.checkout(
+            &runtime.join("source"),
+            self.repository,
+            self.revision,
+            matches!(
+                self.id,
+                "trellis2-mlx" | "trellis2-cuda" | TRELLIS_TEXT_CUDA_ID
+            ),
+        )?;
+        if self.id == TRELLIS_TEXT_MLX_ID {
+            installer.checkout(
+                &runtime.join("source/flexicubes"),
+                "https://github.com/MaxtirError/FlexiCubes",
+                FLEXICUBES,
+                false,
+            )?;
+        }
+        if self.id == lato2::LATO2_IMAGE_BACKEND {
+            managed_directory(root, &format!("{}/voxel-source", self.managed_relative()))?;
+            installer.checkout(
+                &runtime.join("voxel-source"),
+                "https://github.com/microsoft/TRELLIS.2",
+                LATO_OVOXEL_REVISION,
+                false,
+            )?;
+            installer.checkout(
+                &runtime.join("voxel-source/o-voxel/third_party/eigen"),
+                "https://gitlab.com/libeigen/eigen.git",
+                "21e4582d1739107337a03460c81412981130373e",
+                false,
+            )?;
+        }
+        // Checkouts replace the source only when they are complete, so a working
+        // installation stays usable until its packages start to change.
+        self.environment_marker(runtime).install(
+            execution,
+            || {
+                execution.stage("install_dependencies")?;
+                installer.venv(&runtime.join(".venv"), python_version)?;
+                installer.install_dependencies(self.id)
+            },
+            |()| {
+                execution.stage("verify_environment")?;
+                installer.verify(self.id)
+            },
+        )
+    }
+
     pub(crate) fn install(
         &self,
         root: &Path,
@@ -254,44 +315,7 @@ impl ExternalProfile {
                 )),
             }
         }
-        execution.stage("prepare_source")?;
-        installer.checkout(
-            &runtime.join("source"),
-            self.repository,
-            self.revision,
-            matches!(
-                self.id,
-                "trellis2-mlx" | "trellis2-cuda" | TRELLIS_TEXT_CUDA_ID
-            ),
-        )?;
-        if self.id == TRELLIS_TEXT_MLX_ID {
-            installer.checkout(
-                &runtime.join("source/flexicubes"),
-                "https://github.com/MaxtirError/FlexiCubes",
-                FLEXICUBES,
-                false,
-            )?;
-        }
-        if self.id == lato2::LATO2_IMAGE_BACKEND {
-            managed_directory(&root, &format!("{}/voxel-source", self.managed_relative()))?;
-            installer.checkout(
-                &runtime.join("voxel-source"),
-                "https://github.com/microsoft/TRELLIS.2",
-                LATO_OVOXEL_REVISION,
-                false,
-            )?;
-            installer.checkout(
-                &runtime.join("voxel-source/o-voxel/third_party/eigen"),
-                "https://gitlab.com/libeigen/eigen.git",
-                "21e4582d1739107337a03460c81412981130373e",
-                false,
-            )?;
-        }
-        execution.stage("install_dependencies")?;
-        installer.venv(&runtime.join(".venv"), version)?;
-        installer.install_dependencies(self.id)?;
-        execution.stage("verify_environment")?;
-        installer.verify(self.id)?;
+        self.prepare_environment(&root, &installer, version)?;
         execution.stage("download_models")?;
         let weights = runtime.join("weights");
         if lato2::is_backend(self.id) {
@@ -383,17 +407,48 @@ impl ExternalProfile {
             }
         }
         let activation = json!({"source_revision": self.revision, "authorized_local_use": true});
-        let staged = runtime.join(format!(".activation-{}", uuid::Uuid::new_v4()));
-        fs::write(&staged, activation.to_string())?;
-        fs::rename(staged, runtime.join("activate.json"))?;
+        write_atomically(
+            &runtime.join("activate.json"),
+            activation.to_string().as_bytes(),
+        )?;
         Ok(json!({"backend_id": self.id, "status": "ready", "runtime_root": runtime}))
     }
 }
 
+/// A private directory beside a checkout, removed when the attempt ends.
+struct StagedCheckout(PathBuf);
+
+impl StagedCheckout {
+    fn create(path: &Path) -> CoreResult<Self> {
+        let parent = path.parent().expect("checkout inside a managed runtime");
+        let name = path.file_name().expect("named checkout").to_string_lossy();
+        let prefix = format!(".{name}-checkout-");
+        fs::create_dir_all(parent)?;
+        // An attempt that was killed could not remove its own directory.
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type()?.is_dir()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        let staged = Self(parent.join(format!("{prefix}{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&staged.0)?;
+        Ok(staged)
+    }
+}
+
+impl Drop for StagedCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) struct Installer<'a> {
-    runtime: &'a Path,
+    pub(crate) runtime: &'a Path,
     environment: &'a ModelEnvironment,
-    execution: JobExecution<'a>,
+    pub(crate) execution: JobExecution<'a>,
 }
 
 impl<'a> Installer<'a> {
@@ -442,6 +497,9 @@ impl<'a> Installer<'a> {
         command
     }
 
+    /// Put a pinned source revision at `path`. The checkout is prepared beside
+    /// it and moved into place when complete, so an interrupted attempt leaves
+    /// neither Git locks nor a partial tree for the next one.
     pub(crate) fn checkout(
         &self,
         path: &Path,
@@ -449,17 +507,43 @@ impl<'a> Installer<'a> {
         revision: &str,
         submodules: bool,
     ) -> CoreResult<()> {
+        let record = format!("{repo}\n{revision}\nsubmodules={submodules}\n");
+        let previous = match path.symlink_metadata() {
+            Ok(entry) if entry.is_dir() => {
+                if fs::read(path.join(CHECKOUT_RECORD))
+                    .is_ok_and(|found| found == record.as_bytes())
+                {
+                    return Ok(());
+                }
+                true
+            }
+            Ok(_) => {
+                return Err(CoreError::OperationUnavailable(format!(
+                    "The pinned source path is not a local directory: {}",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let staged = StagedCheckout::create(path)?;
+        let source = staged.0.join("new");
         let mut init = self.command("git");
-        init.arg("init").arg(path);
+        init.arg("init").arg(&source);
         self.execution
             .visible(init, "Could not prepare pinned source checkout")?;
         let git = || {
             let mut command = self.network_command("git");
-            command.arg("-C").arg(path).args([
+            command.arg("-C").arg(&source).args([
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "protocol.file.allow=never",
+                // Background maintenance would outlive this command.
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
             ]);
             command
         };
@@ -486,6 +570,11 @@ impl<'a> Installer<'a> {
             self.execution
                 .visible(update, "Could not prepare pinned source submodules")?;
         }
+        fs::write(source.join(CHECKOUT_RECORD), record)?;
+        if previous {
+            fs::rename(path, staged.0.join("old"))?;
+        }
+        fs::rename(source, path)?;
         Ok(())
     }
 
@@ -909,5 +998,143 @@ mod tests {
             Installer::new(Path::new("/runtime"), &environment, JobExecution::default());
         assert_online(&installer.network_command("uv"));
         assert_offline(&installer.command("python"));
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Behaves like Git around its lock: a fetch that is killed leaves
+    /// `shallow.lock` behind, and the next fetch in that repository fails.
+    #[cfg(unix)]
+    const FAKE_GIT: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/git.log"
+if [ "$1" = init ]; then mkdir -p "$2/.git"; exit; fi
+cd "$2" || exit 1
+case "$*" in
+    *" fetch "*)
+        [ ! -e .git/shallow.lock ] || exit 128
+        : > .git/shallow.lock
+        if [ -e "$HOME/interrupt-fetch" ]; then exit 137; fi
+        rm .git/shallow.lock
+        ;;
+    *" checkout "*) for revision; do :; done; echo "$revision" > source.txt ;;
+esac
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_checkout_does_not_block_the_next_one() {
+        let root = std::env::temp_dir().join(format!("meshharbor-git-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        write_script(&root.join(".venv/bin/git"), FAKE_GIT);
+        let environment = ModelEnvironment::fixture(&root);
+        let installer = Installer::new(&root, &environment, JobExecution::default());
+        let source = root.join("source");
+        let checkout = |revision| installer.checkout(&source, "https://repo", revision, true);
+        let commands = || {
+            fs::read_to_string(home.join("git.log"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+
+        // A checkout from an older version that was killed in the middle.
+        fs::create_dir_all(source.join(".git")).unwrap();
+        fs::write(source.join(".git/shallow.lock"), "").unwrap();
+        // An attempt whose process was killed before it could clean up.
+        fs::create_dir_all(root.join(".source-checkout-abandoned/new/.git")).unwrap();
+        fs::write(home.join("interrupt-fetch"), "").unwrap();
+        assert!(checkout("first").is_err());
+        assert!(source.join(".git/shallow.lock").exists());
+        fs::remove_file(home.join("interrupt-fetch")).unwrap();
+        checkout("first").unwrap();
+        assert_eq!(
+            fs::read_to_string(source.join("source.txt")).unwrap(),
+            "first\n"
+        );
+        assert!(!source.join(".git/shallow.lock").exists());
+
+        // A finished checkout is reused without running Git; a new pin is not.
+        let before = commands();
+        checkout("first").unwrap();
+        assert_eq!(commands(), before);
+        checkout("second").unwrap();
+        assert_eq!(
+            fs::read_to_string(source.join("source.txt")).unwrap(),
+            "second\n"
+        );
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            !name.to_string_lossy().contains("-checkout-")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_reinstall_is_not_ready_until_it_finishes() {
+        let root = std::env::temp_dir().join(format!("meshharbor-env-{}", uuid::Uuid::new_v4()));
+        let profile = ExternalProfile::find("triposg-mlx").unwrap();
+        let runtime = profile.managed_root(&root);
+        let write = |path: PathBuf, contents: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        fs::create_dir_all(runtime.join("home")).unwrap();
+        fs::write(runtime.join(OWNER_FILE), profile.id).unwrap();
+        write_script(
+            &runtime.join(".venv/bin/git"),
+            r#"#!/bin/sh
+if [ "$1" = init ]; then mkdir -p "$2/.git"; exit; fi
+port="$2/src/mlx_agent/resources/ports/mlx-3d/triposg"
+mkdir -p "$port" && echo pinned > "$port/pipeline.py"
+"#,
+        );
+        write_script(
+            &runtime.join(".venv/bin/python"),
+            "#!/bin/sh\n[ ! -e \"$HOME/fail-verify\" ]\n",
+        );
+        write_script(
+            &root.join("tools/uv"),
+            "#!/bin/sh\n[ \"$1\" = venv ] || [ ! -e \"$HOME/fail-install\" ]\n",
+        );
+        let environment = ModelEnvironment::fixture(&root.join("tools"));
+        let installer = Installer::new(&runtime, &environment, JobExecution::default());
+        let prepare = || profile.prepare_environment(&root, &installer, "3.12");
+        let ready = || profile.active_root(&root) == runtime && profile.local_files_ready(&root);
+
+        // An installation from a version that kept no environment record.
+        prepare().unwrap();
+        fs::remove_file(runtime.join(".meshharbor-environment.json")).unwrap();
+        for file in profile.required_model_files() {
+            write(runtime.join("weights").join(file), "weights");
+        }
+        write(
+            runtime.join("activate.json"),
+            &json!({"source_revision": profile.revision, "authorized_local_use": true}).to_string(),
+        );
+        assert!(ready(), "an existing installation keeps working");
+
+        for failure in ["fail-install", "fail-verify"] {
+            write(runtime.join("home").join(failure), "");
+            assert!(prepare().is_err());
+            assert!(!ready(), "{failure} left a backend that reports ready");
+            fs::remove_file(runtime.join("home").join(failure)).unwrap();
+            prepare().unwrap();
+            assert!(ready());
+        }
+
+        // Failing before the packages change leaves the installation usable.
+        fs::remove_dir_all(runtime.join("source/.git")).unwrap();
+        write_script(&runtime.join(".venv/bin/git"), "#!/bin/sh\nexit 128\n");
+        assert!(prepare().is_err());
+        assert!(ready());
+        fs::remove_dir_all(root).unwrap();
     }
 }

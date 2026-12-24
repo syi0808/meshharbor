@@ -34,6 +34,13 @@ pub(crate) struct CommandOutput {
     pub stdout: Vec<u8>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Passed(String),
+    Failed,
+    TimedOut,
+}
+
 /// Receives captured standard output while the command runs.
 pub(crate) type OutputObserver<'o> = &'o mut dyn FnMut(&[u8]) -> CoreResult<()>;
 
@@ -158,6 +165,19 @@ impl<'a> JobExecution<'a> {
             output.stdout
         };
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
+    /// Run a short check of a tool. A check that ran out of time says nothing
+    /// about the tool, so it is reported apart from one that failed.
+    pub(crate) fn probe(self, command: &mut Command) -> Probe {
+        command.stdin(Stdio::null());
+        match self.run(command, true, None, &mut |_| Ok(())) {
+            Ok(Some(output)) if output.status.success() => {
+                Probe::Passed(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            }
+            Ok(None) => Probe::TimedOut,
+            _ => Probe::Failed,
+        }
     }
 
     /// Run a command as the leader of its own process group until it ends, the

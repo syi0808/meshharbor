@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Asset, AssetKind, CoreError, CoreResult, MAX_IMAGE_BYTES, OperationCore,
+    bundled_source::PIXAL3D_MLX,
     command_env::{isolated_command, path_with},
     external_generation::{ExternalInput, ExternalProfile},
     generation_tuning,
@@ -34,7 +35,10 @@ use crate::{
     job_execution::{JobExecution, finished},
     lato2::{self, DEFAULT_TARGET_VERTICES, Lato2Runtime},
 };
-use crate::{cuda_runtime::Pixal3dCudaRuntimeManager, runtime::Pixal3dRuntimeManager};
+use crate::{
+    cuda_runtime::Pixal3dCudaRuntimeManager,
+    runtime::{Pixal3dRuntimeManager, environment_is_ready},
+};
 
 pub(crate) const MAX_GENERATED_GLB_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_GENERATION_PROMPT_BYTES: usize = 4096;
@@ -185,14 +189,19 @@ impl Pixal3dMlxRuntime {
         }
     }
 
+    fn runtime_root(&self) -> &Path {
+        self.home.parent().unwrap_or(&self.home)
+    }
+
     pub fn readiness(&self) -> RuntimeReadiness {
         let mut missing = Vec::new();
-        let environment_ready = self.python.is_file();
+        let environment_ready = environment_is_ready(self.runtime_root(), &self.root, &self.python);
         if !environment_ready {
-            missing.push(format!(
-                "Python environment is missing: {}",
-                self.python.display()
-            ));
+            missing.push(if self.python.is_file() {
+                "The Python environment was made for another version of MeshHarbor, or its last setup did not finish. Install the MLX backend again in Studio → Settings → Models; downloaded weights are kept.".into()
+            } else {
+                format!("Python environment is missing: {}", self.python.display())
+            });
         }
         if !self.root.join("generate_pixal3d.py").is_file() || !self.root.join("pixalmlx").is_dir()
         {
@@ -261,12 +270,7 @@ impl Pixal3dMlxRuntime {
             backend_id: "pixal3d-mlx".into(),
             ready: environment_ready && model_files_ready && missing.is_empty(),
             validation_level: "required_paths_only_environment_unverified".into(),
-            runtime_root: Some(
-                self.home
-                    .parent()
-                    .unwrap_or(self.home.as_path())
-                    .to_path_buf(),
-            ),
+            runtime_root: Some(self.runtime_root().to_path_buf()),
             python: Some(self.python.clone()),
             missing,
             environment_ready,
@@ -298,6 +302,10 @@ impl Pixal3dMlxRuntime {
             )));
         }
         options.validate_for_backend("pixal3d-mlx")?;
+        // An update can change the worker source without changing its packages.
+        if self.root == self.runtime_root().join("source/upstream") {
+            PIXAL3D_MLX.materialize(self.runtime_root())?;
+        }
 
         let entrypoint = self.prepare_entrypoint(generation_tuning::has_sampler_overrides(
             options,
@@ -395,8 +403,7 @@ impl Pixal3dMlxRuntime {
         } else {
             managed
         };
-        let runtime_root = self.home.parent().unwrap_or(self.home.as_path());
-        let directory = runtime_root.join("entrypoint");
+        let directory = self.runtime_root().join("entrypoint");
         std::fs::create_dir_all(&directory)?;
 
         // Each inference owns its own immutable script. Generation uses a shared
@@ -1426,5 +1433,68 @@ mod tests {
         std::fs::create_dir_all(root.join("another-revision")).unwrap();
         assert!(!has_only_pinned_snapshot(&root, DINO_REVISION));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_runs_the_bundled_source_after_an_update_changed_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime_root = std::env::temp_dir().join(format!("mlx-update-{}", Uuid::new_v4()));
+        let runtime = Pixal3dMlxRuntime {
+            root: runtime_root.join("source/upstream"),
+            python: runtime_root.join(".venv/bin/python"),
+            home: runtime_root.join("home"),
+            weights: runtime_root.join("weights"),
+        };
+        let hub = runtime.home.join(".cache/huggingface/hub");
+        let checkpoints = hub
+            .join(PIXAL_REPOSITORY)
+            .join("snapshots")
+            .join(PIXAL_REVISION)
+            .join("ckpts");
+        let dino = hub
+            .join(DINO_REPOSITORY)
+            .join("snapshots")
+            .join(DINO_REVISION);
+        let models = PIXAL_CHECKPOINTS
+            .iter()
+            .map(|file| checkpoints.join(file))
+            .chain([
+                dino.join("model.safetensors"),
+                runtime.weights.join("naf_release.safetensors"),
+            ]);
+        for file in models {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "weights").unwrap();
+        }
+        std::fs::create_dir_all(runtime.python.parent().unwrap()).unwrap();
+        std::fs::write(
+            &runtime.python,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do [ \"$1\" != --output ] || echo glb > \"$2\"; shift; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&runtime.python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        PIXAL3D_MLX.materialize(&runtime_root).unwrap();
+        // As an older version left it: no record, same packages, other worker.
+        std::fs::remove_file(runtime_root.join(".meshharbor-environment.json")).unwrap();
+        let entrypoint = runtime.root.join("generate_pixal3d.py");
+        std::fs::write(&entrypoint, "print('an older entrypoint')\n").unwrap();
+
+        assert!(runtime.readiness().ready);
+        runtime
+            .generate(
+                Path::new("input.png"),
+                &runtime_root.join("result.glb"),
+                &GenerationOptions::default(),
+                JobExecution::default(),
+            )
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(entrypoint)
+                .unwrap()
+                .contains("def main(argv=None, runtime=None):")
+        );
+        std::fs::remove_dir_all(runtime_root).unwrap();
     }
 }
