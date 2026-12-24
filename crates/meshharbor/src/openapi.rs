@@ -19,7 +19,7 @@ use utoipa_swagger_ui::Config;
 
 use crate::{
     actions, asset_export, blender_bridge, browser_login, cloud_generation,
-    job_api::{CancelJobQuery, GenerationQueueSwap, JobHistoryQuery},
+    job_api::{CancelJobQuery, GenerationQueueSwap, JobHistoryQuery, JobQuery},
     library, mesh_api,
     runtime_api::{
         EnvironmentSetupConfirmation, HuggingFaceConnectionRequest, RuntimeRemovalConfirmation,
@@ -293,7 +293,11 @@ fn document() -> Value {
         200,
     )
     .body::<GenerationQueueSwap>();
-    api.get::<Job>("/jobs/{job_id}", "Get a job");
+    api.get::<Job>(
+        "/jobs/{job_id}",
+        "Get a job, optionally after waiting for it to finish",
+    )
+    .query::<JobQuery>();
     api.get::<Vec<JobStep>>(
         "/jobs/{job_id}/steps",
         "Get execution steps and command logs",

@@ -11,7 +11,7 @@ base64 = "0.23.1"
 basis-universal = "0.3.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 libwebp-sys = "0.14.5"
-rusqlite = { workspace = true, features = ["functions"] }
+rusqlite = { workspace = true, features = ["functions", "hooks"] }
 schemars.workspace = true
 meshopt.workspace = true
 serde.workspace = true

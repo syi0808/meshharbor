@@ -2609,3 +2609,68 @@ fn mcp_export_is_confined_to_the_configured_directory() {
         );
     }
 }
+
+#[tokio::test]
+async fn waiting_requests_follow_jobs_until_shutdown() {
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let core = OperationCore::open(root.path()).unwrap();
+    let scheduler = Arc::new(JobScheduler::default());
+    let app = api_router(
+        AppState {
+            core: core.clone(),
+            scheduler: scheduler.clone(),
+        },
+        "token".into(),
+    );
+    let get = |uri: String| {
+        app.clone().oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .header(header::HOST, "localhost:7432")
+                .header(header::AUTHORIZATION, "Bearer token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let start_job = || {
+        core.store()
+            .create_owned_job("mesh.cleanup", None, &json!({}), true, None)
+            .unwrap()
+            .id
+    };
+    let state = async |response: axum::response::Response| {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["state"].clone()
+    };
+
+    // Without a wait the current record comes back at once.
+    let job = start_job();
+    let response = get(format!("/api/v1/jobs/{job}")).await.unwrap();
+    assert_eq!(state(response).await, "running");
+
+    let started = Instant::now();
+    let (response, ()) = tokio::join!(get(format!("/api/v1/jobs/{job}?wait_seconds=30")), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // An unrelated change must not end the wait.
+        core.store()
+            .update_running_job_stage(&job, "load_mesh")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        core.store()
+            .finish_job(&job, Ok(json!({"asset_id": null})))
+            .unwrap();
+    });
+    assert_eq!(state(response.unwrap()).await, "succeeded");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // Shutdown must not wait for a client that is still following a job.
+    let job = start_job();
+    let (response, ()) = tokio::join!(get(format!("/api/v1/jobs/{job}?wait_seconds=30")), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        scheduler.stop(core.store()).unwrap();
+    });
+    assert_eq!(state(response.unwrap()).await, "running");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}

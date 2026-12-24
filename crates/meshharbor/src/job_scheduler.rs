@@ -171,6 +171,15 @@ impl JobScheduler {
         Ok(())
     }
 
+    /// Marked as changed when the queue is reordered or closed.
+    pub(crate) fn queue_changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.queue.lock().expect("job queue mutex poisoned").closed
+    }
+
     pub(crate) async fn drain(&self) {
         let _local = self.slot.acquire().await.expect("job semaphore open");
         let _edit = self.edit_slot.acquire().await.expect("edit semaphore open");

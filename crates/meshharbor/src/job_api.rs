@@ -1,5 +1,5 @@
 //! Submits, lists, retries and cancels jobs, and runs their workers.
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -14,7 +14,11 @@ use meshharbor_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::task;
+use tokio::{
+    sync::watch,
+    task,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     actions, cloud_catalog,
@@ -191,13 +195,61 @@ pub(crate) async fn api_list_jobs(
     Ok(Json(jobs))
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct JobQuery {
+    /// Answer once the job has finished, or after this many seconds (at most 30).
+    wait_seconds: Option<u64>,
+}
+
 pub(crate) async fn api_get_job(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
+    Query(query): Query<JobQuery>,
 ) -> Result<Json<meshharbor_core::Job>, ApiError> {
-    Ok(Json(
-        blocking(move || read_job_record(&state.core, &job_id)).await?,
-    ))
+    let wait = Duration::from_secs(query.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
+    let deadline = Instant::now() + wait;
+    let mut changes = JobChanges::follow(&state);
+    loop {
+        // Subscribed before reading, so no change can be missed in between.
+        let core = state.core.clone();
+        let id = job_id.clone();
+        let job = blocking(move || read_job_record(&core, &id)).await?;
+        if job.state.is_terminal() || timeout_at(deadline, changes.next()).await != Ok(true) {
+            return Ok(Json(job));
+        }
+    }
+}
+
+/// The longest a job request may wait. Shorter than common HTTP read timeouts.
+pub(crate) const MAX_WAIT_SECONDS: u64 = 30;
+
+struct JobChanges {
+    state: AppState,
+    jobs: watch::Receiver<()>,
+    queue: watch::Receiver<()>,
+}
+
+impl JobChanges {
+    fn follow(state: &AppState) -> Self {
+        Self {
+            jobs: state.core.store().job_changes(),
+            queue: state.scheduler.queue_changes(),
+            state: state.clone(),
+        }
+    }
+
+    /// Waits for a change. Returns false once the server is stopping, because
+    /// open requests would otherwise hold up its shutdown.
+    async fn next(&mut self) -> bool {
+        if self.state.scheduler.is_closed() {
+            return false;
+        }
+        tokio::select! {
+            _ = self.jobs.changed() => {}
+            _ = self.queue.changed() => {}
+        }
+        !self.state.scheduler.is_closed()
+    }
 }
 
 pub(crate) async fn api_job_steps(

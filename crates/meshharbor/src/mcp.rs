@@ -164,7 +164,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "List, inspect, cancel, or retry a recorded job. Confirm downloads with the owner before retrying runtime installations."
+        description = "List, inspect, wait for, cancel, or retry a recorded job. A wait returns the job once it finishes, or after at most 50 seconds while it is still running; call it again to keep waiting. Confirm downloads with the owner before retrying runtime installations."
     )]
     async fn engine_jobs(
         &self,
@@ -172,9 +172,15 @@ impl McpServer {
     ) -> CallToolResult {
         engine_tool_result(
             async {
-                engine_client::Client::configured()?
-                    .jobs(params.0.request)
-                    .await
+                let mut request = params.0.request;
+                if let engine_client::Jobs::Wait {
+                    timeout_seconds, ..
+                } = &mut request
+                {
+                    // Many clients give up on a tool call after a minute.
+                    *timeout_seconds = Some(timeout_seconds.unwrap_or(50).min(50));
+                }
+                engine_client::Client::configured()?.jobs(request).await
             }
             .await,
         )

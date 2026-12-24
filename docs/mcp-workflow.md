@@ -10,7 +10,7 @@ Run `meshharbor serve` (or the background service), then start the stdio adapter
 | `generate_model` | Generate from typed `input` and backend `parameters`; see [generation inputs](rest-api.md#generation-inputs). |
 | `engine_mesh` | `simplify`, `cleanup`, `voxel_remesh`, `unwrap_uv`, `optimize_rendering`, `optimize_textures`, `compress`, `prepare`, `retopology`, `retopology_lato2`, `preflight`. |
 | `engine_generation_queue` | `list` or `swap` adjacent waiting generation jobs. |
-| `engine_jobs` | `list`, `show`, `steps`, `cancel`, `retry` an existing job. Use `recover_cloud` with a job ID to retrieve an existing paid result without resubmitting. |
+| `engine_jobs` | `list`, `show`, `wait`, `steps`, `cancel`, `retry` an existing job. Use `recover_cloud` with a job ID to retrieve an existing paid result without resubmitting. |
 | `engine_runtime` | `health`, `status`, `operations`, `jobs`, `setup_environment`, `install`, `remove_model_files`, `quadriflow`, `install_quadriflow`. |
 | `engine_connections` | `check_account`, `check_model_access`, `login_start`, `login_status`, `login_cancel`, `disconnect` for the `mlx` or `cuda` account scope. |
 | `engine_blender` | `status`, `download_addon`, `send`, `transfer`. |
@@ -20,7 +20,7 @@ For grouped tools, pass `{"request":{"action":"…", ...}}`. For instance:
 - Optimize a stored mesh: `engine_mesh` with `{"request":{"action":"simplify","asset_id":"asset_…","options":{"target_triangles":4000}}}`.
 - Get a stored mesh ready for a website or a game engine in one job: `engine_mesh` with `{"request":{"action":"prepare","asset_id":"asset_…","options":{"preset":"web"}}}`.
 - Generate from a stored image: `generate_model` with `{"input":{"kind":"image","asset_id":"asset_…"},"parameters":{"backend_id":"auto"}}`.
-- Poll either result: `engine_jobs` with `{"request":{"action":"show","job_id":"job_…"}}`. Submit work through the corresponding feature tool, not through Jobs.
+- Wait for either result: `engine_jobs` with `{"request":{"action":"wait","job_id":"job_…"}}`. It returns the finished job, or the running one after at most 50 seconds; call it again to keep waiting. Submit work through the corresponding feature tool, not through Jobs.
 
 For runtime setup, use `engine_runtime` with `setup_environment` and owner confirmation; then use `engine_connections` to start device sign-in. Read the one-time code with `login_status` and ask the owner to complete authorization in their browser. Install through `engine_runtime` with `action: "install"`, a catalog `backend`, `confirmed: true`, and applicable gated-access confirmation. The optional Pixal3D CUDA package uses `package: "multiview"`. For install retries use `confirm_download: true` only with the owner's approval.
 
