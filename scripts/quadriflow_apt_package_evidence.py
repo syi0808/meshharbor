@@ -22,10 +22,12 @@ import sys
 import tempfile
 from typing import Callable
 
+# Evidence collected here must also be accepted by the notice packager.
+from quadriflow_notices import MAX_FILE_BYTES as MAX_NOTICE_BYTES
+from quadriflow_notices import MAX_TOTAL_BYTES as MAX_TOTAL_NOTICE_BYTES
+
 SCHEMA_VERSION = 1
 MAX_PACKAGES = 256
-MAX_NOTICE_BYTES = 2 * 1024 * 1024
-MAX_TOTAL_NOTICE_BYTES = 16 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 LIMITATIONS = [
     "The caller-supplied package list is not verified as a complete dependency closure.",

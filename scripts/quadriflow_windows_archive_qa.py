@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Reconstruct the fixed, non-release Windows archive used for native QA.
+"""Reconstruct the non-release Windows archive used for native QA.
 
-Five local inputs are already published upstream/candidate objects. No downloads,
+The upstream inputs are pinned here. The candidate and the reviewed archive digest
+are arguments, because each candidate build has its own bytes. No downloads,
 execution, signing, upload, product installer, or release operations occur here.
 """
 
@@ -13,6 +14,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import tarfile
 import zipfile
 
@@ -20,24 +22,19 @@ import quadriflow_notices as notices
 import quadriflow_ustar_package as ustar
 
 SOURCE = "810b7a0967c35b0dc85b4464e3835e26a756c967"
-WORKFLOW_COMMIT = "9288f601578f8c9b5735a1b255b661f6ebcd1c50"
 PLATFORM = "windows-x86_64"
-EXPECTED_ARCHIVE_BYTES = 4_239_360
-EXPECTED_ARCHIVE_SHA256 = "9037e53b8bdcc4192638bc5afdd5efa64a7b1c0ae0cc2e3aaa1731418bfee8f6"
 EIGEN_SOURCE = "https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz"
 BOOST_PORT = (
     "https://github.com/microsoft/vcpkg/blob/"
     "177e8175121536d414f405ed8b3099b325a42638/ports/boost-cmake/portfile.cmake"
 )
-INPUT_PINS = {
-    "candidate": (4 * 1024 * 1024, "cab09fe8a31e247f7c176e3a63eff074c07e581a44e50b36762f3bed4a9384d5"),
+MAX_CANDIDATE_BYTES = 4 * 1024 * 1024
+UPSTREAM_PINS = {
     "eigen": (16 * 1024 * 1024, "e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec"),
     "boost": (16 * 1024, "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"),
     "pcg": (16 * 1024, "7757be3b65a08c1ba6314dfe39e9e82902aa763447d09b727f6ff32bb11c8c59"),
     "apache": (32 * 1024, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
 }
-EXE_SHA = "e3742367c7df642bf8d194c55bf63e7eb39c2af74b9627ee1045bd2bb1687aa6"
-BUNDLE_SHA = "9ee17ca527881f6940c40e937a694c85b9556e14a896e5d4da1452d59c31ce16"
 COPYING = ("COPYING.README", "COPYING.APACHE", "COPYING.BSD", "COPYING.MINPACK", "COPYING.MPL2")
 
 
@@ -45,8 +42,25 @@ def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def read_input(name: str, path: Path) -> bytes:
-    cap, expected = INPUT_PINS[name]
+def sha256_argument(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError("expected a lowercase SHA-256")
+    return value
+
+
+def commit_argument(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("expected a full lowercase commit SHA")
+    return value
+
+
+def positive_argument(value: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return int(value)
+
+
+def read_input(name: str, path: Path, cap: int, expected: str) -> bytes:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > cap:
         raise ValueError(f"invalid {name} input file")
     with path.open("rb") as stream:
@@ -71,8 +85,6 @@ def unpack_reviewed_inputs(inputs):
         original["quadriflow.exe"] = member("quadriflow.exe", 4 * 1024 * 1024)
         original["provenance.json"] = member("provenance.json", 64 * 1024)
         original["provenance.sigstore.json"] = member("provenance.sigstore.json", 256 * 1024)
-    if digest(original["quadriflow.exe"]) != EXE_SHA or digest(original["provenance.sigstore.json"]) != BUNDLE_SHA:
-        raise ValueError("candidate executable or bundle did not match the reviewed hash")
 
     with tarfile.open(fileobj=io.BytesIO(inputs["eigen"]), mode="r:gz") as source:
         for name in COPYING:
@@ -91,7 +103,8 @@ def unpack_reviewed_inputs(inputs):
 
 
 def build(args):
-    inputs = {name: read_input(name, getattr(args, name)) for name in INPUT_PINS}
+    pins = {"candidate": (MAX_CANDIDATE_BYTES, args.candidate_sha256), **UPSTREAM_PINS}
+    inputs = {name: read_input(name, getattr(args, name), *pin) for name, pin in pins.items()}
     vendor, original, eigen, pcg = unpack_reviewed_inputs(inputs)
     output = args.output
     if output.exists() or output.is_symlink() or not output.parent.is_dir():
@@ -139,8 +152,12 @@ def build(args):
     (payload / "sbom.spdx.json").write_bytes(notices.canonical(historical_sbom))
     archive = output / "windows-rehearsal.tar"
     report = ustar.build_ustar(payload, archive, PLATFORM)
-    if report["size_bytes"] != EXPECTED_ARCHIVE_BYTES or report["sha256"] != EXPECTED_ARCHIVE_SHA256:
-        raise ValueError("reconstructed local archive bytes do not match the reviewed digest")
+    if report["sha256"] != args.expected_archive_sha256:
+        # A first local rehearsal leaves the archive here for review.
+        raise ValueError(
+            f"reconstructed local archive has SHA-256 {report['sha256']} ({report['size_bytes']} bytes), "
+            "not the reviewed digest"
+        )
 
     tag = "quadriflow-v0.0.0-native-rehearsal-test"
     filename = f"quadriflow-{PLATFORM}.tar"
@@ -152,7 +169,8 @@ def build(args):
                         url=f"https://github.com/syi0808/meshharbor/releases/download/{tag}/{filename}"),
         "workflow": dict(repository="syi0808/meshharbor",
                          path=".github/workflows/quadriflow-candidate-build.yml",
-                         run_id=43721747855, run_attempt=1, commit=WORKFLOW_COMMIT),
+                         run_id=args.workflow_run_id, run_attempt=args.workflow_run_attempt,
+                         commit=args.workflow_commit),
         "payload": dict(executable=files["bin/quadriflow.exe"],
                         third_party_notices=files["THIRD-PARTY-NOTICES.md"],
                         sbom=files["sbom.spdx.json"], provenance=files["provenance.json"],
@@ -169,9 +187,14 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in INPUT_PINS:
+    for name in ("candidate", *UPSTREAM_PINS):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--candidate-sha256", type=sha256_argument, required=True)
+    parser.add_argument("--workflow-commit", type=commit_argument, required=True)
+    parser.add_argument("--workflow-run-id", type=positive_argument, required=True)
+    parser.add_argument("--workflow-run-attempt", type=positive_argument, required=True)
+    parser.add_argument("--expected-archive-sha256", type=sha256_argument, required=True)
     build(parser.parse_args())
 
 

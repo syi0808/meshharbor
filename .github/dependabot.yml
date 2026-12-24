@@ -1,0 +1,44 @@
+version: 2
+
+# One pull request a month for routine updates in each ecosystem. Major versions
+# get their own, so that each can be reviewed or declined separately.
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        update-types: [minor, patch]
+
+  # apps/studio/dist is checked in. Rebuild it with `pnpm build` on these pull
+  # requests, or the Studio client validation workflow fails.
+  - package-ecosystem: npm
+    directory: /apps/studio
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      studio:
+        update-types: [minor, patch]
+
+  # docs/quadriflow-sidecar-packaging.md lists the pinned action versions. Update
+  # it together with these pull requests.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        update-types: [minor, patch]
+    ignore:
+      # Pinned to commits of its version branches. The branch selects the toolchain.
+      - dependency-name: dtolnay/rust-toolchain

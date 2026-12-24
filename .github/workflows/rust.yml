@@ -1,0 +1,83 @@
+name: Rust and scripts
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust formatter and linter
+        run: |
+          rustup toolchain install 1.93.1 --profile minimal --component clippy,rustfmt
+          rustup override set 1.93.1
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run strict Clippy with optional remesher
+        run: cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings
+
+  test:
+    name: Workspace tests on Rust ${{ matrix.rust }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The pinned toolchain, then rust-version from Cargo.toml.
+        rust: ["1.93.1", "1.88.0"]
+    env:
+      RUST_VERSION: ${{ matrix.rust }}
+      # Non-credential sentinels prove managed child processes do not inherit HF tokens.
+      HF_TOKEN: meshharbor-test-sentinel-not-a-credential
+      HUGGING_FACE_HUB_TOKEN: meshharbor-test-sentinel-not-a-credential
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup override set "$RUST_VERSION"
+      - name: Run workspace tests with optional remesher and committed lockfile
+        run: cargo test --workspace --features meshharbor/experimental-retopology-worker --locked
+
+  scripts:
+    name: Runtime, QuadriFlow and packaging helpers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up pinned Python runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12.8"
+      - name: Install Rust and the packages the tests import
+        run: |
+          # The package layout test builds and runs the Rust installer's parser.
+          rustup toolchain install 1.93.1 --profile minimal
+          rustup override set 1.93.1
+          python -m pip install --disable-pip-version-check --only-binary :all: numpy==2.5.5 pillow==13.0.0
+      - name: Run helper tests
+        # mlx-workers.yml runs the two suites that need MLX.
+        run: >-
+          python -B scripts/unittest_strict.py -s scripts
+          --allow-skip "requires MLX on Apple Silicon"
+          --allow-skip "requires the MLX runtime"
