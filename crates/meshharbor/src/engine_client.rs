@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use meshharbor_core::{GenerationInput, GenerationOptions};
 
-use crate::{ApiErrorBody, DEFAULT_LISTEN, MAX_ASSET_BYTES, actions};
+use crate::{ApiErrorBody, DEFAULT_LISTEN, actions};
+use meshharbor_core::MAX_ASSET_BYTES;
 
 pub(crate) const SERVER_ENV: &str = "MESHHARBOR_SERVER";
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -387,7 +388,7 @@ impl Client {
         let mut headers = header::HeaderMap::new();
         match std::env::var("MESHHARBOR_API_TOKEN") {
             Ok(token) if !token.trim().is_empty() => {
-                let mut bearer = header::HeaderValue::from_str(&format!("Bearer {token}"))
+                let mut bearer = header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
                     .map_err(|_| {
                         io::Error::other("MESHHARBOR_API_TOKEN is not a valid bearer token.")
                     })?;

@@ -14,7 +14,30 @@ Check the server with `curl http://127.0.0.1:7432/api/v1/health`. The health end
 
 The built-in Studio connects without a token using a dashboard marker and exact same-origin browser provenance. Tokenless writes need an exact same-origin `Origin`; safe reads may use browser `Sec-Fetch-Site: same-origin` when no `Origin` is supplied. Non-browser bearer clients can omit `Origin`, but a supplied origin must still match the loopback host. Cross-origin requests are rejected even with a bearer token. The HTTP endpoints for entering a raw Hugging Face token, managing cloud API keys, and installing Blender locally remain Studio-only. CLI and MCP have a browser device flow and their own local Blender installer.
 
-Do not expose the server through a public proxy. These browser-origin checks are not authentication against processes running as the same OS user. See the [security policy](../SECURITY.md) for the local trust boundary.
+Do not expose the server through a public proxy. These browser-origin checks are not authentication: any program on the computer, including one run by another OS account, can send the same headers. See the [security policy](../SECURITY.md) for the local trust boundary.
+
+### Require authentication
+
+Turn this on if other people have accounts on the computer:
+
+```sh
+meshharbor serve --require-auth
+```
+
+You can set `MESHHARBOR_REQUIRE_AUTH=true` instead. For the background service, use `meshharbor service install --require-auth`.
+
+- Every call except `/health` then needs the API token, including calls from Studio. Studio asks for the token once and keeps it in that browser. `/health` reports `"auth_required": true`.
+- Unless you set `MESHHARBOR_API_TOKEN`, the server creates a token and keeps it across restarts in `access/api-token` in the data directory. Only your account can read the file. The startup message shows its path, not the token. To replace the token, stop the server, delete the file, and start again. A token you set yourself must have at least 16 characters.
+- Studio-only operations need both the token and a same-origin Studio request.
+- The Blender add-on uses its own key, which MeshHarbor writes into the add-on when you install or download it. An add-on from an earlier version has no key, so install it again. Do not share your copy of the add-on.
+
+This does not identify the server to you. If MeshHarbor is stopped and another account's program listens on its port, that program receives the token or key when you open Studio, start the Blender bridge, or run a command. If that may have happened, delete both files in `access/`, restart the server, and install the add-on again.
+
+For the CLI and MCP, pass the token as before:
+
+```sh
+export MESHHARBOR_API_TOKEN="$(cat "<data directory>/access/api-token")"
+```
 
 ## Endpoints
 
@@ -72,6 +95,8 @@ Use `POST /api/v1/generation` with a tagged input:
   "parameters": { "backend_id": "pixal3d-mlx" }
 }
 ```
+
+To retry safely after a lost response, send an `Idempotency-Key` header of 1–128 visible ASCII characters, such as a UUID. A repeated request with the same key and body returns the original job instead of starting, and paying for, another one. The same key with a different body returns HTTP 409. The server remembers the 256 newest keys until it restarts. After a restart, check `GET /jobs` before you repeat a cloud request.
 
 `GET /api/v1/runtime` exposes each backend's `generation.input_modes`, `parameters`, `view_modes`, and `max_views`. Pick a ready backend and a supported input mode. For TRELLIS Text Large, send `input: { "kind": "text", "prompt": "..." }` and set `parameters.backend_id` to [`trellis-text-mlx`](trellis-text-mlx.md) or [`trellis-text-cuda`](trellis-text-cuda.md). The prompt must be nonblank, at most 4,096 UTF-8 bytes, and contain no NUL characters. With `auto`, image input selects platform Pixal3D and text selects platform TRELLIS Text. An unready external backend or unsupported input mode returns HTTP 422 without creating a job.
 

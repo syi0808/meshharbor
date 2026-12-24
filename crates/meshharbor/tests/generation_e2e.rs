@@ -733,19 +733,25 @@ fn rest_upload_job_poll_and_artifact_download_share_the_generation_core() {
     };
     let hold_generation = runtime.source_root.join("hold-generation");
     fs::write(&hold_generation, []).unwrap();
-    let (status, body) = http_request(
-        address,
-        "POST",
-        "/api/v1/generation",
-        &[
+    let submit_once = |body: &[u8]| {
+        let headers = [
             ("Authorization", authorization.as_str()),
             ("Content-Type", "application/json"),
-        ],
-        &job_json,
-    )
-    .unwrap();
+            ("Idempotency-Key", "double-click"),
+        ];
+        http_request(address, "POST", "/api/v1/generation", &headers, body).unwrap()
+    };
+    let (status, body) = submit_once(&job_json);
     assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
     let submitted: Value = serde_json::from_slice(&body).unwrap();
+    let (status, body) = submit_once(&job_json);
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let repeated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(repeated["id"], submitted["id"]);
+    let mut other_body = job_body.clone();
+    other_body["parameters"]["seed"] = 18.into();
+    let (status, _) = submit_once(&serde_json::to_vec(&other_body).unwrap());
+    assert_eq!(status, 409);
     let job_path = format!("/api/v1/jobs/{}", submitted["id"].as_str().unwrap());
     let read_job = || {
         let (status, body) = http_request(

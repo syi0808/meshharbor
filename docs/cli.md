@@ -4,7 +4,7 @@ The examples use the built `meshharbor` executable on `PATH`. From a source chec
 
 ## Control the running engine
 
-Use `meshharbor engine` against the same server and queue as Studio. Start `meshharbor serve` or the background service and set `MESHHARBOR_API_TOKEN` to the server's bearer token. Override the default `127.0.0.1:7432` with `MESHHARBOR_SERVER` or `engine --server 127.0.0.1:PORT`. The server selects its own data directory; a Studio browser tab is not required.
+Use `meshharbor engine` against the same server and queue as Studio. Start `meshharbor serve` or the background service and set `MESHHARBOR_API_TOKEN` to the server's bearer token. With [`--require-auth`](rest-api.md#require-authentication), the token is in `access/api-token` in the server's data directory. Override the default `127.0.0.1:7432` with `MESHHARBOR_SERVER` or `engine --server 127.0.0.1:PORT`. The server selects its own data directory; a Studio browser tab is not required.
 
 ```sh
 meshharbor engine assets import ./scene.glb
@@ -61,7 +61,9 @@ meshharbor service uninstall # Stop and remove the service; keep assets, jobs an
 
 By default, the service uses the same data directory as the CLI and listens only on `127.0.0.1:7432`. To change either setting, uninstall the old registration first, then run for example `meshharbor --data-dir /path/to/data service install --listen 127.0.0.1:7440`. The service saves the absolute paths of the binary and data directory. If you move the binary, reinstall the service.
 
-The service uses the OS service manager's environment, not the invoking shell's `PATH` or exported variables. Studio does not need an API token. For direct REST automation, see [REST API authentication](rest-api.md#start-the-server); if no token is configured in the service environment, a temporary token appears in the service logs on each start. Do not share those logs.
+The service uses the OS service manager's environment, not the invoking shell's `PATH` or exported variables. Studio does not need an API token by default. For direct REST automation, see [REST API authentication](rest-api.md#start-the-server); if no token is configured in the service environment, a temporary token appears in the service logs on each start. Do not share those logs.
+
+If other people have accounts on the computer, run `meshharbor service install --require-auth`. Studio then asks for the [saved API token](rest-api.md#require-authentication), and the token does not appear in the logs. To add or remove this option later, uninstall the service and install it again.
 
 ## Uninstall MeshHarbor
 
@@ -116,7 +118,7 @@ Use `engine jobs show` to find the result's asset ID and `engine assets export` 
 
 ## Send to Blender
 
-With Blender closed, run `meshharbor install-blender-addon` to edit local Blender preferences for the next launch. This needs neither a running server nor a token. For manual installation use `meshharbor engine blender download-addon ./meshharbor_bridge.py`. If you install for a nondefault port, use the same `MESHHARBOR_SERVER` or `--server` setting for the installer and engine commands.
+With Blender closed, run `meshharbor install-blender-addon` to edit local Blender preferences for the next launch. This needs neither a running server nor a token. For manual installation use `meshharbor engine blender download-addon ./meshharbor_bridge.py`. If you install for a nondefault port, use the same `MESHHARBOR_SERVER` or `--server` setting for the installer and engine commands. If the server uses a nondefault data directory, pass the same `--data-dir` to the installer: the add-on contains a key for that directory, which a server with [`--require-auth`](rest-api.md#require-authentication) checks.
 
 In Blender, choose **N → MeshHarbor → Start Bridge**, then submit the selected version. Send returns immediately with a transfer ID; query it until Blender reports completion.
 

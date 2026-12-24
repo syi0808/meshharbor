@@ -1,5 +1,13 @@
-use super::*;
-use meshharbor_core::RuntimeDoctor;
+use std::{path::PathBuf, sync::Arc};
+
+use axum::http::{Method, StatusCode, header};
+use clap::Parser;
+use serde_json::{Value, json};
+
+use crate::*;
+use meshharbor_core::{
+    CoreError, MODEL_GENERATION_OPERATION, OperationCore, RuntimeDoctor, RuntimeJobKind,
+};
 
 pub(super) fn minimal_png() -> Vec<u8> {
     vec![
@@ -988,111 +996,6 @@ fn validates_base64_padding() {
     assert!(decode_base64("dGV$").is_err());
 }
 
-#[test]
-fn api_token_environment_override_rejects_empty_or_whitespace_values() {
-    for value in ["", " ", "\t\n"] {
-        let error = match resolve_api_token(Ok(value.to_string())) {
-            Ok(_) => panic!("empty token override was accepted"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("must not be empty"));
-    }
-}
-
-#[test]
-fn api_token_fallback_and_configured_value_have_distinct_log_behavior() {
-    let generated = resolve_api_token(Err(std::env::VarError::NotPresent))
-        .unwrap_or_else(|_| panic!("missing override should generate a temporary token"));
-    assert_eq!(generated.source, ApiTokenSource::Generated);
-    assert!(!generated.value.is_empty());
-    assert!(
-        token_startup_log(&generated).contains(&generated.value),
-        "the generated temporary token must be available to a local API client"
-    );
-
-    let configured = resolve_api_token(Ok("custom-secret-token".to_string()))
-        .unwrap_or_else(|_| panic!("non-empty override should be accepted"));
-    assert_eq!(configured.value, "custom-secret-token");
-    assert_eq!(configured.source, ApiTokenSource::Configured);
-    assert_eq!(
-        token_startup_log(&configured),
-        "bearer token supplied via MESHHARBOR_API_TOKEN (value not logged)"
-    );
-    assert!(!token_startup_log(&configured).contains(&configured.value));
-}
-
-#[test]
-fn non_unicode_api_token_override_fails_without_echoing_the_value() {
-    let error = resolve_api_token(Err(std::env::VarError::NotUnicode(
-        std::ffi::OsString::from("secret"),
-    )))
-    .err()
-    .expect("non-Unicode overrides must fail closed");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(!error.to_string().contains("secret"));
-}
-
-#[test]
-fn api_token_comparison_checks_full_value() {
-    assert!(constant_time_equal(b"a token", b"a token"));
-    assert!(!constant_time_equal(b"a token", b"a tokeN"));
-    assert!(!constant_time_equal(b"a", b"aa"));
-}
-
-#[test]
-fn studio_origin_must_match_the_exact_loopback_authority() {
-    assert!(is_same_http_origin(
-        "http://127.0.0.1:7432",
-        "127.0.0.1:7432"
-    ));
-    assert!(is_same_http_origin(
-        "http://localhost:7432",
-        "localhost:7432"
-    ));
-    assert!(!is_same_http_origin(
-        "http://localhost:5173",
-        "localhost:7432"
-    ));
-    assert!(!is_same_http_origin(
-        "https://localhost:7432",
-        "localhost:7432"
-    ));
-    assert!(!is_same_http_origin(
-        "http://localhost:7432.evil.test",
-        "localhost:7432"
-    ));
-}
-
-#[test]
-fn host_authority_accepts_only_loopback_names_and_numeric_ports() {
-    for authority in [
-        "localhost",
-        "localhost:7432",
-        "localhost.:7432",
-        "127.0.0.1",
-        "127.0.0.1:7432",
-        "[::1]:7432",
-    ] {
-        assert!(is_loopback_authority(authority), "expected {authority:?}");
-    }
-    for authority in [
-        "localhost.evil.test:7432",
-        "notlocalhost:7432",
-        "127.0.0.1.evil.test:7432",
-        "localhost:7432.evil.test",
-        "localhost:7432@evil.test",
-        " localhost:7432",
-        "localhost:7432 ",
-        "localhost:bad",
-    ] {
-        assert!(
-            !is_loopback_authority(authority),
-            "unexpectedly accepted {authority:?}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn huggingface_token_connection_requires_same_origin_studio_and_redacts_bad_input() {
     let root = std::env::temp_dir().join(format!("meshharbor-hf-access-{}", uuid::Uuid::new_v4()));
@@ -1921,7 +1824,7 @@ async fn studio_route_is_loopback_only_and_does_not_expose_api_without_a_token()
     }
     assert_eq!(
         studio.headers().get("content-security-policy").unwrap(),
-        "frame-ancestors 'none'"
+        STUDIO_CSP
     );
     assert_eq!(studio.headers().get("x-frame-options").unwrap(), "DENY");
 
@@ -2041,7 +1944,6 @@ async fn unreachable_simplification_limit_fails_the_job_without_creating_an_asse
         1,
         1.0,
     )
-    .await
     .unwrap();
     let mut job = submitted;
     for _ in 0..100 {

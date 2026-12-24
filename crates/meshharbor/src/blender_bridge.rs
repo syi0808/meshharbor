@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{process::Command, task, time::timeout};
 use uuid::Uuid;
 
-use crate::{ApiError, AppState, data_dir_lock::DataDirLock};
+use crate::{ApiError, AppState, access::blender_key, data_dir_lock::DataDirLock};
 
 const ADDON_FILENAME: &str = "meshharbor_bridge.py";
 const ADDON_SOURCE: &str = include_str!("../blender/meshharbor_bridge.py");
@@ -365,12 +365,20 @@ fn finish(bridge: &Bridge, id: Uuid, client: Uuid, error: Option<String>) -> Res
     Ok(())
 }
 
-fn addon_source(listen: SocketAddr) -> String {
-    ADDON_SOURCE.replace("http://127.0.0.1:7432", &format!("http://{listen}"))
+/// Always include the key, so the add-on keeps working if the owner turns on
+/// authentication later.
+fn addon_source(listen: SocketAddr, key: &str) -> String {
+    ADDON_SOURCE
+        .replace("http://127.0.0.1:7432", &format!("http://{listen}"))
+        .replace("ACCESS_KEY = \"\"", &format!("ACCESS_KEY = \"{key}\""))
 }
 
-async fn download_addon(Extension(bridge): Extension<Bridge>) -> impl IntoResponse {
-    (
+async fn download_addon(
+    State(state): State<AppState>,
+    Extension(bridge): Extension<Bridge>,
+) -> Result<impl IntoResponse, ApiError> {
+    let key = installation_io(move || Ok(blender_key(state.core.store().root())?)).await?;
+    Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (
@@ -379,8 +387,8 @@ async fn download_addon(Extension(bridge): Extension<Bridge>) -> impl IntoRespon
             ),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        addon_source(bridge.listen),
-    )
+        addon_source(bridge.listen, &key),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -396,12 +404,18 @@ pub(crate) struct InstallResult {
 }
 
 async fn install_addon(
+    State(state): State<AppState>,
     Extension(bridge): Extension<Bridge>,
 ) -> Result<Json<InstallResult>, ApiError> {
-    Ok(Json(install_local(bridge.listen).await?))
+    Ok(Json(
+        install_local(state.core.store().root(), bridge.listen).await?,
+    ))
 }
 
-pub(crate) async fn install_local(listen: SocketAddr) -> Result<InstallResult, CoreError> {
+pub(crate) async fn install_local(
+    root: &FsPath,
+    listen: SocketAddr,
+) -> Result<InstallResult, CoreError> {
     if FsPath::new("/.dockerenv").exists() || FsPath::new("/run/.containerenv").exists() {
         return Err(CoreError::OperationUnavailable(
             "MeshHarbor is running in a container. Download the add-on and install it on the host from Blender.".into(),
@@ -416,6 +430,7 @@ pub(crate) async fn install_local(listen: SocketAddr) -> Result<InstallResult, C
     ))?;
     let [major, minor, patch] = location.version;
     let addon = location.addons.join(ADDON_FILENAME);
+    let root = root.to_path_buf();
     let (staged, profile_lock) =
         installation_io(move || {
             ensure_blender_closed()?;
@@ -428,7 +443,10 @@ pub(crate) async fn install_local(listen: SocketAddr) -> Result<InstallResult, C
                 })?;
             ensure_blender_closed()?;
             let staged = StagedPreferences::open(&location.config)?;
-            install_source(&location.addons, &addon_source(listen))?;
+            install_source(
+                &location.addons,
+                &addon_source(listen, &blender_key(&root)?),
+            )?;
             Ok((staged, profile_lock))
         })
         .await?;
@@ -709,10 +727,12 @@ fn install_source(directory: &FsPath, source: &str) -> Result<(), CoreError> {
     }
     let temporary = directory.join(format!(".meshharbor-{}.tmp", Uuid::new_v4()));
     let result = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The add-on contains the key for this server.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(source.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -797,16 +817,20 @@ mod tests {
     #[test]
     fn installer_only_replaces_its_own_addon() {
         let root = env::temp_dir().join(format!("meshharbor-addon-{}", Uuid::new_v4()));
-        let source = addon_source("[::1]:8888".parse().unwrap());
+        let source = addon_source("[::1]:8888".parse().unwrap(), "test-key");
+        // An add-on installed by an earlier version contains no key.
+        install_source(&root, ADDON_SOURCE).unwrap();
         install_source(&root, &source).unwrap();
         let destination = root.join(ADDON_FILENAME);
-        assert!(
-            fs::read_to_string(&destination)
-                .unwrap()
-                .contains("http://[::1]:8888")
-        );
-        install_source(&root, &addon_source("127.0.0.1:7432".parse().unwrap())).unwrap();
-        assert_eq!(fs::read_to_string(&destination).unwrap(), ADDON_SOURCE);
+        let installed = fs::read_to_string(&destination).unwrap();
+        assert!(installed.contains("SERVER = \"http://[::1]:8888\"\n"));
+        assert!(installed.contains("ACCESS_KEY = \"test-key\"\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&destination).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         fs::write(&destination, "other add-on").unwrap();
         assert!(matches!(
             install_source(&root, &source),

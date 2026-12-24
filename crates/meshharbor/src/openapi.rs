@@ -101,8 +101,15 @@ fn document() -> Value {
         200,
         json!({"application/json": {"schema": {
             "type": "object",
-            "required": ["status", "service"],
-            "properties": {"status": {"const": "ok"}, "service": {"const": "meshharbor"}}
+            "required": ["status", "service", "auth_required"],
+            "properties": {
+                "status": {"const": "ok"},
+                "service": {"const": "meshharbor"},
+                "auth_required": {
+                    "type": "boolean",
+                    "description": "Whether Studio must send the API token too."
+                }
+            }
         }}}),
     )
     .operation["security"] = json!([]);
@@ -295,12 +302,21 @@ fn document() -> Value {
 
     api.get::<Vec<Job>>("/jobs", "List persisted jobs")
         .query::<JobHistoryQuery>();
-    api.post::<Job>("/generation", "Generate a new 3D model", 202)
+    let generation = api
+        .post::<Job>("/generation", "Generate a new 3D model", 202)
         .body::<actions::GenerateModel>()
-        .operation["requestBody"]["content"]["application/json"]["example"] = json!({
+        .operation;
+    generation["requestBody"]["content"]["application/json"]["example"] = json!({
         "input": {"kind": "image", "asset_id": "asset_example"},
         "parameters": {"backend_id": "auto"}
     });
+    generation["parameters"] = json!([{
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Repeating a request with the same key and body returns the first job instead of starting another. Reusing a key for a different body returns 409.",
+        "schema": {"type": "string", "minLength": 1, "maxLength": 128}
+    }]);
     api.get::<Vec<String>>("/generation/queue", "List IDs in the generation queue");
     api.post::<Vec<String>>(
         "/generation/queue",
@@ -463,7 +479,7 @@ impl ApiDocument {
             "info": {
                 "title": "MeshHarbor REST API",
                 "version": env!("CARGO_PKG_VERSION"),
-                "description": "Single-user loopback API. Use the server's API token for bearer authentication. Studio-only operations use the dashboard marker and browser same-origin checks. The native Blender companion protocol is internal."
+                "description": "Single-user loopback API. Use the server's API token for bearer authentication. Studio-only operations use the dashboard marker and browser same-origin checks. A server started with --require-auth needs the token for every operation except health, including Studio's. The native Blender companion protocol is internal."
             },
             "servers": [{"url": "/"}],
             "security": [{"bearerAuth": []}, {"studioDashboard": []}],

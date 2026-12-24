@@ -258,7 +258,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::{JobScheduler, api_router, tests::minimal_triangle_glb};
+    use crate::{api_router, job_scheduler::JobScheduler, tests::minimal_triangle_glb};
 
     #[tokio::test]
     async fn exports_a_stored_version_without_a_new_job_or_asset() {
