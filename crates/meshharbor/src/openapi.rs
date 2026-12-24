@@ -199,6 +199,12 @@ fn document() -> Value {
         "Get stored file usage and page through Trash",
     )
     .query::<library::TrashQuery>();
+    api.post::<library::EmptiedTrash>(
+        "/library/empty-trash",
+        "Permanently delete the items in Trash, with explicit confirmation",
+        200,
+    )
+    .body::<library::EmptyTrash>();
     api.json::<Asset>(
         "put",
         "/library/{asset_id}",

@@ -348,6 +348,7 @@ fn api_router_with_statuses(
         )
         .route("/api/v1/operations", get(api_operations))
         .route("/api/v1/library", get(library::status))
+        .route("/api/v1/library/empty-trash", post(library::empty_trash))
         .route(
             "/api/v1/library/{asset_id}",
             axum::routing::put(library::organize),

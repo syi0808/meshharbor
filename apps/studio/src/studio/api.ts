@@ -592,6 +592,13 @@ export class MeshHarborApi {
     });
   }
 
+  /** Permanently deletes what is in Trash, unless it changed since `trashCount` was shown. */
+  emptyTrash(trashCount: number): Promise<{ removed_files: number }> {
+    return this.request('/api/v1/library/empty-trash', {
+      method: 'POST', body: JSON.stringify({ confirmed: true, trash_count: trashCount }),
+    });
+  }
+
   derivedAsset(assetId: string, signal?: AbortSignal): Promise<Asset> {
     return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}`, { signal });
   }

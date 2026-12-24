@@ -605,6 +605,18 @@ export function App() {
     if (problem) notify('error', problem);
   }
 
+  async function forgetTrash() {
+    invalidateHistoryRequests();
+    // A result opened from Jobs can be in Trash.
+    if (selectedAsset?.trashed) {
+      selectAssetId(null);
+      setComparisonPair(null);
+      setReportJob(null);
+    }
+    const problem = await library.requestPage(library.filtersRef.current, false);
+    if (problem) notify('error', problem);
+  }
+
   function selectAsset(asset: Asset) {
     invalidateHistoryRequests();
     const pair = assetComparisonPairForSelection(mergeCachedAssets([asset], assets), asset.id, comparisonPair);
@@ -1166,7 +1178,7 @@ export function App() {
                       {library.filters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open model</> : <><PlusIcon aria-hidden="true" /> Import images</>}
                     </Button>
                     <LibraryManager api={api} selected={selectedAsset?.kind === library.filters.kind ? selectedAsset : null}
-                      disabled={busy || isRunning || connection !== 'connected'} onChange={updateLibrary} />
+                      disabled={busy || isRunning || connection !== 'connected'} onChange={updateLibrary} onEmptied={forgetTrash} />
                     <Button variant="ghost" size="icon-sm" aria-label="Refresh assets" title="Refresh assets"
                       onClick={() => void library.refresh()} disabled={connection !== 'connected'}><ArrowsClockwiseIcon aria-hidden="true" /></Button>
                   </div>

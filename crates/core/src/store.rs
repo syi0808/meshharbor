@@ -1747,9 +1747,6 @@ impl<'a> StagedArtifact<'a> {
             )));
         }
 
-        let parent = destination.parent().expect("artifact has parent directory");
-        fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
         let mut staged = Self {
             temporary: None,
             destination,
@@ -1757,28 +1754,51 @@ impl<'a> StagedArtifact<'a> {
             sha256,
         };
         if staged.destination.exists() {
-            verify_existing_content_addressed(&staged.destination, bytes, &staged.sha256)?;
-            return Ok(staged);
+            let verified = staged.verify_existing();
+            // Unless it was just deleted with the rest of Trash.
+            if staged.destination.exists() {
+                verified?;
+                return Ok(staged);
+            }
         }
+        staged.write_temporary()?;
+        Ok(staged)
+    }
 
+    fn verify_existing(&self) -> CoreResult<()> {
+        verify_existing_content_addressed(&self.destination, self.bytes, &self.sha256)
+    }
+
+    fn write_temporary(&mut self) -> CoreResult<()> {
+        let parent = self
+            .destination
+            .parent()
+            .expect("artifact has parent directory");
+        fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        staged.temporary = Some(temporary);
-        file.write_all(bytes)?;
+        self.temporary = Some(temporary);
+        file.write_all(self.bytes)?;
         file.sync_all()?;
-        Ok(staged)
+        Ok(())
     }
 
-    fn publish(self) -> CoreResult<()> {
+    /// Call this in the write transaction that records the file. Emptying Trash
+    /// deletes files in such a transaction, so it cannot do so before the commit.
+    fn publish(mut self) -> CoreResult<()> {
+        if self.temporary.is_none() && !self.destination.exists() {
+            self.write_temporary()?;
+        }
         let Some(temporary) = &self.temporary else {
             return Ok(());
         };
         match fs::hard_link(temporary, &self.destination) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_existing_content_addressed(&self.destination, self.bytes, &self.sha256)
+                self.verify_existing()
             }
             Err(error) => Err(error.into()),
         }

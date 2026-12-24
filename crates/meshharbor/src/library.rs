@@ -10,7 +10,7 @@ use axum::{
 use clap::Subcommand;
 use meshharbor_core::{CoreError, LibraryAction, LibraryStatus, MAX_ASSET_BYTES, Store};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     BoxError, data_dir_lock,
@@ -45,7 +45,8 @@ pub(super) fn run(command: Command, root: &std::path::Path) -> Result<(), BoxErr
     let _lock = if matches!(command, Command::EmptyTrash { confirm: true }) {
         data_dir_lock::DataDirLock::try_acquire_for_recovery(root).map_err(|_| {
             CoreError::Conflict(
-                "Stop the engine and other local commands before emptying Trash.".into(),
+                "Stop the engine and other local commands first, or empty Trash in Studio under Manage library."
+                    .into(),
             )
         })?
     } else {
@@ -67,7 +68,7 @@ pub(super) fn run(command: Command, root: &std::path::Path) -> Result<(), BoxErr
             }
         }
         Command::EmptyTrash { confirm: true } => {
-            println!("Removed {} unshared files.", store.empty_trash_exclusive()?)
+            println!("Removed {} unshared files.", store.empty_trash(None)?)
         }
         Command::Restore { .. } => unreachable!(),
     }
@@ -86,6 +87,36 @@ pub(super) async fn status(
     let status =
         blocking(move || state.core.store().library_status(query.cursor.as_deref())).await?;
     Ok(Json(status))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EmptyTrash {
+    /// True only after the owner agreed to delete these items permanently.
+    confirmed: bool,
+    /// The `trash_count` the owner was shown.
+    trash_count: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct EmptiedTrash {
+    /// Deleted files. Those shared with other assets are kept.
+    removed_files: u64,
+}
+
+pub(super) async fn empty_trash(
+    State(state): State<AppState>,
+    Json(request): Json<EmptyTrash>,
+) -> Result<Json<EmptiedTrash>, ApiError> {
+    if !request.confirmed {
+        return Err(ApiError(CoreError::InvalidInput(
+            "Emptying Trash permanently deletes its items and needs the owner's confirmation."
+                .into(),
+        )));
+    }
+    let removed_files =
+        blocking(move || state.core.store().empty_trash(Some(request.trash_count))).await?;
+    Ok(Json(EmptiedTrash { removed_files }))
 }
 
 pub(super) async fn organize(
@@ -289,6 +320,48 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn emptying_trash_needs_the_owners_confirmation_of_what_is_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let core = meshharbor_core::OperationCore::open(root.path()).unwrap();
+        let asset = core
+            .import_asset("model.glb", &crate::tests::minimal_triangle_glb())
+            .unwrap();
+        core.store()
+            .organize(&asset.id, LibraryAction::Trash)
+            .unwrap();
+        let app = crate::server::api_router(
+            AppState {
+                core: core.clone(),
+                scheduler: std::sync::Arc::default(),
+            },
+            "token".into(),
+        );
+        for (body, expected) in [
+            (json!({"trash_count": 1}), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                json!({"confirmed": false, "trash_count": 1}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"confirmed": true, "trash_count": 2}),
+                StatusCode::CONFLICT,
+            ),
+            (json!({"confirmed": true, "trash_count": 1}), StatusCode::OK),
+        ] {
+            assert!(core.store().get_asset(&asset.id).unwrap().is_some());
+            let request = Request::post("/api/v1/library/empty-trash")
+                .header(header::HOST, "localhost:7432")
+                .header(header::AUTHORIZATION, "Bearer token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{body}");
+        }
+        assert!(core.store().get_asset(&asset.id).unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn artifact_downloads_are_revalidated_by_hash_without_reading_the_file() {
