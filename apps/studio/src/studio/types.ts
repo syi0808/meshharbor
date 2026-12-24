@@ -1,6 +1,8 @@
 export type AssetKind = 'image' | 'mesh';
 export type MeshOperationId = 'mesh.retopology' | 'mesh.retopology_lato2' | 'mesh.cleanup' | 'mesh.voxel_remesh' | 'uv.unwrap' | 'render.optimize' | 'mesh.compress' | 'texture.optimize' | 'mesh.prepare';
 
+export type MeshParameters = Record<string, number | boolean | string>;
+
 export interface Artifact {
   id: string;
   kind: string;

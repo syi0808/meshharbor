@@ -136,7 +136,10 @@ export function useAssetLibrary({ api, connected, shownIds }: {
   }, [api, filtersRef, shownIds]);
 
   return {
+    /** Whether filters hide some of the assets of the shown kind. */
+    filtered: filters.query !== '' || filters.origin !== 'all' || filters.allVersions === true,
     assets, inventoryAssets, filters, filtersRef, searchInput, setSearchInput, searchInputRef, browserRevision, nextCursor, loading,
     publish, merge, receive, add, requestPage, refresh, applyFilters, changeSearch, beginConnecting, settle, loadFirstPage,
   };
 }
+export type AssetLibrary = ReturnType<typeof useAssetLibrary>;
