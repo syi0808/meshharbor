@@ -1,8 +1,12 @@
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{AssetDescriptor, hash::sha256_hex, inspect_asset, job_execution::AssetJob};
@@ -244,6 +249,40 @@ pub struct Store {
     connection: Mutex<Connection>,
     // A bounded second WAL snapshot for scans, never used for writes or job polling.
     scan_reader: Mutex<Connection>,
+    /// Set while a write touches a job record, step or command log.
+    jobs_touched: Arc<AtomicBool>,
+    job_changes: watch::Sender<()>,
+}
+
+/// Exclusive use of the writing connection. Whoever follows the jobs hears about
+/// a change once this is released, so they never read the state before it.
+struct Writer<'a> {
+    connection: Option<MutexGuard<'a, Connection>>,
+    store: &'a Store,
+}
+
+impl Deref for Writer<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Writer<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.connection.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let touched = self.store.jobs_touched.swap(false, Ordering::Relaxed);
+        self.connection = None;
+        if touched {
+            self.store.job_changes.send_replace(());
+        }
+    }
 }
 
 /// Transactions roll back while unwinding, so a panic in one request leaves the
@@ -311,7 +350,7 @@ impl Store {
         Self::from_connection(root, connection)
     }
 
-    fn from_connection(root: PathBuf, connection: Connection) -> CoreResult<Self> {
+    fn from_connection(root: PathBuf, mut connection: Connection) -> CoreResult<Self> {
         let artifact_root = root.join("artifacts");
         let staging_root = root.join("staging");
         let scan_reader = Connection::open_with_flags(
@@ -328,13 +367,35 @@ impl Store {
                 |ctx| Ok(ctx.get_raw(0).as_str()?.to_lowercase()),
             )?;
         }
+        let jobs_touched = Arc::new(AtomicBool::new(false));
+        let touched = jobs_touched.clone();
+        connection.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if matches!(table, "jobs" | "job_steps" | "job_commands") {
+                touched.store(true, Ordering::Relaxed);
+            }
+        }))?;
         Ok(Self {
             root,
             artifact_root,
             staging_root,
             connection: Mutex::new(connection),
             scan_reader: Mutex::new(scan_reader),
+            jobs_touched,
+            job_changes: watch::channel(()).0,
         })
+    }
+
+    fn writer(&self) -> Writer<'_> {
+        Writer {
+            connection: Some(lock(&self.connection)),
+            store: self,
+        }
+    }
+
+    /// Marked as changed after any job, its steps or its command logs change in
+    /// this process. Read the records again to learn what happened.
+    pub fn job_changes(&self) -> watch::Receiver<()> {
+        self.job_changes.subscribe()
     }
 
     pub fn root(&self) -> &Path {
@@ -537,7 +598,7 @@ impl Store {
         let asset_id = format!("asset_{}", Uuid::new_v4().simple());
         let created_at = timestamp()?;
         let metadata_json = serde_json::to_string(&metadata)?;
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let model_id = if descriptor.kind == AssetKind::Mesh {
             let source_model_id = match source_asset_id {
@@ -686,7 +747,7 @@ impl Store {
     }
 
     pub fn cloud_asset(&self, provider: &str, task: &str) -> CoreResult<Option<Asset>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         match cloud_asset_id(&conn, provider, task)? {
             Some(id) => Self::read_asset(&conn, &id),
             None => Ok(None),
@@ -701,7 +762,7 @@ impl Store {
         bytes: &[u8],
     ) -> CoreResult<()> {
         let staged = self.stage(bytes)?;
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if job_state_from_transaction(&tx, job)? != JobState::Running {
             return Err(CoreError::Cancelled);
@@ -732,7 +793,7 @@ impl Store {
         }
         let staged = self.stage(bytes)?;
         let sha256 = staged.sha256.clone();
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created_at = timestamp()?;
         let id = self.insert_artifact(
@@ -787,7 +848,7 @@ impl Store {
     }
 
     pub fn get_asset(&self, id: &str) -> CoreResult<Option<Asset>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         Self::read_asset(&conn, id)
     }
 
@@ -865,7 +926,7 @@ impl Store {
     }
 
     pub fn list_assets(&self, limit: usize) -> CoreResult<Vec<Asset>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let transaction = conn.unchecked_transaction()?;
         let ids = {
             let mut statement =
@@ -1004,7 +1065,7 @@ impl Store {
         before: Option<u64>,
     ) -> CoreResult<ModelVersionPage> {
         let page_size = limit.clamp(1, 100);
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let transaction = conn.unchecked_transaction()?;
         let current_asset_id = transaction
             .query_row(
@@ -1054,7 +1115,7 @@ impl Store {
     }
 
     pub fn restore_model_version(&self, model_id: &str, asset_id: &str) -> CoreResult<Asset> {
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         library::require_active_model(&transaction, model_id)?;
         let written = transaction.execute(
@@ -1124,7 +1185,7 @@ impl Store {
         clause: &'static str,
         params: impl rusqlite::Params,
     ) -> CoreResult<Vec<Job>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT j.id,j.operation,j.state,j.input_asset_id,j.parameters_json,j.progress,
                     j.result_json,j.error_json,j.created_at,j.updated_at,j.started_at,j.stage,a.name
@@ -1159,7 +1220,7 @@ impl Store {
     }
 
     pub fn get_artifact(&self, artifact_id: &str) -> CoreResult<Artifact> {
-        lock(&self.connection)
+        self.writer()
             .query_row(
                 "SELECT id,kind,sha256,byte_size,mime_type FROM artifacts WHERE id=?1",
                 [artifact_id],
@@ -1189,7 +1250,7 @@ impl Store {
     }
 
     pub fn artifact_path(&self, artifact_id: &str) -> CoreResult<PathBuf> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let hash = conn
             .query_row(
                 "SELECT sha256 FROM artifacts WHERE id=?1",
@@ -1296,7 +1357,7 @@ impl Store {
         } else {
             JobState::Queued
         };
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "INSERT INTO jobs (id,operation,state,input_asset_id,parameters_json,progress,created_at,updated_at,started_at,service_owner)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)",
@@ -1324,7 +1385,7 @@ impl Store {
         let now = timestamp()?;
         let result_json = result.as_ref().map(serde_json::to_string).transpose()?;
         let error_json = error.as_ref().map(serde_json::to_string).transpose()?;
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = job_state_from_transaction(&transaction, id)?;
         if !valid_transition(&current, &next_state) {
@@ -1346,7 +1407,7 @@ impl Store {
     }
 
     pub fn update_running_job_stage(&self, id: &str, stage: &str) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "UPDATE jobs SET stage=?2,updated_at=?3 WHERE id=?1 AND state='running' AND stage IS NOT ?2",
             params![id, stage, timestamp()?],
@@ -1364,7 +1425,7 @@ impl Store {
     }
 
     fn record_cloud_task(&self, id: &str, task_id: &str, field: &str) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let updated = conn.execute(
             "UPDATE jobs SET parameters_json=json_set(parameters_json, ?4, ?2),updated_at=?3
              WHERE id=?1 AND operation='model.generate' AND state IN ('running','cancelling')
@@ -1381,7 +1442,7 @@ impl Store {
 
     pub fn finish_job(&self, id: &str, result: CoreResult<Value>) -> CoreResult<()> {
         let now = timestamp()?;
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = job_state_from_transaction(&transaction, id)?;
         if current.is_terminal() {
@@ -1414,7 +1475,7 @@ impl Store {
     }
 
     pub(crate) fn note_job_step(&self, job_id: &str, message: &str) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "UPDATE job_steps SET message=?2 WHERE id=(SELECT id FROM job_steps WHERE job_id=?1 ORDER BY id DESC LIMIT 1)",
             params![job_id, message],
@@ -1428,7 +1489,7 @@ impl Store {
         argv: &[String],
         cwd: Option<&str>,
     ) -> CoreResult<i64> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "INSERT INTO job_commands(step_id,argv_json,cwd,started_at)
              VALUES ((SELECT id FROM job_steps WHERE job_id=?1 ORDER BY id DESC LIMIT 1),?2,?3,?4)",
@@ -1444,7 +1505,7 @@ impl Store {
         tail: &str,
         truncated: bool,
     ) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             if stderr {
                 "UPDATE job_commands SET stderr=?2,truncated=truncated OR ?3 WHERE id=?1"
@@ -1457,7 +1518,7 @@ impl Store {
     }
 
     pub(crate) fn end_job_command(&self, id: i64, outcome: &str) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "UPDATE job_commands SET ended_at=?2,outcome=?3 WHERE id=?1",
             params![id, timestamp()?, outcome],
@@ -1466,7 +1527,7 @@ impl Store {
     }
 
     pub fn job_steps(&self, job_id: &str) -> CoreResult<Vec<JobStep>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         if !conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE id=?1)",
             [job_id],
@@ -1512,7 +1573,7 @@ impl Store {
     }
 
     pub fn job_cancellation_requested(&self, id: &str) -> CoreResult<bool> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         Ok(conn.query_row(
             "SELECT state IN ('cancelling','cancelled') FROM jobs WHERE id=?1",
             [id],
@@ -1525,7 +1586,7 @@ impl Store {
     }
 
     pub fn request_job_cancellation(&self, id: &str, queued_only: bool) -> CoreResult<Job> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END,
                 progress=CASE state WHEN 'queued' THEN 100 ELSE progress END,updated_at=?2
@@ -1564,7 +1625,7 @@ impl Store {
     }
 
     pub fn active_job_owners(&self) -> CoreResult<Vec<String>> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         let mut statement = conn.prepare(
             "SELECT DISTINCT service_owner FROM jobs WHERE service_owner IS NOT NULL
              AND state IN ('queued','running','validating','cancelling')",
@@ -1575,7 +1636,7 @@ impl Store {
     }
 
     pub fn stop_service_jobs(&self, owner: &str) -> CoreResult<()> {
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute(
             "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END,
                 progress=CASE state WHEN 'queued' THEN 100 ELSE progress END,updated_at=?2
@@ -1586,7 +1647,7 @@ impl Store {
     }
 
     fn recover_jobs(&self, scope: Option<Option<&str>>) -> CoreResult<Vec<Job>> {
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let unfinished_jobs = {
             let mut statement = transaction.prepare(

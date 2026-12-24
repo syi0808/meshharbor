@@ -1,4 +1,9 @@
-use std::{io, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use clap::{Subcommand, ValueEnum};
 use reqwest::{Method, Url, header};
@@ -7,9 +12,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use meshharbor_core::{GenerationInput, GenerationOptions, MAX_ASSET_BYTES, MeshOperation};
+use meshharbor_core::{
+    GenerationInput, GenerationOptions, JobState, MAX_ASSET_BYTES, MeshOperation,
+};
 
-use crate::{DEFAULT_LISTEN, actions, mesh_api, server::ApiErrorBody};
+use crate::{DEFAULT_LISTEN, actions, job_api::MAX_WAIT_SECONDS, mesh_api, server::ApiErrorBody};
 
 pub(crate) const SERVER_ENV: &str = "MESHHARBOR_SERVER";
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -208,6 +215,13 @@ pub(crate) enum Jobs {
     },
     /// Read one job.
     Show { job_id: String },
+    /// Wait until a job finishes, then read it.
+    Wait {
+        job_id: String,
+        /// Stop waiting after this many seconds. The job keeps running.
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+    },
     /// Read the persisted timeline and redacted command logs.
     Steps { job_id: String },
     /// Download an existing hosted result without submitting a new paid task.
@@ -358,7 +372,21 @@ pub(crate) enum Command {
     },
 }
 
+fn job_finished(job: &Value) -> bool {
+    serde_json::from_value::<JobState>(job["state"].clone()).is_ok_and(|state| state.is_terminal())
+}
+
 impl Command {
+    /// Whether a script that waits for a job should see the command fail.
+    pub(crate) fn waits_for_success(&self) -> bool {
+        matches!(
+            self,
+            Self::Jobs {
+                action: Jobs::Wait { .. }
+            }
+        )
+    }
+
     pub(crate) async fn run(self, server: SocketAddr) -> Result<Value, crate::BoxError> {
         let client = Client::new(server)?;
         match self {
@@ -781,6 +809,31 @@ impl Client {
             .await
     }
 
+    async fn wait_for_job(
+        &self,
+        job_id: &str,
+        timeout_seconds: Option<u64>,
+    ) -> Result<Value, crate::BoxError> {
+        let started = Instant::now();
+        loop {
+            let left = timeout_seconds.map_or(MAX_WAIT_SECONDS, |timeout| {
+                timeout.saturating_sub(started.elapsed().as_secs())
+            });
+            let wait = left.min(MAX_WAIT_SECONDS);
+            let job = self
+                .json(
+                    Method::GET,
+                    &["jobs", job_id],
+                    &[("wait_seconds", Some(wait.to_string()))],
+                    None,
+                )
+                .await?;
+            if left <= wait && timeout_seconds.is_some() || job_finished(&job) {
+                return Ok(job);
+            }
+        }
+    }
+
     pub(crate) async fn jobs(&self, action: Jobs) -> Result<Value, crate::BoxError> {
         match action {
             Jobs::List {
@@ -801,6 +854,10 @@ impl Client {
                 .await
             }
             Jobs::Show { job_id } => self.get(&["jobs", &job_id]).await,
+            Jobs::Wait {
+                job_id,
+                timeout_seconds,
+            } => self.wait_for_job(&job_id, timeout_seconds).await,
             Jobs::Steps { job_id } => self.get(&["jobs", &job_id, "steps"]).await,
             Jobs::RecoverCloud { job_id } => {
                 self.post(&["jobs", &job_id, "recover-cloud"], None).await

@@ -85,7 +85,7 @@ pub(super) fn require_active_model(tx: &Transaction<'_>, root: &str) -> CoreResu
 
 impl Store {
     pub fn organize(&self, id: &str, action: LibraryAction) -> CoreResult<Asset> {
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let asset = Self::read_asset(&tx, id)?
             .ok_or_else(|| CoreError::NotFound("Library item not found.".into()))?;
@@ -268,7 +268,7 @@ impl Store {
     }
 
     fn purge_with(&self, remove: impl Fn(&Path) -> std::io::Result<()>) -> CoreResult<u64> {
-        let mut conn = lock(&self.connection);
+        let mut conn = self.writer();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TEMP TABLE removed(id TEXT PRIMARY KEY);
@@ -407,7 +407,7 @@ impl Store {
         let db_name = db
             .to_str()
             .ok_or_else(|| CoreError::InvalidInput("Use a UTF-8 destination path.".into()))?;
-        let conn = lock(&self.connection);
+        let conn = self.writer();
         conn.execute("VACUUM INTO ?1", [db_name])?;
         drop(conn);
         let snapshot =

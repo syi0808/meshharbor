@@ -112,11 +112,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             closed?;
         }
         Command::Engine { server, command } => {
+            let waits_for_success = command.waits_for_success();
             let result = command
                 .run(server)
                 .await
                 .map_err(|error| -> Box<dyn std::error::Error> { error })?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+            if waits_for_success && result["state"] != "succeeded" {
+                return Err(format!(
+                    "The job did not succeed. Its state is {}.",
+                    result["state"].as_str().unwrap_or("unknown")
+                )
+                .into());
+            }
         }
         Command::InstallBlenderAddon { server } => {
             let result = blender_bridge::install_local(&root, server).await?;

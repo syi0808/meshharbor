@@ -117,7 +117,7 @@ meshharbor engine mesh retopology "$ASSET_ID" --target-quads 1000
 meshharbor engine mesh retopology-lato2 "$ASSET_ID" --backend-id lato2-mlx --target-triangles 4000 --seed 42
 ```
 
-Use `engine jobs show` to find the result's asset ID and `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
+`meshharbor engine jobs wait "$JOB_ID"` returns when the job has finished and fails if it did not succeed; add `--timeout-seconds 600` to stop waiting earlier without stopping the job. Its output, like that of `engine jobs show`, has the result's asset ID. Use it with `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
 
 ## Send to Blender
 
