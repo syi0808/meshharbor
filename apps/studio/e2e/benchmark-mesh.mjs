@@ -84,7 +84,7 @@ async function frame(browser, file) {
       await page.goto(origin);
       const [chooser] = await Promise.all([
         page.waitForEvent('filechooser'),
-        page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+        page.getByRole('button', { name: 'Open model', exact: true }).click(),
       ]);
       await chooser.setFiles(file);
       await page.getByRole('radio', { name: 'Material view' }).waitFor();

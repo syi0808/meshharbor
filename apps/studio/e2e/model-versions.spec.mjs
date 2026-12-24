@@ -34,7 +34,7 @@ test('version history load errors use a toast and leave a retry action', async (
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: 'panels.glb', mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb() });
 
@@ -57,7 +57,7 @@ test('edits stay on one inventory card and restored versions survive reload', as
   const card = inventory.getByRole('button', { name: /^panels\.glb/ });
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    inventory.getByRole('button', { name: 'Open GLB' }).click(),
+    inventory.getByRole('button', { name: 'Open model' }).click(),
   ]);
   const sourceBytes = disconnectedPartsGlb();
   const upload = page.waitForResponse('**/api/v1/assets?filename=panels.glb');
@@ -151,7 +151,7 @@ test('Studio can still highlight and isolate parts on a legacy split asset', asy
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb({ separated: true }) });
   const selected = page.getByRole('region', { name: 'Selected asset' });
@@ -211,7 +211,7 @@ test('library labels and Trash survive a refresh without renaming the stored fil
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: 'original.glb', mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb() });
   const inventory = page.getByRole('complementary', { name: 'Inventory' });
@@ -263,7 +263,7 @@ test('animated GLBs stay exportable but cannot start static mesh edits', async (
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   const buffer = disconnectedPartsGlb({ animated: true });
   await chooser.setFiles({ name: 'moving.glb', mimeType: 'model/gltf-binary', buffer });
@@ -281,7 +281,7 @@ test('animated GLBs stay exportable but cannot start static mesh edits', async (
 async function openPanels(page, name) {
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: disconnectedPartsGlb() });
   await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle(name)).toBeVisible();

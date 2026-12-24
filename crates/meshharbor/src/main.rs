@@ -20,6 +20,7 @@ mod library;
 mod mcp;
 mod mesh_api;
 mod model_format;
+mod model_import;
 mod openapi;
 mod output_files;
 #[cfg(feature = "bundled-quadriflow")]

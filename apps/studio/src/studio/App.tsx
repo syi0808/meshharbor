@@ -680,7 +680,7 @@ export function App() {
     try {
       let firstUpload: File | undefined;
       const result = await importAssetBatch(files, async (file, kind) => {
-        const asset = await (kind === 'image' ? api.importImage(file) : api.importGlb(file));
+        const asset = await (kind === 'image' ? api.importImage(file) : api.importModel(file));
         firstUpload ??= file;
         return asset;
       }, setImportProgress);
@@ -704,7 +704,7 @@ export function App() {
           invalidateHistoryRequests();
           setComparisonPair(null);
           selectAssetId(result.assets[0].id);
-          if (firstUpload) loadPreview.rememberImport(result.assets[0], firstUpload);
+          if (firstUpload && /\.glb$/i.test(firstUpload.name)) loadPreview.rememberImport(result.assets[0], firstUpload);
           setReportJob(null);
         }
 
@@ -1140,7 +1140,7 @@ export function App() {
 
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-connection={connection}>
           <h1 className="sr-only">MeshHarbor Studio</h1>
-          <input ref={fileInputRef} className="sr-only" aria-label="Choose GLB files" tabIndex={-1} type="file" multiple accept=".glb,model/gltf-binary" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
+          <input ref={fileInputRef} className="sr-only" aria-label="Choose 3D model files" tabIndex={-1} type="file" multiple accept=".glb,.fbx,.obj,.stl,.zip,model/gltf-binary" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
           <input ref={inventoryInputRef} className="sr-only" aria-label="Choose image files" tabIndex={-1} type="file" multiple accept=".png,.jpg,.jpeg,image/png,image/jpeg" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
             <WorkbenchLayout state={settingsSection && sidebar.narrow ? { ...sidebar, open: false } : sidebar} inspector={toolInspector} tools={toolRail}
               content={sidebar.panel === 'jobs' ?
@@ -1163,7 +1163,7 @@ export function App() {
                   <div className="flex min-w-0 items-center gap-2">
                     <Button variant="outline" size="sm" className="min-w-0 flex-1 justify-center" disabled={busy || connection !== 'connected'}
                       onClick={() => (library.filters.kind === 'mesh' ? fileInputRef : inventoryInputRef).current?.click()}>
-                      {library.filters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open GLB</> : <><PlusIcon aria-hidden="true" /> Import images</>}
+                      {library.filters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open model</> : <><PlusIcon aria-hidden="true" /> Import images</>}
                     </Button>
                     <LibraryManager api={api} selected={selectedAsset?.kind === library.filters.kind ? selectedAsset : null}
                       disabled={busy || isRunning || connection !== 'connected'} onChange={updateLibrary} />
@@ -1235,7 +1235,7 @@ export function App() {
                     }}><CubeIcon data-icon="inline-start" aria-hidden="true" /> Browse inventory</Button>
                     <Button variant="outline" onClick={() => setInspector('generation')}><ImageSquareIcon data-icon="inline-start" aria-hidden="true" /> Create from image</Button>
                   </div>
-                  <p className="text-xs text-muted-foreground">Drop a GLB, PNG or JPEG here</p>
+                  <p className="text-xs text-muted-foreground">Drop a GLB, FBX, OBJ, STL, PNG or JPEG here</p>
                 </div>
                 <MeshStudy />
                 </div>
@@ -1317,7 +1317,7 @@ export function App() {
         <Empty className="w-fit border bg-card">
           <EmptyHeader>
             <EmptyMedia variant="icon"><ArrowDownIcon className="text-primary" aria-hidden="true" /></EmptyMedia>
-            <EmptyTitle>Drop a GLB or source image here</EmptyTitle>
+            <EmptyTitle>Drop a 3D model or source image here</EmptyTitle>
             <EmptyDescription>Import starts locally on your computer</EmptyDescription>
           </EmptyHeader>
         </Empty>

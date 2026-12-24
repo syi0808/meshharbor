@@ -208,13 +208,17 @@ fn document() -> Value {
     .body::<meshharbor_core::LibraryAction>();
     api.get::<AssetPage>("/assets", "Page through imported assets and mesh versions")
         .query::<library::AssetPageQuery>();
-    api.post::<Asset>("/assets", "Import raw PNG, JPEG, or GLB bytes", 200)
+    api.post::<Asset>("/assets", "Import raw PNG, JPEG, or GLB bytes, or convert FBX, OBJ, STL, or a zipped OBJ to GLB with Blender", 200)
         .query::<library::UploadQuery>()
         .request_content(binary_content(&[
             "application/octet-stream",
             "image/png",
             "image/jpeg",
             "model/gltf-binary",
+            "application/vnd.autodesk.fbx",
+            "model/obj",
+            "model/stl",
+            "application/zip",
         ]));
     api.get::<AssetPage>(
         "/models",

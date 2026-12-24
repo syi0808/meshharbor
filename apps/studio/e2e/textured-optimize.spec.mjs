@@ -87,7 +87,7 @@ test('Studio renders the compressed result and reopens the exported GLB', async 
   async function openGlb(name, buffer) {
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser'),
-      page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+      page.getByRole('button', { name: 'Open model', exact: true }).click(),
     ]);
     await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer });
     await expect(selected.getByTitle(name, { exact: true })).toBeVisible();
@@ -130,7 +130,7 @@ async function importGlb(page, studioOrigin, name, buffer) {
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer });
   await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle(name, { exact: true })).toBeVisible();
@@ -198,7 +198,7 @@ test('Studio rebakes a supported GLB UV atlas and exports both PBR maps', async 
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: sourceName, mimeType: 'model/gltf-binary', buffer: source });
   const selected = page.getByRole('region', { name: 'Selected asset' });
@@ -247,7 +247,7 @@ test('Studio optimizes a textured GLB without changing its materials or textures
     await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser'),
-      page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+      page.getByRole('button', { name: 'Open model', exact: true }).click(),
     ]);
     await chooser.setFiles({ name: sourceName, mimeType: 'model/gltf-binary', buffer: source });
     await expect(selected.getByTitle(sourceName, { exact: true })).toBeVisible();
@@ -340,7 +340,7 @@ test('Studio cleanup reduces a textured GLB without a triangle limit', async ({ 
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: sourceName, mimeType: 'model/gltf-binary', buffer: source });
   const selected = page.getByRole('region', { name: 'Selected asset' });

@@ -17,7 +17,7 @@ async function openModel(page, studioOrigin) {
   await expect(page.locator('main[data-connection]')).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: 'panel.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() });
   await expect(page.getByRole('group', { name: 'Viewport controls' })).toBeVisible();

@@ -45,7 +45,7 @@ Paths in the tables are relative to `/api/v1`. Submit new work through its featu
 
 | Feature | Endpoints |
 | --- | --- |
-| Library | `POST /assets?filename=scene.glb` uploads raw file bytes. `GET /assets` pages saved images and individual GLB versions using optional `limit`, `cursor`, `q`, `kind`, and `derived` filters. `GET /assets/{asset_id}` reads a saved version. `GET /artifacts/{artifact_id}` downloads exact bytes. Its `ETag` is the file's SHA-256; send it back in `If-None-Match` to get `304 Not Modified` instead of the same bytes again. |
+| Library | `POST /assets?filename=scene.glb` uploads raw file bytes; [other model formats](#importing-other-model-formats) are converted to GLB. `GET /assets` pages saved images and individual GLB versions using optional `limit`, `cursor`, `q`, `kind`, and `derived` filters. `GET /assets/{asset_id}` reads a saved version. `GET /artifacts/{artifact_id}` downloads exact bytes. Its `ETag` is the file's SHA-256; send it back in `If-None-Match` to get `304 Not Modified` instead of the same bytes again. |
 | 3D models | `GET /models` pages one current asset per model using optional `limit`, `cursor`, `q`, and `generated` filters. `GET /models/{model_id}/versions` lists versions and the current ID. `PUT /models/{model_id}/current` selects a saved version with `{"asset_id":"..."}`. |
 | Organization | `GET /library` reports unique artifact bytes, reclaimable Trash bytes and up to 50 trashed items (pass `cursor` for more). `PUT /library/{asset_id}` accepts `{"action":"rename","name":"Desk"}`, `{"action":"trash"}` or `{"action":"restore"}`; returns the updated asset. A rename changes only the model label. Trash hides the whole model including branches, or one reference image, without invalidating direct IDs. A trashed image may include `required_by`, the name of a retained model using it as an input view. Permanent removal and verified snapshots use the [local CLI](cli.md#library-maintenance). |
 | Format export | `POST /assets/{asset_id}/exports` returns a file for an existing model version without changing it. |
@@ -57,6 +57,10 @@ Paths in the tables are relative to `/api/v1`. Submit new work through its featu
 `GET /library` also reports `pending_deletions`, the number of unreferenced file cleanup records from a prior purge. Retry cleanup using the offline CLI.
 
 Asset and model pages return `{items,next_cursor}` newest-first. Model filters and cursors are based on the original model record. Version pages accept `limit` and `before` (a version number).
+
+### Importing other model formats
+
+`POST /assets` stores PNG, JPEG, and GLB files unchanged. It converts a file whose name ends in `.fbx` (binary), `.obj`, `.stl`, or `.zip` to GLB with Blender 4.2 or later on the engine's machine, and answers when the model is saved, which can take up to two minutes. A ZIP must hold one OBJ, with its MTL and textures at the paths they are referenced by; a bare OBJ has no textures. Textures outside the upload are never read: only images embedded in an FBX or packed in the ZIP are kept. STL files have no units and are read as millimeters. The saved asset is named after the upload with a `.glb` extension, and its `metadata.imported_from` holds the original `format`, `filename`, and `byte_size`. The original file is not stored. A file Blender cannot read returns `400`, a missing Blender `422`, and a second conversion at the same time `409`.
 
 ### Export a saved model in another format
 

@@ -60,7 +60,7 @@ test('Studio signs in with a checked token, uses it everywhere and can forget it
   await page.keyboard.press('Enter');
   await expect(connection(page)).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
-    page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: 'panel.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() });
   await expect(page.getByRole('group', { name: 'Viewport controls' })).toBeVisible();

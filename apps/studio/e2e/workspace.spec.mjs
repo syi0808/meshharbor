@@ -34,7 +34,7 @@ test('Jobs and Inventory share one resizable right-hand dock', async ({ page, st
   expect(Math.round(right.x + right.width)).toBe(1280);
   await page.getByRole('banner').getByRole('button', { name: 'Inventory', exact: true }).click();
   await expect(activity).toHaveCount(0);
-  await expect(library.getByRole('button', { name: 'Open GLB' })).toBeVisible();
+  await expect(library.getByRole('button', { name: 'Open model' })).toBeVisible();
   const panelWidth = () => library.evaluate(element => Math.round(element.getBoundingClientRect().width));
   const initialWidth = await panelWidth();
   const handle = page.getByRole('separator', { name: 'Resize library panel' });
@@ -408,7 +408,7 @@ test('long model names do not overflow gallery cards at narrow panel and mobile 
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: texturedGlb() });
 
@@ -452,8 +452,8 @@ test('workbench and settings controls keep the official Mira dimensions', async 
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   await expect(page.getByRole('banner').getByText('meshharbor', { exact: true })).toBeVisible();
   await expect(page.getByRole('banner')).not.toContainText(/Studio|Local engine ready/);
-  await expect(page.getByRole('banner').getByRole('button', { name: 'Open GLB' })).toHaveCount(0);
-  await expect(page.getByRole('complementary', { name: 'Inventory' }).getByRole('button', { name: 'Open GLB' })).toHaveCSS('height', '24px');
+  await expect(page.getByRole('banner').getByRole('button', { name: 'Open model' })).toHaveCount(0);
+  await expect(page.getByRole('complementary', { name: 'Inventory' }).getByRole('button', { name: 'Open model' })).toHaveCSS('height', '24px');
   const settings = page.getByRole('button', { name: 'Settings', exact: true });
   await expect(settings).toHaveCSS('height', '24px');
   await expect(settings).toHaveCSS('column-gap', '4px');

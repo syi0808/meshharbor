@@ -8,7 +8,7 @@ test('Studio downloads the Blender add-on and sends the selected compressed vers
   const source = texturedGlb();
   await page.goto(studioOrigin);
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
-  await page.getByLabel('Choose GLB files').setInputFiles({
+  await page.getByLabel('Choose 3D model files').setInputFiles({
     name: 'panels.glb', mimeType: 'model/gltf-binary', buffer: source,
   });
   const preview = page.getByRole('region', { name: 'Selected asset' });

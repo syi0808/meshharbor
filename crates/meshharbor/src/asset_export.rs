@@ -12,7 +12,11 @@ use meshharbor_core::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::{sync::Semaphore, task, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task,
+    time::timeout,
+};
 
 use crate::{
     blender_bridge::{blender_command, find_blender},
@@ -55,16 +59,14 @@ pub(crate) async fn export(
     let (mime, bytes) = match source {
         ExportSource::Stored { mime, bytes } => (mime, bytes),
         ExportSource::Convert { input, bytes } => {
-            let permit = LOCAL_CONVERSION.try_acquire().map_err(|_| {
-                CoreError::Conflict(
-                    "Another model export is in progress. Try again when it finishes.".into(),
-                )
-            })?;
+            let permit = reserve_conversion()?;
+            let convert =
+                |to, bytes| convert_with_blender(input.extension(), to, bytes, export_failed);
             let bytes = if format == ModelFormat::Gltf {
                 let glb = if input == ModelFormat::Glb {
                     bytes
                 } else {
-                    convert_with_blender(input, ModelFormat::Glb, bytes).await?
+                    convert(ModelFormat::Glb, bytes).await?
                 };
                 task::spawn_blocking(move || {
                     let _permit = permit;
@@ -74,7 +76,7 @@ pub(crate) async fn export(
                 .map_err(|_| export_failed())??
             } else {
                 let _permit = permit;
-                convert_with_blender(input, format, bytes).await?
+                convert(format, bytes).await?
             };
             (format.delivered_mime(&bytes), bytes)
         }
@@ -135,26 +137,36 @@ fn export_source(store: &Store, asset: &Asset, format: ModelFormat) -> CoreResul
     })
 }
 
-async fn convert_with_blender(
-    input: ModelFormat,
+/// Conversions hold whole models in memory, so only one runs at a time.
+pub(crate) fn reserve_conversion() -> CoreResult<SemaphorePermit<'static>> {
+    LOCAL_CONVERSION.try_acquire().map_err(|_| {
+        CoreError::Conflict(
+            "Another model conversion is in progress. Try again when it finishes.".into(),
+        )
+    })
+}
+
+/// Converts in a background Blender process, with a conversion reserved. `input` is
+/// the file's extension, and `unreadable` the error if Blender cannot load or save it.
+pub(crate) async fn convert_with_blender(
+    input: &'static str,
     output: ModelFormat,
     bytes: Vec<u8>,
+    unreadable: fn() -> CoreError,
 ) -> CoreResult<Vec<u8>> {
     let (executable, _) = find_blender().await.ok_or_else(|| CoreError::OperationUnavailable(
         "This conversion needs Blender 4.2 or later on the computer running MeshHarbor. No Blender add-on is required.".into(),
     ))?;
     let (directory, source, target, script) = task::spawn_blocking(move || {
         let directory = tempfile::Builder::new()
-            .prefix("meshharbor-export-")
+            .prefix("meshharbor-convert-")
             .tempdir()?;
-        let source = directory
-            .path()
-            .join(format!("source.{}", input.extension()));
+        let source = directory.path().join(format!("source.{input}"));
         let results = directory.path().join("export");
         fs::create_dir(&results)?;
         let target = results.join(format!("model.{}", output.extension()));
         let script = directory.path().join("export_asset.py");
-        let bytes = if input == ModelFormat::Glb {
+        let bytes = if input == ModelFormat::Glb.extension() {
             prepare_blender_glb(bytes)?
         } else {
             bytes
@@ -185,7 +197,7 @@ async fn convert_with_blender(
         })?
         .map_err(|_| export_failed())?;
     if !status.success() {
-        return Err(export_failed());
+        return Err(unreadable());
     }
     let target = if output == ModelFormat::Obj {
         target.with_extension("zip")
@@ -196,11 +208,11 @@ async fn convert_with_blender(
         read_bounded_asset(&target, MAX_ASSET_BYTES)
             .await
             .map_err(|error| match error {
-                CoreError::Io(_) => export_failed(),
+                CoreError::Io(_) => unreadable(),
                 other => other,
             })?;
     if bytes.is_empty() {
-        return Err(export_failed());
+        return Err(unreadable());
     }
     Ok(bytes)
 }

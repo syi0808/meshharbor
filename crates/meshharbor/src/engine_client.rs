@@ -447,7 +447,8 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(60))
+            // Conversions in Blender may take two minutes before the engine answers.
+            .read_timeout(Duration::from_secs(150))
             .default_headers(headers)
             .build()
             .map_err(|_| io::Error::other("Could not initialize the MeshHarbor engine client."))?;

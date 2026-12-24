@@ -438,11 +438,12 @@ export class MeshHarborApi {
     return this.request(`/api/v1/jobs?${params}`, { signal: AbortSignal.timeout(15_000) });
   }
 
-  importGlb(file: File): Promise<Asset> {
+  /** The engine converts formats other than GLB, going by the file's extension. */
+  importModel(file: File): Promise<Asset> {
     const filename = encodeURIComponent(file.name);
     return this.request(`/api/v1/assets?filename=${filename}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'model/gltf-binary' },
+      headers: { 'Content-Type': /\.glb$/i.test(file.name) ? 'model/gltf-binary' : 'application/octet-stream' },
       body: file,
     });
   }

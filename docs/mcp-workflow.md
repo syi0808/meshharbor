@@ -4,7 +4,7 @@ Run `meshharbor serve` (or the background service), then start the stdio adapter
 
 | Tool | Capability |
 | --- | --- |
-| `import_engine_asset` | Upload PNG, JPEG, or GLB bytes as `filename` and `bytes_base64`. Use CLI `engine assets import` for large local files. |
+| `import_engine_asset` | Upload PNG, JPEG, or GLB bytes as `filename` and `bytes_base64`. FBX, OBJ, STL, and zipped OBJ files are converted to GLB with Blender 4.2 or later. Use CLI `engine assets import` for large local files. |
 | `engine_assets` | `page`, `show`, `export` exact artifact bytes. |
 | `engine_models` | `list`, `versions`, `restore` the selected model version. |
 | `generate_model` | Generate from typed `input` and backend `parameters`; see [generation inputs](rest-api.md#generation-inputs). |
