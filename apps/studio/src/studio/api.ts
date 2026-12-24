@@ -1,4 +1,4 @@
-import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
+import type { ApiErrorBody, Artifact, Asset, AssetKind, AssetPage, CloudModel, GenerationInput, GenerationParameters, HuggingFaceAccess, HuggingFaceBrowserLogin, HuggingFaceConnectionStatus, Job, JobStep, LibraryAction, LibraryStatus, MeshOperationId, MeshParameters, ModelFormat, ModelVersionPage, Operation, RetopologyPreflight, RuntimeBackendId, RuntimeInfo } from './types';
 import { forgetApiToken, loadApiToken, saveApiToken } from './api-token.ts';
 import { SubmissionKeys } from './submission-keys.ts';
 
@@ -509,7 +509,7 @@ export class MeshHarborApi {
   createMeshOperationJob(
     assetId: string,
     operation: MeshOperationId,
-    parameters: Record<string, number | boolean | string> = {},
+    parameters: MeshParameters = {},
   ): Promise<Job> {
     return this.request(`/api/v1/assets/${encodeURIComponent(assetId)}/${meshFeatures[operation]}`, {
       method: 'POST',

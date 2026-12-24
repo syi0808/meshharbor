@@ -13,10 +13,8 @@ import { HelpTip } from './HelpTip';
 import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, type meshCapabilities, meshOperationOptions, MIN_VOXEL_RESOLUTION, toolAcceptsMesh } from './mesh-tools';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
 import type { SettingsSection } from './SettingsPage';
-import type { Asset, MeshOperationId, Operation, RuntimeInfo } from './types';
+import type { Asset, MeshOperationId, MeshParameters, Operation, RuntimeInfo } from './types';
 import type { MeshToolForm } from './useMeshToolForm';
-
-type MeshParameters = Record<string, number | boolean | string>;
 
 export function MeshToolInspector({
   tool: toolId, form, asset, mesh, runtime, operations, connected, busy, runningOperation, canSimplify, installingBackend,
