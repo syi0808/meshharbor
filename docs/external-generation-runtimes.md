@@ -4,6 +4,10 @@ These experimental backends can be installed in **Settings → Models** after sh
 
 Existing manually provisioned backends still work and are not changed by the installer. Managed installations use `<data-dir>/runtimes/<backend>-managed`; **Delete model files** removes only the managed weights and model-transfer cache.
 
+The Python packages of each backend, including indirect ones, are installed at fixed versions from the [resolved lists](../crates/core/src/external_requirements). The `.in` files name the direct requirements, and each `.txt` file starts with the command that resolves it again. The lists pin versions, not file hashes. CUDA builds of PyTorch and of the packages built for it come from their own indexes at the versions set in the installer.
+
+If an install is cancelled or fails while it changes packages, the backend shows that its installation is incomplete until you install it again. Downloaded weights and the verified source are reused. Setup and downloads use the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and certificate variables such as `SSL_CERT_FILE` that the engine was started with. Generation workers run offline and do not receive them.
+
 This page covers image-conditioned TRELLIS.2 and TripoSG. For the original TRELLIS text checkpoint, use the separate [Apple MLX](trellis-text-mlx.md) or [NVIDIA CUDA](trellis-text-cuda.md) guide.
 
 ## Choose a backend

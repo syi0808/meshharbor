@@ -27,6 +27,8 @@ meshharbor engine runtime status
 
 The catalog install checks access to the pinned gated DINOv3 checkpoint file with a HEAD request before transferring any weights. It delegates the pinned DINOv3 and Pixal3D transfers to `hf download` using the dedicated Hugging Face cache under `<data-dir>/runtimes/pixal3d-mlx/home`, including cached files from earlier runs. MeshHarbor verifies the Pixal3D hashes and separately fetches and verifies NAF under `<data-dir>/runtimes/pixal3d-mlx/weights`. The isolated token is used for Hugging Face access checks and downloads; MeshHarbor does not expose it to generation jobs. The downloader deliberately skips MoGe because the supported generation profile uses a fixed camera and passes `--no-moge`. After download, MeshHarbor creates a separate CPU-only converter environment with pinned PyTorch, safetensors, NumPy, and packaging versions, converts and verifies NAF, and leaves the MLX inference environment unchanged. If conversion fails after the files arrive, retry the install; it reuses compatible, verified downloads.
 
+When a MeshHarbor update changes the bundled `pyproject.toml` or `uv.lock`, or a setup was interrupted, the backend is not ready until you choose **Install model** again. That updates the Python packages and keeps the downloaded weights. Other changes to the bundled source are applied before the next generation. This check does not apply to a checkout or interpreter that you set with `MESHHARBOR_PIXAL3D_MLX_ROOT` or `MESHHARBOR_PIXAL3D_MLX_PYTHON`.
+
 ## Generate
 
 Import a PNG/JPEG using Studio or `meshharbor engine assets import`, then run:

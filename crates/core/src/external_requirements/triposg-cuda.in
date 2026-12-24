@@ -1,0 +1,22 @@
+# torch and the packages built for it are resolved here so that the rest fits them,
+# but they are installed from their own indexes. See external_installer.rs.
+diffusers==0.32.2
+transformers==4.48.3
+einops
+huggingface-hub<1
+safetensors
+opencv-python-headless<4.12
+trimesh
+omegaconf
+scikit-image
+numpy<2
+peft==0.14.0
+jaxtyping
+typeguard
+pillow
+fast-simplification
+setuptools
+wheel
+ninja
+torch==2.6.0
+torchvision==0.21.0
