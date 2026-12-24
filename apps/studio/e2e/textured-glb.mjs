@@ -12,7 +12,7 @@ function encodePng(upper, lower, size) {
   return PNG.sync.write(png);
 }
 
-function panel(startX, slope, material, addAccessor) {
+function panel(startX, slope, material, curved, addAccessor) {
   const positions = [];
   const normals = [];
   const uv = [];
@@ -24,7 +24,9 @@ function panel(startX, slope, material, addAccessor) {
       const horizontal = column / segments;
       const vertical = row / segments;
       const positionX = startX + horizontal;
-      positions.push(positionX, -0.75 + 1.5 * vertical, slope * positionX);
+      // The curve is too shallow to change the bounds much, but it gives detail levels something to drop.
+      const depth = curved ? 0.1 * Math.sin(Math.PI * vertical) * Math.sin(Math.PI * horizontal) : 0;
+      positions.push(positionX, -0.75 + 1.5 * vertical, slope * positionX + depth);
       normals.push(-slope / normalLength, 0, 1 / normalLength);
       uv.push(horizontal, vertical);
       if (column < segments && row < segments) {
@@ -38,7 +40,7 @@ function panel(startX, slope, material, addAccessor) {
     attributes: {
       POSITION: addAccessor(positions, 'VEC3', {
         min: [startX, -0.75, 0],
-        max: [startX + 1, 0.75, Math.abs(slope)],
+        max: [startX + 1, 0.75, Math.abs(slope) + (curved ? 0.1 : 0)],
       }),
       NORMAL: addAccessor(normals, 'VEC3'),
       TEXCOORD_0: addAccessor(uv, 'VEC2'),
@@ -57,7 +59,7 @@ function chunk(type, bytes, padding) {
   return Buffer.concat([header, aligned]);
 }
 
-export function texturedGlb({ singleMaterial = false, textureSize = 8 } = {}) {
+export function texturedGlb({ singleMaterial = false, textureSize = 8, curved = false } = {}) {
   const payload = [];
   const bufferViews = [];
   const accessors = [];
@@ -88,8 +90,8 @@ export function texturedGlb({ singleMaterial = false, textureSize = 8 } = {}) {
     }) - 1;
   }
 
-  const primitives = [panel(-1, -0.125, 0, addAccessor)];
-  if (!singleMaterial) primitives.push(panel(0, 0.125, 1, addAccessor));
+  const primitives = [panel(-1, -0.125, 0, curved, addAccessor)];
+  if (!singleMaterial) primitives.push(panel(0, 0.125, 1, curved, addAccessor));
   const images = [
     encodePng([225, 25, 16, 255], [16, 190, 25, 255], textureSize),
     encodePng([25, 47, 230, 255], [230, 194, 19, 255], textureSize),

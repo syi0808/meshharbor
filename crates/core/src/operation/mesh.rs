@@ -3,7 +3,10 @@
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{MeshOperation, MeshOperationResult, OperationCore, map_atlas_bake_error};
+use super::{
+    MeshOperation, MeshOperationResult, OperationCore, map_atlas_bake_error,
+    prepare::{PrepareOptions, prepare},
+};
 use crate::{
     Asset, AtlasBakeOptions, CoreError, CoreResult, QuadRetopologyOptions, bake_glb,
     compress_mesh_glb,
@@ -157,7 +160,7 @@ impl OperationCore {
             metadata,
             &attachments
                 .iter()
-                .map(|file| (file.kind, file.mime_type, file.bytes.as_slice()))
+                .map(|file| (file.kind.as_str(), file.mime_type, file.bytes.as_slice()))
                 .collect::<Vec<_>>(),
             execution.begin_asset_commit(json!({"report": report}))?,
         )?;
@@ -187,7 +190,7 @@ impl OperationCore {
                 )?;
                 let mut output = MeshOutput::new((preview, report))?;
                 output.attachments.push(Attachment {
-                    kind: "quad_topology",
+                    kind: "quad_topology".into(),
                     mime_type: "model/obj",
                     bytes: quad_obj,
                 });
@@ -216,6 +219,7 @@ impl OperationCore {
                     },
                 )?,
             ),
+            MeshRequest::Prepare(options) => prepare(bytes, options, execution),
             MeshRequest::Unwrap(options) => {
                 MeshOutput::new(bake_glb(bytes, options).map_err(map_atlas_bake_error)?)
             }
@@ -235,16 +239,16 @@ impl OperationCore {
 }
 
 /// A file saved with the resulting version, besides its GLB.
-struct Attachment {
-    kind: &'static str,
-    mime_type: &'static str,
-    bytes: Vec<u8>,
+pub(super) struct Attachment {
+    pub(super) kind: String,
+    pub(super) mime_type: &'static str,
+    pub(super) bytes: Vec<u8>,
 }
 
-struct MeshOutput {
-    glb: Vec<u8>,
-    report: Value,
-    attachments: Vec<Attachment>,
+pub(super) struct MeshOutput {
+    pub(super) glb: Vec<u8>,
+    pub(super) report: Value,
+    pub(super) attachments: Vec<Attachment>,
 }
 
 impl MeshOutput {
@@ -268,6 +272,7 @@ enum MeshRequest {
     Compress,
     Unwrap(AtlasBakeOptions),
     Textures(TextureOptions),
+    Prepare(PrepareOptions),
 }
 
 impl MeshRequest {
@@ -311,6 +316,11 @@ impl MeshRequest {
                 let options: TextureOptions = parse_options(operation, parameters)?;
                 options.validate()?;
                 Self::Textures(options)
+            }
+            MeshOperation::Prepare => {
+                let options: PrepareOptions = parse_options(operation, parameters)?;
+                options.validate()?;
+                Self::Prepare(options)
             }
             MeshOperation::UnwrapUv => {
                 let options: AtlasBakeOptions = parse_options(operation, parameters)?;
@@ -370,8 +380,10 @@ struct RenderOptimizationOptions {
     overdraw_threshold: f32,
 }
 
+pub(super) const DEFAULT_OVERDRAW_THRESHOLD: f32 = 1.05;
+
 fn default_overdraw_threshold() -> f32 {
-    1.05
+    DEFAULT_OVERDRAW_THRESHOLD
 }
 
 fn mesh_source_artifact(source: &Asset) -> CoreResult<&crate::Artifact> {

@@ -37,6 +37,7 @@ import { BlenderExport } from './BlenderExport';
 import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
+import { DetailLevels } from './DetailLevels';
 import { Disclosure } from './Disclosure';
 import { createPreviewLoader } from './preview-requests';
 import { InventorySearch } from './InventorySearch';
@@ -862,7 +863,7 @@ export function App() {
     const stem = selectedAsset.name.replace(/\.[^.]+$/, '');
     const filename = !artifact ? selectedAsset.name : artifact.kind === 'cloud_export'
       ? `${stem}${artifact.mime_type === 'model/gltf-binary' ? '-export' : ''}${artifactExtensions[artifact.mime_type] ?? ''}`
-      : `${stem}-quads.obj`;
+      : artifact.kind.startsWith('lod_') ? `${stem}-${artifact.kind.replace('_', '')}.glb` : `${stem}-quads.obj`;
     return downloadBlob(() => artifact ? api.downloadArtifact(artifact) : api.artifact(selectedAsset), () => filename, filename);
   }
 
@@ -1292,6 +1293,7 @@ export function App() {
                       operationLabel={studioOperationLabel} onView={showModelVersion} />
                   </div>}
                   {quadArtifact && <Button variant="secondary" size="sm" title="Editable quad topology without textures or UVs" disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(quadArtifact)}>Quad OBJ</Button>}
+                  <DetailLevels asset={selectedAsset} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onDownload={artifact => void downloadResult(artifact)} />
                   {mesh.isMesh && <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />}
                   <AssetFormatExport key={selectedAsset.id} original={isFbx ? 'fbx' : 'glb'} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onExport={format => void convertAsset(format)} />
                   <Button variant={exportIsPrimary && !cloudExport ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary && !cloudExport || undefined} aria-label={`Export selected ${isFbx ? 'FBX' : 'GLB'}`} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult()}><DownloadSimpleIcon aria-hidden="true" /> Export {isFbx ? 'FBX' : 'GLB'}</Button>

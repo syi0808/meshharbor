@@ -162,6 +162,34 @@ for (const [format, extension] of [['webp', 'EXT_texture_webp'], ['ktx2', 'KHR_t
   });
 }
 
+test('Studio prepares a game model with detail levels in one version', async ({ page, studioOrigin }) => {
+  const selected = page.getByRole('region', { name: 'Selected asset' });
+  await importGlb(page, studioOrigin, 'panels.glb', texturedGlb({ curved: true }));
+  await page.getByRole('button', { name: 'Prepare', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Preset' }).selectOption('game');
+  await page.getByRole('spinbutton', { name: 'Triangle limit' }).fill('300');
+  const submitted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/prepare'));
+  await page.getByRole('button', { name: 'Run Prepare for web or game' }).click();
+  expect((await submitted).postDataJSON()).toEqual({ preset: 'game', target_triangles: 300, texture_size: 2048 });
+  await expect(selected.getByTitle('panels-prepared.glb', { exact: true })).toBeVisible({ timeout: 20_000 });
+  const triangles = bytes => {
+    const { accessors, meshes } = glbDocument(bytes);
+    return meshes.flatMap(mesh => mesh.primitives).reduce((sum, primitive) => sum + accessors[primitive.indices].count / 3, 0);
+  };
+  const model = triangles(await exportSelectedGlb(page, 'panels-prepared.glb'));
+  expect(model).toBeLessThanOrEqual(300);
+  await page.getByRole('button', { name: 'Detail levels' }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download detail level 1' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('panels-prepared-lod1.glb');
+  expect(triangles(await readFile(await download.path()))).toBeLessThan(model);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Version history' }).click();
+  await expect(page.getByRole('list', { name: 'Model versions' }).getByRole('listitem')).toHaveCount(2);
+});
+
 test('Studio rebakes a supported GLB UV atlas and exports both PBR maps', async ({ page, studioOrigin }) => {
   const sourceName = 'atlas-source.glb';
   const resultName = 'atlas-source-atlas-unwrapped.glb';

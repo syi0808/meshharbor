@@ -110,12 +110,14 @@ meshharbor engine mesh unwrap-uv "$ASSET_ID" --resolution 1024 --padding 8
 meshharbor engine mesh optimize-rendering "$ASSET_ID" --overdraw-threshold 1.05
 meshharbor engine mesh compress "$ASSET_ID"
 meshharbor engine mesh optimize-textures "$ASSET_ID" --max-size 1024 --format webp
+meshharbor engine mesh prepare "$ASSET_ID" --preset web
+meshharbor engine mesh prepare "$ASSET_ID" --preset game --target-triangles 30000 --lods 2
 meshharbor engine mesh preflight "$ASSET_ID"
 meshharbor engine mesh retopology "$ASSET_ID" --target-quads 1000
 meshharbor engine mesh retopology-lato2 "$ASSET_ID" --backend-id lato2-mlx --target-triangles 4000 --seed 42
 ```
 
-Use `engine jobs show` to find the result's asset ID and `engine assets export` to save its GLB or OBJ artifact. See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
+Use `engine jobs show` to find the result's asset ID and `engine assets export` to save its GLB or OBJ artifact. Levels of detail from `prepare` are separate artifacts named `lod_1`, `lod_2`, and so on. See [mesh editing limits](rest-api.md#mesh-editing) and [QuadriFlow readiness](retopology-candidate.md).
 
 ## Send to Blender
 

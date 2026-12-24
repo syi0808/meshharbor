@@ -44,6 +44,7 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
   const parameters = fields.map(field => {
     const draft = parameterDrafts[field.name] ?? field.initial;
     if ('choices' in field) return { ...field, draft, value: draft, valid: true };
+    if (draft === '' && field.emptyHint) return { ...field, draft, value: undefined, valid: true };
     const value = Number(draft);
     const valid = draft !== '' && Number.isFinite(value) && value >= field.min && value <= field.max
       && (field.step !== '1' || Number.isInteger(value));
@@ -64,7 +65,7 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
     parametersFor(operation: MeshOperationId): Record<string, number | string> {
       if (operation === 'mesh.voxel_remesh') return { resolution: voxelResolution };
       if (operation === 'mesh.retopology') return requestedQuads === undefined ? {} : { target_quads: requestedQuads };
-      return Object.fromEntries(parameters.map(field => [field.name, field.value]));
+      return Object.fromEntries(parameters.flatMap(field => field.value === undefined ? [] : [[field.name, field.value]]));
     },
   };
 }

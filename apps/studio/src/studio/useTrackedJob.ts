@@ -135,6 +135,10 @@ function announceCompletion(latest: Job, operationLabel: (operation: string) => 
       const before = Number(resultReport.texture_bytes_before ?? 0);
       const after = Number(resultReport.texture_bytes_after ?? 0);
       notify('success', `Texture optimization complete. Texture data: ${formatSize(before)} → ${formatSize(after)}.`);
+    } else if (latest.operation === 'mesh.prepare') {
+      const levels = Array.isArray(resultReport.lods) ? resultReport.lods.length : 0;
+      notify('success', `Model ready: ${Number(resultReport.triangles_after ?? 0).toLocaleString()} triangles, ${formatSize(Number(resultReport.output_bytes ?? 0))}.`,
+        levels ? `Saved ${levels} detail level${levels === 1 ? '' : 's'}. Download them with Detail levels.` : undefined);
     } else if (latest.operation === 'mesh.retopology') {
       const projection = resultReport.appearance_projection;
       const coverage = projection && typeof projection === 'object'

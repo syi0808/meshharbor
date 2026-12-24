@@ -115,6 +115,7 @@ const meshFeatures: Record<MeshOperationId, string> = {
   'render.optimize': 'optimize-rendering',
   'mesh.compress': 'compress',
   'texture.optimize': 'optimize-textures',
+  'mesh.prepare': 'prepare',
   'mesh.retopology': 'retopology',
   'mesh.retopology_lato2': 'retopology-lato2',
 };
@@ -450,7 +451,8 @@ export class MeshHarborApi {
 
   artifact(asset: Asset, signal?: AbortSignal): Promise<Blob> {
     // Editable exports are not substitutes for the stored preview artifact.
-    const candidates = asset.artifacts.filter((entry) => !['quad_topology', 'quad_obj', 'cloud_export'].includes(entry.kind));
+    const candidates = asset.artifacts.filter((entry) => !['quad_topology', 'quad_obj', 'cloud_export'].includes(entry.kind)
+      && !entry.kind.startsWith('lod_'));
     const artifact = candidates.find((entry) => entry.mime_type === asset.mime_type)
       ?? candidates.find((entry) => entry.kind === 'source') ?? candidates[0];
     if (!artifact) throw new Error('This asset has no downloadable artifact.');

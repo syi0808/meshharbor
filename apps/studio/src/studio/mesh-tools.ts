@@ -1,5 +1,5 @@
-import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, ImagesIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
-import type { Asset, MeshOperationId } from './types';
+import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, ImagesIcon, PackageIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
+import type { Artifact, Asset, MeshOperationId } from './types';
 
 export const DEFAULT_VOXEL_RESOLUTION = 96;
 export const MIN_VOXEL_RESOLUTION = 16;
@@ -12,6 +12,8 @@ export interface MeshNumberField {
   max: number;
   step: '1' | 'any';
   initial: string;
+  /** What an empty field means. Without it, a value is required. */
+  emptyHint?: string;
 }
 
 export interface MeshChoiceField {
@@ -28,6 +30,15 @@ const textureFormats = [
 ];
 
 export const meshParameterFields: Partial<Record<MeshOperationId, ReadonlyArray<MeshNumberField | MeshChoiceField>>> = {
+  'mesh.prepare': [
+    { name: 'preset', label: 'Preset', initial: 'web', choices: [
+      { value: 'web', label: 'Web', description: 'One compressed GLB for browsers: up to 100,000 triangles and 2048 px WebP textures. Viewers need meshopt and WebP support.' },
+      { value: 'game', label: 'Game engine', description: 'An uncompressed GLB for engine importers: up to 50,000 triangles, 2048 px textures in their original format, and three detail levels.' },
+    ] },
+    { name: 'target_triangles', label: 'Triangle limit', min: 1, max: 10_000_000, step: '1', initial: '',
+      emptyHint: 'Leave empty to use the preset, which stops early to protect the shape. A limit you enter is always met.' },
+    { name: 'texture_size', label: 'Largest texture side', min: 16, max: 8192, step: '1', initial: '2048' },
+  ],
   'texture.optimize': [
     { name: 'format', label: 'Format', initial: 'webp', choices: textureFormats },
     { name: 'max_size', label: 'Largest side in pixels', min: 16, max: 8192, step: '1', initial: '2048' },
@@ -43,6 +54,13 @@ export const meshParameterFields: Partial<Record<MeshOperationId, ReadonlyArray<
 };
 
 export const meshOperationOptions: Array<{ id: MeshOperationId; title: string; label?: string; icon: Icon; description: string }> = [
+  {
+    id: 'mesh.prepare',
+    title: 'Prepare for web or game',
+    label: 'Prepare',
+    icon: PackageIcon,
+    description: 'Clean up, simplify, optimize textures and rendering, and pack the model in one job. Only the final version is saved.',
+  },
   {
     id: 'mesh.retopology_lato2',
     title: 'Mesh to Mesh',
@@ -108,6 +126,18 @@ export function meshCapabilities(asset: Asset | null) {
 /** Texture edits leave the geometry alone, so they also accept animated models. */
 export function toolAcceptsMesh(tool: string, mesh: ReturnType<typeof meshCapabilities>): boolean {
   return tool === 'texture.optimize' ? mesh.texturesEditable : mesh.editable;
+}
+
+/** The lower-detail files saved with a prepared model, nearest first. */
+export function detailLevels(asset: Asset): Array<{ level: number; triangles: number | null; artifact: Artifact }> {
+  const report = asset.metadata.report as { lods?: Array<{ artifact_kind?: string; triangles?: number }> } | undefined;
+  return asset.artifacts.flatMap(artifact => {
+    const level = Number(/^lod_(\d+)$/.exec(artifact.kind)?.[1]);
+    if (!level) return [];
+    const triangles = Array.isArray(report?.lods)
+      ? report.lods.find(entry => entry.artifact_kind === artifact.kind)?.triangles : undefined;
+    return [{ level, triangles: typeof triangles === 'number' ? triangles : null, artifact }];
+  }).sort((left, right) => left.level - right.level);
 }
 
 export function studioOperationLabel(operation: string): string {
