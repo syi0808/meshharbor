@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -8,11 +8,13 @@ use serde_json::json;
 
 use crate::{
     CoreError, CoreResult, Pixal3dCudaRuntimeManager,
+    command_env::{inherited, isolated_command, network_variables, path_with},
     external_generation::{
         ExternalProfile, TRELLIS_CHECKPOINTS, TRELLIS_TEXT_CUDA_ID, TRELLIS_TEXT_MLX_ID,
         TRELLIS_TEXT_MODEL_FILES, TRIPOSG_CUDA_FILES,
     },
     huggingface_access::{DINO_REVISION, HuggingFaceAccess, check_model_access},
+    huggingface_download::DINO_REPO,
     job_execution::JobExecution,
     lato2,
     model_environment::ModelEnvironment,
@@ -20,7 +22,6 @@ use crate::{
 };
 
 const OWNER_FILE: &str = ".meshharbor-managed";
-const DINO_REPO: &str = "facebook/dinov3-vitl16-pretrain-lvd1689m";
 const IMAGE_REPO: &str = "microsoft/TRELLIS-image-large";
 const IMAGE_REVISION: &str = "25e0d31ffbebe4b5a97464dd851910efc3002d96";
 const TRIPOSG_PORT: &str = "src/mlx_agent/resources/ports/mlx-3d";
@@ -333,7 +334,7 @@ impl ExternalProfile {
             if missing.is_empty() {
                 continue;
             }
-            let mut command = installer.command(environment.hf_cli());
+            let mut command = installer.network_command(environment.hf_cli());
             command
                 .env("HF_TOKEN_PATH", &token)
                 .args(["download", snapshot.repo, "--revision", snapshot.revision])
@@ -410,16 +411,11 @@ impl<'a> Installer<'a> {
 
     pub(crate) fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let home = self.runtime.join("home");
-        let bin = self.runtime.join(".venv/bin");
-        let mut command = Command::new(program);
-        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-        let path =
-            env::join_paths(std::iter::once(bin).chain(env::split_paths(&path))).unwrap_or(path);
+        let mut command = isolated_command(program);
         command
-            .env_clear()
             .current_dir(self.runtime)
             .stdin(Stdio::null())
-            .env("PATH", path)
+            .env("PATH", path_with([self.runtime.join(".venv/bin")]))
             .env("HOME", &home)
             .env("UV_NO_CONFIG", "1")
             .env("UV_PYTHON_DOWNLOADS", "never")
@@ -428,19 +424,21 @@ impl<'a> Installer<'a> {
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
             .env("HF_HUB_DISABLE_UPDATE_CHECK", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
-        for key in [
-            "TMPDIR",
-            "CUDA_HOME",
-            "CUDA_VISIBLE_DEVICES",
-            "TORCH_CUDA_ARCH_LIST",
-            "SDKROOT",
-            "DEVELOPER_DIR",
-        ] {
-            if let Some(value) = env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(inherited(&[
+                "CUDA_HOME",
+                "CUDA_VISIBLE_DEVICES",
+                "TORCH_CUDA_ARCH_LIST",
+                "SDKROOT",
+                "DEVELOPER_DIR",
+            ]));
+        command
+    }
+
+    /// A command that downloads something, so it also needs the proxy settings.
+    fn network_command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = self.command(program);
+        command.envs(network_variables());
         command
     }
 
@@ -456,7 +454,7 @@ impl<'a> Installer<'a> {
         self.execution
             .visible(init, "Could not prepare pinned source checkout")?;
         let git = || {
-            let mut command = self.command("git");
+            let mut command = self.network_command("git");
             command.arg("-C").arg(path).args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -502,7 +500,7 @@ impl<'a> Installer<'a> {
     }
 
     pub(crate) fn pip(&self, python: &Path, args: &[&str]) -> CoreResult<()> {
-        let mut command = self.command(self.environment.uv());
+        let mut command = self.network_command(self.environment.uv());
         command
             .args(["pip", "install", "--python"])
             .arg(python)
@@ -532,7 +530,7 @@ impl<'a> Installer<'a> {
         }
         let download = cache.join(format!(".download-{}", uuid::Uuid::new_v4()));
         let result = (|| {
-            let mut command = self.command("curl");
+            let mut command = self.network_command("curl");
             command
                 .args([
                     "--disable",
@@ -876,7 +874,8 @@ mod tests {
 
     #[test]
     fn model_removal_keeps_environment_and_existing_operator_install() {
-        let root = env::temp_dir().join(format!("meshharbor-install-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("meshharbor-install-{}", uuid::Uuid::new_v4()));
         let profile = ExternalProfile::find(TRELLIS_TEXT_MLX_ID).unwrap();
         let legacy = root.join("runtimes/trellis-text-mlx/weights");
         let managed = profile.managed_root(&root);
@@ -895,5 +894,20 @@ mod tests {
         assert!(legacy.exists());
         assert!(!profile.removable_model_files(&root).unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn downloads_use_the_configured_proxy_but_preflight_and_workers_do_not() {
+        use crate::command_env::tests::{assert_offline, assert_online, behind_a_proxy};
+        if !behind_a_proxy(
+            "external_installer::tests::downloads_use_the_configured_proxy_but_preflight_and_workers_do_not",
+        ) {
+            return;
+        }
+        let environment = ModelEnvironment::fixture(Path::new("/environment"));
+        let installer =
+            Installer::new(Path::new("/runtime"), &environment, JobExecution::default());
+        assert_online(&installer.network_command("uv"));
+        assert_offline(&installer.command("python"));
     }
 }

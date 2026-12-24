@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
+    command_env::{inherited, isolated_command, path_with},
     external_generation::ExternalProfile,
     glb::encode_triangle_geometry_glb,
     job_execution::JobExecution,
@@ -286,25 +287,21 @@ impl Lato2Runtime {
     }
 
     fn inference_command(&self, work: &Path, script: &str) -> CoreResult<Command> {
-        let mut inference = Command::new(&self.python);
+        let mut inference = if self.home.is_some() {
+            isolated_command(&self.python)
+        } else {
+            Command::new(&self.python)
+        };
         if let Some(home) = &self.home {
             fs::create_dir_all(home)?;
             inference
-                .env_clear()
-                .env(
-                    "PATH",
-                    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-                )
+                .env("PATH", path_with([]))
                 .env("HOME", home)
                 .env("HF_HOME", home.join("huggingface"))
                 .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1");
             if self.id == LATO2_IMAGE_BACKEND {
-                for key in ["CUDA_HOME", "CUDA_VISIBLE_DEVICES"] {
-                    if let Some(value) = std::env::var_os(key) {
-                        inference.env(key, value);
-                    }
-                }
                 inference
+                    .envs(inherited(&["CUDA_HOME", "CUDA_VISIBLE_DEVICES"]))
                     .env("SPARSE_ATTN_BACKEND", "xformers")
                     .env("SPARSE_BACKEND", "spconv");
             }

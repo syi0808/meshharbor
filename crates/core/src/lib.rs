@@ -2,6 +2,7 @@ mod runtime_bundle {
     include!(concat!(env!("OUT_DIR"), "/pixal3d_runtime_bundle.rs"));
 }
 
+mod command_env;
 mod cuda_runtime;
 mod external_generation;
 mod external_installer;

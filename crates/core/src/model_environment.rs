@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
+    command_env::{inherited, isolated_command, network_variables},
     huggingface_browser::PACKAGE,
     job_execution::JobExecution,
     model_storage::{managed_directory, managed_file_size, symlink_file},
@@ -170,7 +171,7 @@ impl ModelEnvironment {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             execution.stage("install_python")?;
-            let mut install = tool_command(root, &uv);
+            let mut install = network_tool_command(root, &uv);
             install
                 .args(["python", "install", "--no-bin"])
                 .args(&missing);
@@ -207,7 +208,7 @@ impl ModelEnvironment {
                 "Could not prepare the shared Hugging Face environment",
             )?;
 
-            let mut pip = tool_command(root, &uv);
+            let mut pip = network_tool_command(root, &uv);
             pip.args(["pip", "install", "--no-python-downloads", "--python"])
                 .arg(hf_python(&directory))
                 .args([
@@ -259,6 +260,21 @@ impl Tools {
                 .all(|version| self.python(version).is_some())
             && hf_python(directory).is_file()
             && hf_cli(directory).is_file()
+    }
+}
+
+#[cfg(test)]
+impl ModelEnvironment {
+    pub(crate) fn fixture(directory: &Path) -> Self {
+        Self {
+            directory: directory.to_path_buf(),
+            tools: Tools {
+                uv: Some(directory.join("uv")),
+                python310: Some(directory.join("python3.10")),
+                python312: Some(directory.join("python3.12")),
+                account_tools_ready: true,
+            },
+        }
     }
 }
 
@@ -325,9 +341,8 @@ fn write_tools(root: &Path, tools: &Tools) -> CoreResult<()> {
 
 fn tool_command(root: &Path, program: &Path) -> Command {
     let directory = root.join(DIRECTORY);
-    let mut command = Command::new(program);
+    let mut command = isolated_command(program);
     command
-        .env_clear()
         .current_dir(&directory)
         .stdin(Stdio::null())
         .env(
@@ -338,18 +353,12 @@ fn tool_command(root: &Path, program: &Path) -> Command {
         .env("UV_PYTHON_INSTALL_DIR", root.join(DOWNLOADS).join("python"))
         .env("UV_CACHE_DIR", directory.join("uv-cache"))
         .env("UV_NO_CONFIG", "1");
-    for key in [
-        "SYSTEMROOT",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    ] {
-        if let Some(value) = env::var_os(key) {
-            command.env(key, value);
-        }
-    }
+    command
+}
+
+fn network_tool_command(root: &Path, program: &Path) -> Command {
+    let mut command = tool_command(root, program);
+    command.envs(network_variables());
     command
 }
 
@@ -365,18 +374,14 @@ fn find_python(
         command
             .env_remove("HOME")
             .env_remove("UV_PYTHON_INSTALL_DIR");
-        for key in [
+        command.envs(inherited(&[
             "HOME",
             "USERPROFILE",
             "APPDATA",
             "LOCALAPPDATA",
             "XDG_DATA_HOME",
             "UV_PYTHON_INSTALL_DIR",
-        ] {
-            if let Some(value) = env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        ]));
     }
     command.args([
         "python",
@@ -818,5 +823,18 @@ esac
         assert!(!ModelEnvironment::status(&root).ready);
         drop(core);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn tool_downloads_use_the_configured_proxy_but_probes_do_not() {
+        use crate::command_env::tests::{assert_offline, assert_online, behind_a_proxy};
+        if !behind_a_proxy(
+            "model_environment::tests::tool_downloads_use_the_configured_proxy_but_probes_do_not",
+        ) {
+            return;
+        }
+        let root = Path::new("/data");
+        assert_online(&network_tool_command(root, Path::new("/uv")));
+        assert_offline(&tool_command(root, Path::new("/uv")));
     }
 }

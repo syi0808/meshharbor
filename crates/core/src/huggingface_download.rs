@@ -3,19 +3,21 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use serde::Serialize;
 
 use crate::{
     CoreError, CoreResult,
+    command_env::{isolated_command, network_variables},
     huggingface_browser::installed_browser_cli,
     job_execution::JobExecution,
     model_storage::{is_real_directory, symlink_file, weight_matches_sha},
 };
 
 pub(crate) const DINO_REPO: &str = "facebook/dinov3-vitl16-pretrain-lvd1689m";
+pub(crate) const DINO_REPOSITORY: &str = "models--facebook--dinov3-vitl16-pretrain-lvd1689m";
 pub(crate) const NAF_SHA256: &str =
     "c096c1ab2217a5c3ac136365f721685e2201379cb69d509cfb0261183847c98f";
 pub(crate) const PIXAL_REPO: &str = "TencentARC/Pixal3D";
@@ -405,14 +407,14 @@ fn download(
                 .into(),
         ));
     }
-    let mut command = Command::new(executable);
+    let mut command = isolated_command(executable);
     command
-        .env_clear()
         .env("HOME", home)
         .env("HF_HOME", home.join(".cache/huggingface"))
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
         .env("HF_HUB_DISABLE_UPDATE_CHECK", "1")
         .env("PYTHONNOUSERSITE", "1")
+        .envs(network_variables())
         .args(["download", repo, "--revision", revision])
         .args(args)
         .stdin(Stdio::null())

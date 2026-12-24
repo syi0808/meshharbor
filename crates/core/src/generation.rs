@@ -14,7 +14,6 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -25,19 +24,19 @@ use uuid::Uuid;
 
 use crate::{
     Asset, AssetKind, CoreError, CoreResult, MAX_IMAGE_BYTES, OperationCore,
+    command_env::{isolated_command, path_with},
     external_generation::{ExternalInput, ExternalProfile},
     generation_tuning,
     generation_views::PosedGenerationInput,
-    huggingface_download::{PIXAL_CHECKPOINTS, PIXAL_REPOSITORY, PIXAL_REVISION},
+    huggingface_access::DINO_REVISION,
+    huggingface_download::{DINO_REPOSITORY, PIXAL_CHECKPOINTS, PIXAL_REPOSITORY, PIXAL_REVISION},
     inspect_asset,
-    job_execution::JobExecution,
+    job_execution::{JobExecution, finished},
     lato2::{self, DEFAULT_TARGET_VERTICES, Lato2Runtime},
 };
 use crate::{cuda_runtime::Pixal3dCudaRuntimeManager, runtime::Pixal3dRuntimeManager};
 
-const DINO_REPOSITORY: &str = "models--facebook--dinov3-vitl16-pretrain-lvd1689m";
-const DINO_REVISION: &str = "ea8dc2863c51be0a264bab82070e3e8836b02d51";
-const MAX_GENERATED_GLB_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_GENERATED_GLB_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_GENERATION_PROMPT_BYTES: usize = 4096;
 
 pub const MODEL_GENERATION_OPERATION: &str = "model.generate";
@@ -310,20 +309,14 @@ impl Pixal3dMlxRuntime {
             )
         })?;
         let virtual_env = python_bin.parent().unwrap_or(python_bin);
-        let mut path_entries = vec![python_bin.to_path_buf()];
-        if let Some(path) = std::env::var_os("PATH") {
-            path_entries.extend(std::env::split_paths(&path));
-        }
-        let path = std::env::join_paths(path_entries).unwrap_or_default();
         let started = Instant::now();
-        let mut command = Command::new(&self.python);
+        // Do not leak account tokens or arbitrary Python package paths to
+        // the model worker. The cached checkpoints suffice in offline mode.
+        let mut command = isolated_command(&self.python);
         command
             .current_dir(&self.root)
-            // Do not leak account tokens or arbitrary Python package paths to
-            // the model worker. The cached checkpoints suffice in offline mode.
-            .env_clear()
             .env("HOME", &self.home)
-            .env("PATH", path)
+            .env("PATH", path_with([python_bin.to_path_buf()]))
             .env("PYTHONPATH", &self.root)
             .env("MESHHARBOR_PIXAL3D_WEIGHTS_DIR", &self.weights)
             .env("VIRTUAL_ENV", virtual_env)
@@ -334,11 +327,6 @@ impl Pixal3dMlxRuntime {
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1");
         command.env("HF_HUB_DISABLE_TELEMETRY", "1");
-        for temporary_key in ["TMPDIR", "TEMP", "TMP"] {
-            if let Some(value) = std::env::var_os(temporary_key) {
-                command.env(temporary_key, value);
-            }
-        }
         command
             .arg(entrypoint.path())
             .arg("--image")
@@ -690,96 +678,34 @@ fn run_generation_worker(
     input: Option<&[u8]>,
 ) -> CoreResult<ExitStatus> {
     let tracked = execution.is_tracked();
-    execution.checkpoint()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    } else if tracked {
+    if !tracked {
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+    } else if input.is_none() {
         command.stdin(Stdio::null());
     }
-    let trace = execution.trace_command(command)?;
-    let result = (|| {
-        let mut child = command
-            .stdout(if tracked {
-                Stdio::piped()
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let output = execution.run(command, tracked, input, &mut |bytes| {
+        for chunk in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if !oversized && line.len() + chunk.len() <= 512 {
+                line.extend_from_slice(chunk);
             } else {
-                Stdio::null()
-            })
-            .stderr(if tracked {
-                Stdio::piped()
-            } else {
-                Stdio::inherit()
-            })
-            .spawn()?;
-        if let Some(bytes) = input {
-            let mut stdin = child
-                .stdin
-                .take()
-                .expect("generation worker stdin is piped");
-            let written = stdin.write_all(bytes);
-            drop(stdin);
-            if let Err(error) = written {
-                crate::job_execution::stop_child(&mut child)?;
-                return Err(error.into());
+                oversized = true;
+            }
+            if chunk.ends_with(b"\n") {
+                if !oversized
+                    && let Ok(text) = std::str::from_utf8(&line)
+                    && let Some(stage) = generation_worker_stage(text.trim())
+                {
+                    execution.stage(stage)?;
+                }
+                line.clear();
+                oversized = false;
             }
         }
-        if !tracked {
-            return execution.wait_for_child(&mut child);
-        }
-        let trace = trace.expect("tracked generation command");
-        let stdout = child
-            .stdout
-            .take()
-            .expect("generation worker stdout is piped");
-        let stderr = child
-            .stderr
-            .take()
-            .expect("generation worker stderr is piped");
-        thread::scope(|scope| {
-            let stderr = scope.spawn(|| trace.drain(stderr, true, |_| {}));
-            let stdout = scope.spawn(|| {
-                let mut line = Vec::new();
-                let mut oversized = false;
-                let mut stage_result = Ok(());
-                trace.drain(stdout, false, |bytes| {
-                    for chunk in bytes.split_inclusive(|byte| *byte == b'\n') {
-                        if !oversized && line.len() + chunk.len() <= 512 {
-                            line.extend_from_slice(chunk);
-                        } else {
-                            oversized = true;
-                        }
-                        if chunk.ends_with(b"\n") {
-                            if !oversized
-                                && stage_result.is_ok()
-                                && let Ok(text) = std::str::from_utf8(&line)
-                                && let Some(stage) = generation_worker_stage(text.trim())
-                            {
-                                stage_result = execution.stage(stage);
-                            }
-                            line.clear();
-                            oversized = false;
-                        }
-                    }
-                })?;
-                stage_result
-            });
-            let status = execution.wait_for_child(&mut child);
-            let stdout_result = stdout.join().expect("generation stdout reader");
-            let stderr_result = stderr.join().expect("generation stderr reader");
-            let status = status?;
-            stdout_result?;
-            stderr_result?;
-            Ok(status)
-        })
-    })();
-    if let Some(trace) = trace {
-        trace.finish(&result.as_ref().copied());
-    }
-    result
+        Ok(())
+    })?;
+    finished(output).map(|output| output.status)
 }
 
 fn generation_worker_stage(line: &str) -> Option<&'static str> {

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult, Pixal3dCudaRuntimeManager, Pixal3dProfile, Pixal3dRuntimeManager,
+    command_env::{isolated_command, network_variables},
     model_environment::ModelEnvironment,
 };
 
@@ -75,15 +76,15 @@ impl HuggingFaceBrowserTool {
     }
 
     pub fn login_command(&self, credentials: &BrowserCredentials) -> AsyncCommand {
-        let mut command = AsyncCommand::new(&self.cli);
+        let mut command = AsyncCommand::from(isolated_command(&self.cli));
         command
-            .env_clear()
             .env("HOME", &credentials.staged)
             .env("HF_HOME", &credentials.staged)
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
             .env("HF_HUB_DISABLE_UPDATE_CHECK", "1")
             .env("PYTHONUNBUFFERED", "1")
             .env("NO_COLOR", "1")
+            .envs(network_variables())
             .args(["auth", "login", "--format", "agent", "--force"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
