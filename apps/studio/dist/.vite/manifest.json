@@ -1,25 +1,27 @@
 {
-  "_preview-model-CH6MFNxA.js": {
-    "file": "assets/preview-model-CH6MFNxA.js",
+  "_preview-model-BsoqTDxV.js": {
+    "file": "assets/preview-model-BsoqTDxV.js",
     "name": "preview-model",
+    "isDynamicEntry": true,
     "imports": [
       "index.html"
     ],
     "dynamicImports": [
-      "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js"
+      "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js",
+      "src/studio/ktx2-textures.ts"
     ]
   },
   "index.html": {
-    "file": "assets/index-I7cChcI0.js",
+    "file": "assets/index-CJriwPRo.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
     "dynamicImports": [
-      "src/studio/asset-thumbnails.ts",
-      "src/studio/ModelPreview.tsx"
+      "src/studio/ModelPreview.tsx",
+      "src/studio/asset-thumbnails.ts"
     ],
     "css": [
-      "assets/index-DFLBNram.css"
+      "assets/index-eyPfV7tB.css"
     ],
     "assets": [
       "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2",
@@ -99,34 +101,69 @@
     "file": "assets/noto-sans-vietnamese-wght-normal-DLTJy58D.woff2",
     "src": "node_modules/.pnpm/@fontsource-variable+noto-sans@5.3.0/node_modules/@fontsource-variable/noto-sans/files/noto-sans-vietnamese-wght-normal.woff2"
   },
+  "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/libs/basis/basis_transcoder.js": {
+    "file": "assets/basis_transcoder-o4Hde_L7.js",
+    "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/libs/basis/basis_transcoder.js"
+  },
+  "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/libs/basis/basis_transcoder.wasm": {
+    "file": "assets/basis_transcoder-VXdx5NbI.wasm",
+    "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/libs/basis/basis_transcoder.wasm"
+  },
   "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js": {
-    "file": "assets/FBXLoader-sjM2_u4d.js",
+    "file": "assets/FBXLoader-BPsM5qT9.js",
     "name": "FBXLoader",
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-CH6MFNxA.js",
+      "_preview-model-BsoqTDxV.js",
+      "index.html"
+    ]
+  },
+  "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js": {
+    "file": "assets/KTX2Loader-Cb_3tO4k.js",
+    "name": "KTX2Loader",
+    "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "_preview-model-BsoqTDxV.js",
       "index.html"
     ]
   },
   "src/studio/ModelPreview.tsx": {
-    "file": "assets/ModelPreview-D2OQTrl7.js",
+    "file": "assets/ModelPreview-BuLLHYax.js",
     "name": "ModelPreview",
     "src": "src/studio/ModelPreview.tsx",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_preview-model-CH6MFNxA.js"
+      "_preview-model-BsoqTDxV.js"
     ]
   },
   "src/studio/asset-thumbnails.ts": {
-    "file": "assets/asset-thumbnails-C9pj1UZ7.js",
+    "file": "assets/asset-thumbnails-B6744cRM.js",
     "name": "asset-thumbnails",
     "src": "src/studio/asset-thumbnails.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-CH6MFNxA.js",
+      "_preview-model-BsoqTDxV.js",
       "index.html"
+    ]
+  },
+  "src/studio/ktx2-textures.ts": {
+    "file": "assets/ktx2-textures-0XFhOXiU.js",
+    "name": "ktx2-textures",
+    "src": "src/studio/ktx2-textures.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "index.html"
+    ],
+    "dynamicImports": [
+      "_preview-model-BsoqTDxV.js",
+      "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/KTX2Loader.js"
+    ],
+    "assets": [
+      "assets/basis_transcoder-o4Hde_L7.js",
+      "assets/basis_transcoder-VXdx5NbI.wasm"
     ]
   }
 }
