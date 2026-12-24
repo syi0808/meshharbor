@@ -88,7 +88,7 @@ Connect your key in **Studio → Settings → Connections**. The engine verifies
 | Provider | MeshHarbor backend IDs |
 | --- | --- |
 | [Tripo v3](https://developers.tripo3d.com/en/docs/models-and-versions) | `tripo-h35` ([H3.5 public preview](https://developers.tripo3d.ai/en/docs/h35-model)), `tripo-h31`, `tripo-h30`, `tripo-p2`, `tripo-p1` |
-| [Meshy v2](https://docs.meshy.ai/en/api/v2/models) | `meshy-75`, `meshy-71`, `meshy-6`, `meshy-6-lite`, `meshy-t25`, `meshy-t2`, and `meshy-7` (legacy Image to 3D only, until its [December 31, 2026 retirement](https://docs.meshy.ai/en/api/deprecations)) |
+| [Meshy v2](https://docs.meshy.ai/en/api/v2/models) | `meshy-75`, `meshy-71`, `meshy-6-lite`, `meshy-t25`, `meshy-t2`, and two legacy models with [retirement dates](https://docs.meshy.ai/en/api/deprecations): `meshy-7` (Image to 3D only, until December 31, 2026) and `meshy-6` (until January 28, 2027) |
 
 Send one stored PNG/JPEG or a text prompt, as listed in the model's `input_modes`. Cloud settings go under `parameters.tuning` using the provider's option names. For example, `"parameters": {"backend_id":"meshy-t25","tuning":{"target_polycount":12000,"should_texture":false}}` requests an untextured Smart Topology mesh. Local top-level tuning fields and multiview do not apply.
 
