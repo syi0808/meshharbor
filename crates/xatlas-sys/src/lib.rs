@@ -28,6 +28,8 @@ pub struct ProjectionStats {
     pub distance_limit: f32,
 }
 
+const MAX_ATLAS_TEXELS: u32 = 4096 * 4096;
+
 #[repr(C)]
 struct RawResult {
     vertex_count: u32,
@@ -93,6 +95,7 @@ unsafe extern "C" {
         mr_png_len: usize,
         resolution: u32,
         padding: u32,
+        max_texels: u32,
         source_positions: *const f32,
         source_uv: *const f32,
         source_vertex_count: u32,
@@ -138,7 +141,7 @@ pub fn unwrap_and_bake(
     input: AtlasInput<'_>,
     settings: AtlasSettings,
 ) -> Result<AtlasResult, String> {
-    unwrap_and_bake_internal(input, settings, None)
+    unwrap_and_bake_internal(input, settings, None, MAX_ATLAS_TEXELS)
 }
 
 /// Generate target atlas UVs and transfer embedded PBR textures from a source
@@ -156,6 +159,7 @@ pub fn unwrap_and_bake_projected(
         input,
         settings,
         Some((source, max_distance_ratio, min_coverage, false)),
+        MAX_ATLAS_TEXELS,
     )
 }
 
@@ -172,6 +176,7 @@ pub fn unwrap_and_bake_normal_rays(
         input,
         settings,
         Some((source, max_distance_ratio, min_coverage, true)),
+        MAX_ATLAS_TEXELS,
     )
 }
 
@@ -179,6 +184,7 @@ fn unwrap_and_bake_internal(
     input: AtlasInput<'_>,
     settings: AtlasSettings,
     projection: Option<(ProjectionSource<'_>, f32, f32, bool)>,
+    max_texels: u32,
 ) -> Result<AtlasResult, String> {
     let AtlasInput {
         positions,
@@ -267,7 +273,7 @@ fn unwrap_and_bake_internal(
     }
     if !(64..=4096).contains(&resolution)
         || padding > 64
-        || u64::from(resolution) * u64::from(resolution) > 16_777_216
+        || u64::from(resolution) * u64::from(resolution) > u64::from(max_texels)
     {
         return Err("resolution must be 64..4096, the atlas may not exceed 16M texels, and padding must be 0..64".into());
     }
@@ -326,6 +332,7 @@ fn unwrap_and_bake_internal(
             mr_png.len(),
             resolution,
             padding,
+            max_texels,
             if flat_source_positions.is_empty() {
                 ptr::null()
             } else {
@@ -417,61 +424,4 @@ fn unwrap_and_bake_internal(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AtlasInput, AtlasSettings, unwrap_and_bake};
-
-    const PNG: &[u8] = &[
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6,
-        0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 218, 99, 252, 47, 199, 245,
-        159, 129, 129, 129, 129, 137, 1, 10, 0, 33, 141, 2, 42, 48, 155, 50, 207, 0, 0, 0, 0, 73,
-        69, 78, 68, 174, 66, 96, 130,
-    ];
-
-    #[test]
-    fn disconnected_charts_get_separate_islands_and_same_chart_gutters() {
-        let positions = [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [2.0, 0.0, 0.0],
-            [3.0, 0.0, 0.0],
-            [3.0, 1.0, 0.0],
-        ];
-        let normals = [[0.0, 0.0, 1.0]; 6];
-        let uv = [
-            [0.0, 0.0],
-            [1.0, 0.0],
-            [1.0, 1.0],
-            [0.0, 0.0],
-            [1.0, 0.0],
-            [1.0, 1.0],
-        ];
-        let indices = [0, 1, 2, 3, 4, 5];
-        let result = unwrap_and_bake(
-            AtlasInput {
-                positions: &positions,
-                normals: Some(&normals),
-                original_uv: &uv,
-                indices: &indices,
-                base_png: PNG,
-                mr_png: PNG,
-            },
-            AtlasSettings {
-                resolution: 128,
-                padding: 8,
-            },
-        )
-        .unwrap();
-        assert_eq!(result.indices.len(), 6);
-        assert_eq!(result.uv.len(), result.xref.len());
-        assert!(result.chart_count >= 2);
-        assert!(result.covered_texels > 0);
-        assert!(result.gutter_texels > 0);
-        assert!(result.base_color_png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(
-            result
-                .metallic_roughness_png
-                .starts_with(b"\x89PNG\r\n\x1a\n")
-        );
-    }
-}
+mod tests;

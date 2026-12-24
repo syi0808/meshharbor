@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::{error::Error, fmt};
+use std::{collections::BTreeSet, error::Error, fmt};
 
 const GLB_MAGIC: &[u8; 4] = b"glTF";
 const JSON_CHUNK: u32 = 0x4e4f_534a;
@@ -126,208 +126,6 @@ pub struct ProjectedMeshBake {
     pub roughness_factor: f32,
     pub double_sided: bool,
     pub report: ProjectedMeshBakeReport,
-}
-
-/// Result for one bounded closest-surface projection query. This primitive is
-/// used by the projected rebake path and deliberately does not imply a bake.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SurfaceProjection {
-    pub triangle: u32,
-    pub barycentric: [f32; 3],
-    pub position: [f32; 3],
-    pub distance: f32,
-    pub normal_dot: f32,
-    /// A second, nearly-equidistant hit with an opposing normal is ambiguous.
-    pub ambiguous: bool,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-struct ProjectionCandidate {
-    distance2: f32,
-    triangle: u32,
-    barycentric: [f32; 3],
-    position: [f32; 3],
-    normal_dot: f32,
-}
-
-/// Project one point onto an indexed triangle surface. The search is bounded
-/// by `max_distance`; opposing near-equal hits are reported as ambiguous so a
-/// caller can fail closed on thin shells. This is exposed separately to make
-/// projection semantics testable without encoding a texture atlas.
-#[cfg(test)]
-fn project_point_to_surface(
-    point: [f32; 3],
-    target_normal: [f32; 3],
-    source_positions: &[[f32; 3]],
-    source_indices: &[u32],
-    max_distance: f32,
-) -> Result<SurfaceProjection, AtlasBakeError> {
-    if !point
-        .iter()
-        .chain(target_normal.iter())
-        .all(|v| v.is_finite())
-        || !max_distance.is_finite()
-        || max_distance <= 0.0
-        || source_positions.is_empty()
-        || source_indices.is_empty()
-        || !source_indices.len().is_multiple_of(3)
-        || source_indices.len() / 3 > u32::MAX as usize
-        || source_positions.iter().flatten().any(|v| !v.is_finite())
-        || source_indices
-            .iter()
-            .any(|i| *i as usize >= source_positions.len())
-    {
-        return Err(AtlasBakeError::InvalidInput(
-            "invalid projection query or source triangle mesh".into(),
-        ));
-    }
-    let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    let tn = norm(target_normal);
-    if tn <= 1e-12 {
-        return Err(AtlasBakeError::InvalidInput(
-            "target normal must be non-zero".into(),
-        ));
-    }
-    let target_normal = [
-        target_normal[0] / tn,
-        target_normal[1] / tn,
-        target_normal[2] / tn,
-    ];
-    let mut best: Option<ProjectionCandidate> = None;
-    let mut nearest_opposing = f32::INFINITY;
-    for (face, tri) in source_indices.chunks_exact(3).enumerate() {
-        let a = source_positions[tri[0] as usize];
-        let b = source_positions[tri[1] as usize];
-        let c = source_positions[tri[2] as usize];
-        let ab = sub3(b, a);
-        let ac = sub3(c, a);
-        let face_n = normalize3(cross3(ab, ac));
-        if face_n.is_none() {
-            continue;
-        }
-        let n = face_n.unwrap();
-        let (q, bary) = closest_point_triangle(point, a, b, c);
-        let d2 = dot3(sub3(q, point), sub3(q, point));
-        if d2 > max_distance * max_distance {
-            continue;
-        }
-        let nd = dot3(target_normal, n);
-        if nd < -0.25 {
-            nearest_opposing = nearest_opposing.min(d2);
-        }
-        if best.is_none_or(|candidate| d2 < candidate.distance2) {
-            best = Some(ProjectionCandidate {
-                distance2: d2,
-                triangle: face as u32,
-                barycentric: bary,
-                position: q,
-                normal_dot: nd,
-            });
-        }
-    }
-    let Some(candidate) = best else {
-        return Err(AtlasBakeError::Unsupported(
-            "no source surface lies within the projection distance limit".into(),
-        ));
-    };
-    let ProjectionCandidate {
-        distance2: d2,
-        triangle,
-        barycentric,
-        position,
-        normal_dot,
-    } = candidate;
-    if normal_dot < 0.25 {
-        return Err(AtlasBakeError::Unsupported(
-            "nearest source surface fails the minimum facing-direction gate".into(),
-        ));
-    }
-    let distance = d2.sqrt();
-    let ambiguous = nearest_opposing.is_finite()
-        && (nearest_opposing.sqrt() - distance).abs() <= max_distance * 0.1;
-    Ok(SurfaceProjection {
-        triangle,
-        barycentric,
-        position,
-        distance,
-        normal_dot,
-        ambiguous,
-    })
-}
-
-#[cfg(test)]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-#[cfg(test)]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-#[cfg(test)]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-#[cfg(test)]
-fn normalize3(a: [f32; 3]) -> Option<[f32; 3]> {
-    let n = dot3(a, a).sqrt();
-    (n > 1e-12).then(|| [a[0] / n, a[1] / n, a[2] / n])
-}
-#[cfg(test)]
-fn closest_point_triangle(
-    p: [f32; 3],
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-) -> ([f32; 3], [f32; 3]) {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, [1.0, 0.0, 0.0]);
-    }
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (b, [0.0, 1.0, 0.0]);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return (add_scaled(a, ab, v), [1.0 - v, v, 0.0]);
-    }
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (c, [0.0, 0.0, 1.0]);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return (add_scaled(a, ac, w), [1.0 - w, 0.0, w]);
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return (add_scaled(b, sub3(c, b), w), [0.0, 1.0 - w, w]);
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    (add_scaled(add_scaled(a, ab, v), ac, w), [1.0 - v - w, v, w])
-}
-#[cfg(test)]
-fn add_scaled(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
 }
 
 /// Generate atlas UVs and rebake the supported embedded PBR textures.
@@ -481,7 +279,9 @@ pub fn bake_glb(
                     data.type_name
                 )));
             }
-            let mut remapped = Vec::with_capacity(native.xref.len() * data.element_size);
+            // glTF requires every vertex attribute element to start on 4 bytes.
+            let stride = data.element_size.next_multiple_of(4);
+            let mut remapped = Vec::with_capacity(native.xref.len() * stride);
             for source in &native.xref {
                 let start = (*source as usize)
                     .checked_mul(data.element_size)
@@ -491,10 +291,20 @@ pub fn bake_glb(
                     .filter(|end| *end <= data.bytes.len())
                     .ok_or_else(|| invalid(format!("attribute {semantic} is truncated")))?;
                 remapped.extend_from_slice(&data.bytes[start..end]);
+                remapped.resize(remapped.len().next_multiple_of(4), 0);
             }
             let view = append_view(&mut glb.document, &mut glb.binary, &remapped, Some(34962))?;
+            if stride != data.element_size {
+                glb.document["bufferViews"][view]["byteStride"] = json!(stride);
+            }
             let accessor =
                 append_accessor_like(&mut glb.document, accessor_index, view, native.xref.len())?;
+            if semantic == "POSITION" {
+                let (minimum, maximum) =
+                    position_bounds(native.xref.iter().map(|index| positions[*index as usize]));
+                glb.document["accessors"][accessor]["min"] = json!(minimum);
+                glb.document["accessors"][accessor]["max"] = json!(maximum);
+            }
             (view, accessor)
         };
         let _ = new_view;
@@ -543,8 +353,8 @@ pub fn bake_glb(
     )?;
     glb.document["meshes"][0]["primitives"][0]["indices"] = json!(new_indices);
 
-    // Clone image and texture records instead of modifying source resources that
-    // may be referenced by a different material elsewhere in the document.
+    // Append new image and texture records. Unrelated textures may share the
+    // source records, so only those left without a user are removed below.
     let base_view = append_view(
         &mut glb.document,
         &mut glb.binary,
@@ -568,6 +378,17 @@ pub fn bake_glb(
         json!(base_texture_index);
     glb.document["materials"][snapshot.material]["pbrMetallicRoughness"]["metallicRoughnessTexture"]
         ["index"] = json!(mr_texture_index);
+
+    let mut replaced_accessors = BTreeSet::new();
+    for value in attributes.values() {
+        replaced_accessors.insert(as_index(value, "attribute accessor")?);
+    }
+    replaced_accessors.extend(snapshot.index_accessor);
+    remove_replaced_resources(
+        &mut glb,
+        &replaced_accessors,
+        &BTreeSet::from([snapshot.base_texture, mr_texture]),
+    )?;
 
     if let Some(buffer) = glb
         .document
@@ -605,6 +426,146 @@ pub fn bake_glb(
         warnings,
     };
     Ok((glb.write()?, report))
+}
+
+/// Remove the accessors and textures that the bake replaced, and the images,
+/// buffer views and bytes that only they used. The validated profile has one
+/// primitive and one material, so nothing else can refer to an accessor or a
+/// texture. Resources that were already unused stay in the file.
+fn remove_replaced_resources(
+    glb: &mut Glb,
+    accessors: &BTreeSet<usize>,
+    textures: &BTreeSet<usize>,
+) -> Result<(), AtlasBakeError> {
+    let list = |document: &Value, name: &str| array(document, name).map(<[Value]>::to_vec);
+    let index_of = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+    let document = &glb.document;
+    let (old_accessors, kept_accessors) = partition(list(document, "accessors")?, accessors);
+    let (old_textures, mut kept_textures) = partition(list(document, "textures")?, textures);
+
+    let images_in_use: BTreeSet<_> = kept_textures
+        .iter()
+        .filter_map(|texture| index_of(texture, "source"))
+        .collect();
+    let images: BTreeSet<_> = old_textures
+        .iter()
+        .filter_map(|texture| index_of(texture, "source"))
+        .filter(|image| !images_in_use.contains(image))
+        .map(|image| image as usize)
+        .collect();
+    let (old_images, kept_images) = partition(list(document, "images")?, &images);
+
+    let views_of = |accessors: &[Value], images: &[Value]| -> BTreeSet<u64> {
+        let sparse = |accessor: &Value, part: &str| {
+            index_of(accessor.get("sparse")?.get(part)?, "bufferView")
+        };
+        let accessor_views = accessors.iter().flat_map(|accessor| {
+            [
+                index_of(accessor, "bufferView"),
+                sparse(accessor, "indices"),
+                sparse(accessor, "values"),
+            ]
+        });
+        let image_views = images.iter().map(|image| index_of(image, "bufferView"));
+        accessor_views.chain(image_views).flatten().collect()
+    };
+    let views: BTreeSet<_> = views_of(&old_accessors, &old_images)
+        .difference(&views_of(&kept_accessors, &kept_images))
+        .map(|view| *view as usize)
+        .collect();
+    let (_, mut kept_views) = partition(list(document, "bufferViews")?, &views);
+
+    if let Some((views, binary)) = compact_views(&kept_views, &glb.binary) {
+        kept_views = views;
+        glb.binary = binary;
+    }
+
+    for texture in &mut kept_textures {
+        shift_index(texture.get_mut("source"), &images);
+    }
+    let primitive = &mut glb.document["meshes"][0]["primitives"][0];
+    if let Some(attributes) = primitive["attributes"].as_object_mut() {
+        for accessor in attributes.values_mut() {
+            shift_index(Some(accessor), accessors);
+        }
+    }
+    shift_index(primitive.get_mut("indices"), accessors);
+    let pbr = &mut glb.document["materials"][0]["pbrMetallicRoughness"];
+    for slot in ["baseColorTexture", "metallicRoughnessTexture"] {
+        shift_index(pbr[slot].get_mut("index"), textures);
+    }
+    let shift_view = |value: &mut Value| shift_index(value.get_mut("bufferView"), &views);
+    let (mut kept_accessors, mut kept_images) = (kept_accessors, kept_images);
+    for accessor in &mut kept_accessors {
+        shift_view(accessor);
+        if let Some(sparse) = accessor.get_mut("sparse").and_then(Value::as_object_mut) {
+            sparse.values_mut().for_each(shift_view);
+        }
+    }
+    kept_images.iter_mut().for_each(shift_view);
+
+    glb.document["accessors"] = json!(kept_accessors);
+    glb.document["textures"] = json!(kept_textures);
+    glb.document["images"] = json!(kept_images);
+    glb.document["bufferViews"] = json!(kept_views);
+    Ok(())
+}
+
+/// Copy the bytes that `views` cover into a new buffer. Returns `None` if a view
+/// is out of range, or if overlapping views would make the buffer grow.
+fn compact_views(views: &[Value], binary: &[u8]) -> Option<(Vec<Value>, Vec<u8>)> {
+    let mut output = Vec::new();
+    let views = views
+        .iter()
+        .map(|view| {
+            let offset = optional_usize(view.get("byteOffset"), 0, "byteOffset").ok()?;
+            let length = as_usize(view.get("byteLength"), "byteLength").ok()?;
+            let bytes = binary.get(offset..offset.checked_add(length)?)?;
+            // Keep the alignment that accessors in the view rely on.
+            while output.len() % 4 != offset % 4 {
+                output.push(0);
+            }
+            if output.len() + length > binary.len() {
+                return None;
+            }
+            let mut view = view.clone();
+            view["byteOffset"] = json!(output.len());
+            output.extend_from_slice(bytes);
+            Some(view)
+        })
+        .collect::<Option<_>>()?;
+    Some((views, output))
+}
+
+/// Split a glTF array into the entries to remove and the entries to keep.
+fn partition(values: Vec<Value>, removed: &BTreeSet<usize>) -> (Vec<Value>, Vec<Value>) {
+    let (old, kept): (Vec<_>, Vec<_>) = values
+        .into_iter()
+        .enumerate()
+        .partition(|(index, _)| removed.contains(index));
+    let values = |entries: Vec<(usize, Value)>| entries.into_iter().map(|(_, value)| value);
+    (values(old).collect(), values(kept).collect())
+}
+
+/// Point a glTF index at the same entry after `removed` entries are gone.
+fn shift_index(value: Option<&mut Value>, removed: &BTreeSet<usize>) {
+    if let Some(value) = value
+        && let Some(index) = value.as_u64()
+    {
+        *value = json!(index - removed.range(..index as usize).count() as u64);
+    }
+}
+
+fn position_bounds(positions: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    positions.fold(
+        ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+        |(minimum, maximum), position| {
+            (
+                std::array::from_fn(|axis| minimum[axis].min(position[axis])),
+                std::array::from_fn(|axis| maximum[axis].max(position[axis])),
+            )
+        },
+    )
 }
 
 fn prepare_chart_mesh(
@@ -881,15 +842,15 @@ fn bake_with_projection(
         .get("doubleSided")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let normalized = if normal_rays {
-        Some(normalize_projection_frame(&source, target_positions)?)
+    // xatlas derives its texel density from the absolute surface area and drops
+    // faces near machine epsilon, so the asset's own units must not reach it.
+    let frame_extent = if normal_rays {
+        1.0
     } else {
-        None
+        CHART_COORDINATE_EXTENT
     };
-    let (source_positions, projection_target, distance_scale) = normalized.as_ref().map_or(
-        (source.positions.as_slice(), target_positions, 1.0),
-        |(source, target, scale)| (source.as_slice(), target.as_slice(), *scale),
-    );
+    let (source_positions, projection_target, distance_scale) =
+        normalize_projection_frame(&source, target_positions, frame_extent)?;
     let min_coverage = if normal_rays { 0.95 } else { 0.995 };
     let bake = if normal_rays {
         meshharbor_xatlas_sys::unwrap_and_bake_normal_rays
@@ -898,7 +859,7 @@ fn bake_with_projection(
     };
     let native = bake(
         meshharbor_xatlas_sys::AtlasInput {
-            positions: projection_target,
+            positions: &projection_target,
             normals: Some(target_normals),
             original_uv: &[],
             indices: target_indices,
@@ -910,7 +871,7 @@ fn bake_with_projection(
             padding: options.padding,
         },
         meshharbor_xatlas_sys::ProjectionSource {
-            positions: source_positions,
+            positions: &source_positions,
             uv: &source.uv,
             indices: &source.indices,
         },
@@ -1015,6 +976,7 @@ type ProjectionFrame = (Vec<[f32; 3]>, Vec<[f32; 3]>, f32);
 fn normalize_projection_frame(
     source: &ProjectionSourceMesh,
     target: &[[f32; 3]],
+    frame_extent: f64,
 ) -> Result<ProjectionFrame, AtlasBakeError> {
     let mut lower = [f64::INFINITY; 3];
     let mut upper = [f64::NEG_INFINITY; 3];
@@ -1041,7 +1003,8 @@ fn normalize_projection_frame(
     }
     let normalize = |position: &[f32; 3]| {
         std::array::from_fn(|axis| {
-            ((f64::from(position[axis]) - (upper[axis] + lower[axis]) * 0.5) / extent) as f32
+            ((f64::from(position[axis]) - (upper[axis] + lower[axis]) * 0.5) / extent
+                * frame_extent) as f32
         })
     };
     Ok((
@@ -1056,7 +1019,7 @@ fn normalize_projection_frame(
             )
             .collect(),
         target.iter().map(normalize).collect(),
-        extent as f32,
+        (extent / frame_extent) as f32,
     ))
 }
 
@@ -1128,8 +1091,7 @@ pub fn encode_projected_mesh_glb(bake: &ProjectedMeshBake) -> Result<Vec<u8>, At
     let mut position_bytes = Vec::with_capacity(vertex_count * 12);
     let mut normal_bytes = Vec::with_capacity(vertex_count * 12);
     let mut uv_bytes = Vec::with_capacity(vertex_count * 8);
-    let mut minimum = [f32::INFINITY; 3];
-    let mut maximum = [f32::NEG_INFINITY; 3];
+    let (minimum, maximum) = position_bounds(bake.positions.iter().copied());
     for (position, normal, uv) in bake
         .positions
         .iter()
@@ -1138,8 +1100,6 @@ pub fn encode_projected_mesh_glb(bake: &ProjectedMeshBake) -> Result<Vec<u8>, At
         .map(|((p, n), uv)| (p, n, uv))
     {
         for axis in 0..3 {
-            minimum[axis] = minimum[axis].min(position[axis]);
-            maximum[axis] = maximum[axis].max(position[axis]);
             position_bytes.extend_from_slice(&position[axis].to_le_bytes());
             normal_bytes.extend_from_slice(&normal[axis].to_le_bytes());
         }
@@ -1520,9 +1480,10 @@ fn validate_supported_profile(
         .ok_or_else(|| invalid("POSITION accessor is out of range"))?;
     let source_vertices = as_usize(position.get("count"), "POSITION count")?;
     if source_vertices == 0 || source_vertices > MAX_VERTICES {
-        return Err(unsupported(
-            "the mesh is empty or exceeds the 10M-vertex safety limit",
-        ));
+        return Err(unsupported(format!(
+            "the mesh is empty or exceeds the {}M-vertex safety limit",
+            MAX_VERTICES / 1_000_000
+        )));
     }
     if array(document, "materials")?.len() != 1 {
         return Err(unsupported("exactly one material is supported"));

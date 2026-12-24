@@ -1,7 +1,7 @@
 use super::{
     AtlasBakeError, AtlasBakeOptions, bake_glb, bake_normal_ray_projected_mesh,
     bake_projected_mesh, encode_projected_mesh_glb, extract_projection_source_mesh,
-    extract_texture_rebake_source, project_point_to_surface,
+    extract_texture_rebake_source,
 };
 use serde_json::{Value, json};
 
@@ -266,45 +266,6 @@ fn normal_ray_rejects_a_close_opposing_surface() {
     assert_eq!(projected, 0);
     assert!(attempted > 0);
     assert_eq!(projection_failure_count(&message, "ambiguous="), attempted);
-}
-
-#[test]
-fn surface_projection_reports_barycentrics_distance_and_ambiguity() {
-    let verts = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
-    let hit =
-        project_point_to_surface([0.25, 0.25, 0.1], [0., 0., 1.], &verts, &[0, 1, 2], 0.2).unwrap();
-    assert_eq!(hit.triangle, 0);
-    assert!((hit.distance - 0.1).abs() < 1e-5);
-    assert!((hit.barycentric[0] - 0.5).abs() < 1e-5);
-    assert!(!hit.ambiguous);
-    assert!(
-        project_point_to_surface([0.25, 0.25, 0.3], [0., 0., 1.], &verts, &[0, 1, 2], 0.2).is_err()
-    );
-    assert!(
-        project_point_to_surface([0.25, 0.25, 0.1], [0., 0., -1.], &verts, &[0, 1, 2], 0.2)
-            .is_err()
-    );
-}
-
-#[test]
-fn surface_projection_marks_close_opposing_shells_ambiguous() {
-    let verts = [
-        [0., 0., 0.],
-        [1., 0., 0.],
-        [0., 1., 0.],
-        [0., 0., 0.01],
-        [0., 1., 0.01],
-        [1., 0., 0.01],
-    ];
-    let hit = project_point_to_surface(
-        [0.25, 0.25, 0.005],
-        [0., 0., 1.],
-        &verts,
-        &[0, 1, 2, 3, 4, 5],
-        0.1,
-    )
-    .unwrap();
-    assert!(hit.ambiguous);
 }
 
 fn fixture(with_tangent: bool, with_normal_map: bool, with_color: bool) -> Vec<u8> {
@@ -629,8 +590,22 @@ fn atlas_rebakes_textures_and_preserves_non_uv_vertex_streams() {
     assert!(report.covered_texels > 0);
 
     let glb = super::Glb::parse(&output).unwrap();
-    assert_eq!(glb.document["images"].as_array().unwrap().len(), 4);
-    assert_eq!(glb.document["textures"].as_array().unwrap().len(), 4);
+    // The replaced streams and textures leave with the resources only they used.
+    for (list, length) in [
+        ("images", 2),
+        ("textures", 2),
+        ("accessors", 5),
+        ("bufferViews", 7),
+    ] {
+        assert_eq!(glb.document[list].as_array().unwrap().len(), length);
+    }
+    let used: u64 = glb.document["bufferViews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|view| view["byteLength"].as_u64().unwrap().next_multiple_of(4))
+        .sum();
+    assert_eq!(glb.binary.len() as u64, used);
     let primitive = &glb.document["meshes"][0]["primitives"][0];
     let color_accessor = primitive["attributes"]["COLOR_0"].as_u64().unwrap() as usize;
     let colors = super::read_accessor(&glb.document, &glb.binary, color_accessor).unwrap();
@@ -666,6 +641,149 @@ fn atlas_rebakes_textures_and_preserves_non_uv_vertex_streams() {
         .unwrap() as usize;
     let (start, length, _) = super::view_range(&glb.document, &glb.binary, new_base_view).unwrap();
     assert!(glb.binary[start..start + length].starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[test]
+fn unwrapped_output_can_be_rebaked_and_keeps_unrelated_resources() {
+    let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
+    // An unused texture shares the base-color image, and an unused sparse
+    // accessor shares the index buffer view.
+    glb.document["textures"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({ "source": 0, "name": "spare" }));
+    let pbr = &mut glb.document["materials"][0]["pbrMetallicRoughness"];
+    pbr["baseColorTexture"]["index"] = json!(1);
+    pbr["metallicRoughnessTexture"]["index"] = json!(2);
+    glb.document["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "componentType": 5126, "count": 4, "type": "SCALAR", "name": "spare",
+            "sparse": {
+                "count": 1,
+                "indices": { "bufferView": 3, "componentType": 5123 },
+                "values": { "bufferView": 0 }
+            }
+        }));
+    let source = glb.write().unwrap();
+    let options = AtlasBakeOptions {
+        resolution: 128,
+        padding: 4,
+    };
+    let (output, _) = bake_glb(&source, options).unwrap();
+    let result = super::Glb::parse(&output).unwrap();
+    let document = &result.document;
+    let bytes = |view: &Value| {
+        let view = view.as_u64().unwrap() as usize;
+        let (start, length, _) = super::view_range(document, &result.binary, view).unwrap();
+        &result.binary[start..start + length]
+    };
+
+    assert_eq!(document["textures"].as_array().unwrap().len(), 3);
+    assert_eq!(document["textures"][0]["name"], "spare");
+    let image = document["textures"][0]["source"].as_u64().unwrap() as usize;
+    assert_eq!(bytes(&document["images"][image]["bufferView"]), BASE_PNG);
+    let sparse = document["accessors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|accessor| accessor["name"] == "spare")
+        .map(|accessor| &accessor["sparse"])
+        .unwrap();
+    assert_eq!(bytes(&sparse["indices"]["bufferView"])[2..4], [1, 0]);
+    assert_eq!(bytes(&sparse["values"]["bufferView"]).len(), 48);
+
+    let (clean, _) = bake_glb(&fixture(false, false, false), options).unwrap();
+    let (mesh, has_mr) = extract_texture_rebake_source(&clean).unwrap();
+    assert!(has_mr && mesh.indices.len() == 6);
+    let (again, _) = bake_glb(&clean, options).unwrap();
+    assert!(again.len() <= clean.len() + 64);
+}
+
+#[test]
+fn rebaked_accessors_are_aligned_and_position_is_bounded() {
+    let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
+    let colors = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+    let view =
+        super::append_view(&mut glb.document, &mut glb.binary, &colors, Some(34962)).unwrap();
+    glb.document["buffers"][0]["byteLength"] = json!(glb.binary.len());
+    glb.document["accessors"].as_array_mut().unwrap().push(json!({
+        "bufferView": view, "componentType": 5121, "normalized": true, "count": 4, "type": "VEC3"
+    }));
+    glb.document["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(4);
+    let (output, report) = bake_glb(
+        &glb.write().unwrap(),
+        AtlasBakeOptions {
+            resolution: 128,
+            padding: 4,
+        },
+    )
+    .unwrap();
+    let result = super::Glb::parse(&output).unwrap();
+    let attributes = &result.document["meshes"][0]["primitives"][0]["attributes"];
+    let accessor = |semantic: &str| {
+        let index = attributes[semantic].as_u64().unwrap() as usize;
+        (index, &result.document["accessors"][index])
+    };
+
+    let (_, position) = accessor("POSITION");
+    assert_eq!(position["min"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(position["max"], json!([1.0, 1.0, 0.0]));
+
+    let (index, color) = accessor("COLOR_0");
+    let view = &result.document["bufferViews"][color["bufferView"].as_u64().unwrap() as usize];
+    assert_eq!(view["byteStride"], 4);
+    let stream = super::read_accessor(&result.document, &result.binary, index).unwrap();
+    assert_eq!(stream.count, report.output_vertices as usize);
+    assert!(
+        stream
+            .bytes
+            .chunks_exact(3)
+            .all(|color| colors.chunks_exact(3).any(|source| source == color))
+    );
+}
+
+#[test]
+fn projected_bake_does_not_depend_on_asset_units() {
+    let bake = |scale: f32| {
+        let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
+        let positions = super::decode_vec3(&glb.binary[..48])
+            .unwrap()
+            .into_iter()
+            .map(|position| position.map(|axis| axis * scale))
+            .collect::<Vec<_>>();
+        glb.binary[..48].copy_from_slice(&floats(positions.as_flattened()));
+        bake_projected_mesh(
+            &glb.write().unwrap(),
+            &positions,
+            &[[0.0, 0.0, 1.0]; 4],
+            &[0, 1, 2, 0, 2, 3],
+            AtlasBakeOptions {
+                resolution: 128,
+                padding: 4,
+            },
+            0.02,
+        )
+        .unwrap()
+        .report
+    };
+    let reference = bake(1.0);
+    for scale in [1e-4, 0.01, 1e4] {
+        let report = bake(scale);
+        assert_eq!(report.atlas_width, reference.atlas_width);
+        assert_eq!(report.atlas_height, reference.atlas_height);
+        let limit = reference.projection_distance_limit * scale;
+        assert!((report.projection_distance_limit / limit - 1.0).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn vertex_limit_message_states_the_limit_in_force() {
+    let mut glb = super::Glb::parse(&fixture(false, false, false)).unwrap();
+    glb.document["accessors"][0]["count"] = json!(super::MAX_VERTICES + 1);
+    let error = bake_glb(&glb.write().unwrap(), AtlasBakeOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("5M-vertex"), "{error}");
 }
 
 #[test]
