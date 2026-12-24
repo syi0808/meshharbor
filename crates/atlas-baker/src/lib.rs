@@ -617,9 +617,9 @@ fn extract_projection_source(
             let png = glb.png(image)?;
             if png.get(8..16) != Some(&b"\0\0\0\rIHDR"[..])
                 || png.get(16..24).is_none_or(|size| {
-                    size.chunks_exact(4).any(|axis| {
-                        !(1..=4096).contains(&u32::from_be_bytes(axis.try_into().unwrap()))
-                    })
+                    let (axes, _) = size.as_chunks::<4>();
+                    axes.iter()
+                        .any(|axis| !(1..=4096).contains(&u32::from_be_bytes(*axis)))
                 })
             {
                 return Err(unsupported(

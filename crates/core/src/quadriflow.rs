@@ -228,7 +228,7 @@ fn quad_mesh_preview_geometry(mesh: &QuadMesh) -> CoreResult<QuadPreviewGeometry
         )?);
     }
     let mut accumulated = vec![[0.0f64; 3]; mesh.positions.len()];
-    for triangle in triangle_indices.chunks_exact(3) {
+    for triangle in triangle_indices.as_chunks::<3>().0 {
         let a = point(mesh.positions[triangle[0] as usize]);
         let b = point(mesh.positions[triangle[1] as usize]);
         let c = point(mesh.positions[triangle[2] as usize]);
@@ -1049,7 +1049,7 @@ fn triangle_geometry_obj(positions: &[[f32; 3]], indices: &[u32]) -> CoreResult<
             ));
         }
     }
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         if triangle
             .iter()
             .any(|index| *index as usize >= positions.len())

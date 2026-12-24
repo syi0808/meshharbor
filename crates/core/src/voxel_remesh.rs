@@ -144,7 +144,7 @@ fn validate_raster_budget(
     resolution: u32,
 ) -> CoreResult<()> {
     let mut samples = 0;
-    for face in indices.chunks_exact(3) {
+    for face in indices.as_chunks::<3>().0 {
         let longest_edge_squared = [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])]
             .into_iter()
             .map(|(start, end)| {

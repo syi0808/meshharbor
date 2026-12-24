@@ -5,14 +5,13 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Elastic-2.0"
 repository = "https://github.com/syi0808/meshharbor"
 
 [workspace.dependencies]
 axum = "0.8.9"
 clap = { version = "4.5.61", features = ["derive", "env"] }
-futures-util = "0.3"
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 rmcp = { version = "3.9.0", features = ["server", "transport-io"] }
 schemars = "1"

@@ -387,7 +387,9 @@ fn unwrap_and_bake_internal(
     let result = unsafe {
         let uv_flat = std::slice::from_raw_parts(raw.uv, raw.vertex_count as usize * 2);
         let uv = uv_flat
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| [pair[0], pair[1]])
             .collect();
         let xref = std::slice::from_raw_parts(raw.xref, raw.vertex_count as usize).to_vec();

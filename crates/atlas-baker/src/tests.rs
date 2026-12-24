@@ -404,11 +404,11 @@ fn rebake_preserves_small_surfaces_and_reports_only_zero_area_triangles_removed(
             report.output_vertices as usize,
         )
         .unwrap();
-    assert!(output_positions.iter().all(|position| {
-        positions
-            .chunks_exact(3)
-            .any(|original| original == position)
-    }));
+    assert!(
+        output_positions
+            .iter()
+            .all(|position| { positions.as_chunks::<3>().0.contains(position) })
+    );
 
     let mut only_degenerate = glb;
     only_degenerate.binary[..48].fill(0);
@@ -618,10 +618,7 @@ fn atlas_rebakes_textures_and_preserves_non_uv_vertex_streams() {
         .iter()
         .map(|bytes| bytes.try_into().unwrap())
         .collect();
-    let expected_values: Vec<[u8; 16]> = expected
-        .chunks_exact(16)
-        .map(|bytes| bytes.try_into().unwrap())
-        .collect();
+    let (expected_values, _) = expected.as_chunks::<16>();
     assert_eq!(color_values.len(), 4);
     for color in color_values {
         assert!(expected_values.contains(&color));
@@ -735,11 +732,13 @@ fn rebaked_accessors_are_aligned_and_position_is_bounded() {
     assert_eq!(view["byteStride"], 4);
     let stream = result.accessor(index).unwrap().elements;
     assert_eq!(stream.count(), report.output_vertices as usize);
-    assert!(
-        stream
+    assert!(stream.iter().all(|color| {
+        colors
+            .as_chunks::<3>()
+            .0
             .iter()
-            .all(|color| colors.chunks_exact(3).any(|source| source == color))
-    );
+            .any(|source| source == color)
+    }));
 }
 
 #[test]

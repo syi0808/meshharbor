@@ -215,7 +215,9 @@ fn charts_smaller_than_a_texel_are_still_textured() {
         // Filter the texture at each face centre, as a renderer does.
         let darkened = result
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|face| {
                 let [(x, fx), (y, fy)] =
                     [(0, result.width), (1, result.height)].map(|(axis, size)| {
@@ -371,7 +373,7 @@ fn surface_projection_searches_every_bvh_node() {
         .flat_map(|y| (0..SIDE).map(move |x| y * (SIDE + 1) + x))
         .flat_map(|a| [a, a + 1, a + SIDE + 2, a, a + SIDE + 2, a + SIDE + 1])
         .collect();
-    for (face, corners) in indices.chunks_exact(3).enumerate() {
+    for (face, corners) in indices.as_chunks::<3>().0.iter().enumerate() {
         let [a, b, c] = [corners[0], corners[1], corners[2]].map(|i| positions[i as usize]);
         let center = std::array::from_fn(|axis| (a[axis] + b[axis] + c[axis]) / 3.0);
         let hit = project(center, [0.0, 0.0, 1.0], &positions, &indices, 0.5).unwrap();

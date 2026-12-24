@@ -25,7 +25,7 @@ Unsigned builds for Windows, macOS, and Linux are available as opt-in [GitHub Ac
 
 ### From source
 
-Install Rust/Cargo 1.88 or later and a C/C++ toolchain. The checkout includes the built Studio client, so you don't need Node.js, pnpm, or a separate frontend build to run it. See the [build and smoke guide](docs/embedded-studio-package-smoke.md) for additional Windows build requirements.
+Install Rust/Cargo 1.89 or later and a C/C++ toolchain. The checkout includes the built Studio client, so you don't need Node.js, pnpm, or a separate frontend build to run it. See the [build and smoke guide](docs/embedded-studio-package-smoke.md) for additional Windows build requirements.
 
 Clone the repository and start the local server:
 

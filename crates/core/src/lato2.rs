@@ -631,7 +631,7 @@ impl Frame {
 fn smooth_normals(geometry: &RemeshResponse) -> Vec<[f32; 3]> {
     let mut averages = vec![[0.0_f64; 3]; geometry.positions.len()];
     let mut fallback = averages.clone();
-    for triangle in geometry.indices.chunks_exact(3) {
+    for triangle in geometry.indices.as_chunks::<3>().0 {
         let first = geometry.positions[triangle[0] as usize].map(f64::from);
         let second = geometry.positions[triangle[1] as usize].map(f64::from);
         let third = geometry.positions[triangle[2] as usize].map(f64::from);
@@ -669,7 +669,7 @@ fn write_source_obj(path: &Path, positions: &[[f32; 3]], indices: &[u32]) -> Cor
     for [x, y, z] in positions {
         writeln!(file, "v {x} {y} {z}")?;
     }
-    for face in indices.chunks_exact(3) {
+    for face in indices.as_chunks::<3>().0 {
         writeln!(file, "f {} {} {}", face[0] + 1, face[1] + 1, face[2] + 1)?;
     }
     file.flush()?;
@@ -840,7 +840,7 @@ fn orient_closed_mesh(mesh: &mut RemeshResponse) -> CoreResult<()> {
     let mut edges: HashMap<_, (usize, bool, u8)> = HashMap::with_capacity(mesh.indices.len() / 2);
     // Each triangle has exactly three neighbors once the edge check passes.
     let mut neighbors = vec![[(0, false); 3]; face_count];
-    for (face, triangle) in mesh.indices.chunks_exact(3).enumerate() {
+    for (face, triangle) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         for side in 0..3 {
             let (from, to) = (triangle[side], triangle[(side + 1) % 3]);
             if from == to {

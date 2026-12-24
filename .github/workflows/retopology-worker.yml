@@ -44,10 +44,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libeigen3-dev libboost-dev
-          rustup toolchain install 1.93.1 --profile minimal
+          rustup toolchain install 1.100.1 --profile minimal
       - name: Check linked build with the pinned solver
         env:
           MESHHARBOR_QUADRIFLOW_SOURCE: ${{ github.workspace }}/native/quad
           MESHHARBOR_EIGEN_INCLUDE: /usr/include/eigen3
           MESHHARBOR_BOOST_INCLUDE: /usr/include
-        run: cargo +1.93.1 test --workspace --all-features --locked
+        run: cargo +1.100.1 test --workspace --all-features --locked
