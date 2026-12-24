@@ -3,7 +3,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use meshharbor_core::{CoreError, Job, JobState, Store, is_generation_operation};
+use axum::http::HeaderMap;
+use meshharbor_core::{
+    CoreError, Job, JobState, MODEL_GENERATION_OPERATION, Store, is_generation_operation,
+};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 
@@ -40,7 +44,49 @@ impl Work {
     }
 }
 
-type Permit = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+pub(crate) const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+const REMEMBERED_SUBMISSIONS: usize = 256;
+
+/// Identifies one user action, so repeating its request cannot pay twice.
+/// Keys only need to outlive a double click or a lost response, so they stay in
+/// memory; the prompt they are compared by is deliberately never stored.
+pub(crate) struct SubmissionKey {
+    key: String,
+    request: Value,
+}
+
+impl SubmissionKey {
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        request: &impl Serialize,
+    ) -> Result<Option<Self>, CoreError> {
+        let Some(value) = headers.get(IDEMPOTENCY_HEADER) else {
+            return Ok(None);
+        };
+        let key = value
+            .to_str()
+            .ok()
+            .filter(|key| {
+                (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "Idempotency-Key must contain 1 to 128 visible ASCII characters.".into(),
+                )
+            })?;
+        Ok(Some(Self {
+            key: key.to_owned(),
+            request: serde_json::to_value(request)?,
+        }))
+    }
+}
+
+pub(crate) enum Submission {
+    Started(Job, Option<Permit>),
+    Repeated(Job),
+}
+
+pub(crate) type Permit = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
 struct PendingJob {
     id: String,
@@ -52,6 +98,7 @@ struct Queue {
     closed: bool,
     local: VecDeque<PendingJob>,
     cloud: VecDeque<PendingJob>,
+    submissions: VecDeque<(SubmissionKey, String)>,
 }
 
 impl Queue {
@@ -169,6 +216,54 @@ impl JobScheduler {
         self.submit_work(store, operation, asset_id, parameters, work)
     }
 
+    /// Checking the key and creating the job share one lock, so simultaneous
+    /// repeats of a request cannot both create a job.
+    pub(crate) fn submit_generation(
+        &self,
+        store: &Store,
+        asset_id: Option<&str>,
+        parameters: &Value,
+        submission: Option<SubmissionKey>,
+    ) -> Result<Submission, CoreError> {
+        let work = if parameters["provider"].is_string() {
+            Work::Cloud
+        } else {
+            Work::Inference
+        };
+        let mut queue = self.queue.lock().expect("job queue mutex poisoned");
+        if let Some(submission) = &submission
+            && let Some((earlier, id)) = queue
+                .submissions
+                .iter()
+                .find(|(earlier, _)| earlier.key == submission.key)
+        {
+            if earlier.request != submission.request {
+                return Err(CoreError::Conflict(
+                    "This Idempotency-Key was already used for a different request.".into(),
+                ));
+            }
+            return store
+                .get_job(id)?
+                .map(Submission::Repeated)
+                .ok_or_else(|| CoreError::NotFound("The original job was not found.".into()));
+        }
+        let (job, permit) = self.submit_locked(
+            &mut queue,
+            store,
+            MODEL_GENERATION_OPERATION,
+            asset_id,
+            parameters,
+            work,
+        )?;
+        if let Some(submission) = submission {
+            if queue.submissions.len() == REMEMBERED_SUBMISSIONS {
+                queue.submissions.pop_front();
+            }
+            queue.submissions.push_back((submission, job.id.clone()));
+        }
+        Ok(Submission::Started(job, permit))
+    }
+
     fn submit_work(
         &self,
         store: &Store,
@@ -178,6 +273,18 @@ impl JobScheduler {
         work: Work,
     ) -> Result<(Job, Option<Permit>), CoreError> {
         let mut queue = self.queue.lock().expect("job queue mutex poisoned");
+        self.submit_locked(&mut queue, store, operation, asset_id, parameters, work)
+    }
+
+    fn submit_locked(
+        &self,
+        queue: &mut Queue,
+        store: &Store,
+        operation: &str,
+        asset_id: Option<&str>,
+        parameters: &Value,
+        work: Work,
+    ) -> Result<(Job, Option<Permit>), CoreError> {
         if queue.closed {
             return Err(CoreError::Conflict("MeshHarbor is shutting down.".into()));
         }
@@ -411,6 +518,69 @@ mod tests {
         asset.metadata["triangles"] = serde_json::json!(2);
         asset.byte_size = 4 * 1024 * 1024 + 1;
         assert!(Work::edit("mesh.cleanup", &asset) == Work::Exclusive);
+    }
+
+    #[test]
+    fn repeating_a_keyed_generation_returns_the_first_job() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let scheduler = JobScheduler::owned("test".into());
+        let parameters = serde_json::json!({"provider":"meshy"});
+        let submit = |key: Option<&str>, prompt: &str| {
+            let mut headers = HeaderMap::new();
+            if let Some(key) = key {
+                headers.insert(IDEMPOTENCY_HEADER, key.parse().unwrap());
+            }
+            let key = SubmissionKey::from_headers(&headers, &prompt)?;
+            scheduler.submit_generation(&store, None, &parameters, key)
+        };
+        let start = |key, prompt| match submit(key, prompt).unwrap() {
+            Submission::Started(job, _) => job.id,
+            Submission::Repeated(_) => panic!("expected a new job"),
+        };
+        let first = std::thread::scope(|scope| {
+            let clicks: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| submit(Some("click"), "a cup").unwrap()))
+                .collect();
+            let mut started = Vec::new();
+            let mut repeated = Vec::new();
+            for click in clicks {
+                match click.join().unwrap() {
+                    Submission::Started(job, _) => started.push(job.id),
+                    Submission::Repeated(job) => repeated.push(job.id),
+                }
+            }
+            assert_eq!((started.len(), repeated.len()), (1, 7));
+            assert!(repeated.iter().all(|id| *id == started[0]));
+            started.remove(0)
+        });
+        assert_eq!(store.list_jobs(50).unwrap().len(), 1);
+        assert!(matches!(
+            submit(Some("click"), "a bowl"),
+            Err(CoreError::Conflict(_))
+        ));
+        // Asking for the same model again on purpose uses another key, or none.
+        let others = [
+            start(Some("again"), "a cup"),
+            start(None, "a cup"),
+            start(None, "a cup"),
+        ];
+        assert!(!others.contains(&first));
+        assert_eq!(store.list_jobs(50).unwrap().len(), 4);
+        for key in ["", "two words", &"k".repeat(129)] {
+            assert!(matches!(
+                submit(Some(key), "a cup"),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+        for number in 0..REMEMBERED_SUBMISSIONS {
+            let key = format!("key-{number}");
+            submit(Some(&key), "a cup").unwrap();
+        }
+        assert_eq!(
+            scheduler.queue.lock().unwrap().submissions.len(),
+            REMEMBERED_SUBMISSIONS
+        );
     }
 
     #[tokio::test]

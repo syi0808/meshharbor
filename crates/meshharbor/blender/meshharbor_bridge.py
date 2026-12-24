@@ -23,10 +23,13 @@ bl_info = {
 }
 
 SERVER = "http://127.0.0.1:7432"
+# MeshHarbor fills this in for its own data directory. Keep it private.
+ACCESS_KEY = ""
 MAX_BYTES = 512 * 1024 * 1024
 HEADERS = {
     "Content-Type": "application/json",
     "X-MeshHarbor-Blender": "local-addon-v1",
+    "X-MeshHarbor-Blender-Key": ACCESS_KEY,
 }
 BRIDGE = None
 

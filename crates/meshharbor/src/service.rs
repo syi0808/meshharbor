@@ -12,6 +12,9 @@ pub(crate) enum ServiceCommand {
         /// Loopback socket for Studio and the REST API.
         #[arg(long, default_value = crate::DEFAULT_LISTEN)]
         listen: SocketAddr,
+        /// Require the API token from Studio and the Blender add-on as well.
+        #[arg(long)]
+        require_auth: bool,
     },
     /// Start the installed background service now.
     Start,
@@ -91,11 +94,17 @@ mod unix {
     pub(super) fn run(command: ServiceCommand, root: &Path) -> io::Result<()> {
         let path = platform::definition_path()?;
         match command {
-            ServiceCommand::Install { listen } => {
+            ServiceCommand::Install {
+                listen,
+                require_auth,
+            } => {
                 validate_listen(listen)?;
                 let binary = env::current_exe()?;
                 let root = std::path::absolute(root)?;
-                install_definition(&path, &platform::definition(&binary, &root, listen)?)?;
+                install_definition(
+                    &path,
+                    &platform::definition(&binary, &root, listen, require_auth)?,
+                )?;
                 platform::enable(&path)?;
                 println!(
                     "Installed {}. Run 'meshharbor service start' to start it now.",
@@ -201,6 +210,17 @@ mod unix {
             if existing == definition {
                 return Ok(());
             }
+            // The same service, installed before these settings were added.
+            let earlier = definition
+                .replace("UMask=0077\n", "")
+                .replace("<key>ExitTimeOut</key><integer>90</integer>\n", "");
+            if existing == earlier {
+                let parent = path.parent().expect("service file has a parent");
+                let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+                pending.write_all(definition.as_bytes())?;
+                pending.persist(path)?;
+                return Ok(());
+            }
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "The installed service uses a different configuration. Run 'meshharbor service uninstall' before reinstalling.",
@@ -242,9 +262,15 @@ mod unix {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn systemd_definition(binary: &Path, root: &Path, listen: SocketAddr) -> io::Result<String> {
+    fn systemd_definition(
+        binary: &Path,
+        root: &Path,
+        listen: SocketAddr,
+        require_auth: bool,
+    ) -> io::Result<String> {
         let command = systemd_command_prefix(binary, root)?;
         let listen = systemd_quote(&listen.to_string());
+        let auth = if require_auth { " --require-auth" } else { "" };
         Ok(format!(
             "{UNIT_HEADER}\n\
              [Unit]\n\
@@ -252,10 +278,11 @@ mod unix {
              \n\
              [Service]\n\
              Type=exec\n\
-             {command}\"{listen}\"\n\
+             {command}\"{listen}\"{auth}\n\
              Restart=always\n\
              RestartSec=5s\n\
              KillMode=mixed\n\
+             UMask=0077\n\
              \n\
              [Install]\n\
              WantedBy=default.target\n"
@@ -280,8 +307,9 @@ mod unix {
             binary: &Path,
             root: &Path,
             listen: SocketAddr,
+            require_auth: bool,
         ) -> io::Result<String> {
-            systemd_definition(binary, root, listen)
+            systemd_definition(binary, root, listen, require_auth)
         }
 
         pub(super) fn matches_installation(
@@ -347,9 +375,15 @@ mod unix {
         binary: &Path,
         root: &Path,
         listen: SocketAddr,
+        require_auth: bool,
         log: &Path,
     ) -> io::Result<String> {
         let command = launchd_command_prefix(binary, root)?;
+        let auth = if require_auth {
+            "<string>--require-auth</string>"
+        } else {
+            ""
+        };
         let log = launchd_xml(path_text(log)?);
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -358,9 +392,10 @@ mod unix {
              <plist version=\"1.0\">\n\
              <dict>\n\
              <key>Label</key><string>{label}</string>\n\
-             {command}<string>{listen}</string>\n\
+             {command}<string>{listen}</string>{auth}\n\
              </array>\n\
              <key>KeepAlive</key><true/>\n\
+             <key>ExitTimeOut</key><integer>90</integer>\n\
              <key>Umask</key><string>077</string>\n\
              <key>StandardErrorPath</key><string>{log}</string>\n\
              </dict>\n\
@@ -390,8 +425,9 @@ mod unix {
             binary: &Path,
             root: &Path,
             listen: SocketAddr,
+            require_auth: bool,
         ) -> io::Result<String> {
-            launchd_definition(LABEL, binary, root, listen, &log_path()?)
+            launchd_definition(LABEL, binary, root, listen, require_auth, &log_path()?)
         }
 
         pub(super) fn matches_installation(
@@ -485,8 +521,11 @@ mod unix {
                 Path::new(r#"/home/name/bin 100%/mesh"harbor"#),
                 Path::new(r#"/home/name/data ${HOME}\cache"#),
                 "[::1%1]:12345".parse().unwrap(),
+                false,
             )
             .unwrap();
+            assert!(definition.contains("\nUMask=0077\n"));
+            assert!(!definition.contains("--require-auth"));
             assert!(definition.contains(
                 r#"ExecStart=":/home/name/bin 100%%/mesh\"harbor" --data-dir "/home/name/data ${HOME}\\cache" serve --listen "[::1%%1]:12345""#
             ));
@@ -494,22 +533,39 @@ mod unix {
                 systemd_definition(
                     Path::new("/bin/meshharbor"),
                     Path::new("/data\n[Service]"),
-                    "127.0.0.1:7432".parse().unwrap()
+                    "127.0.0.1:7432".parse().unwrap(),
+                    false,
                 )
                 .is_err()
             );
+            let (binary, root) = (Path::new("/bin/meshharbor"), Path::new("/data"));
+            let listen = "127.0.0.1:7432".parse().unwrap();
+            let definition = systemd_definition(binary, root, listen, true).unwrap();
+            assert!(definition.contains("--listen \"127.0.0.1:7432\" --require-auth\n"));
+            // Uninstall recognizes the service with and without the option.
+            assert!(definition.contains(&systemd_command_prefix(binary, root).unwrap()));
         }
 
         #[test]
         fn launchd_preserves_argument_boundaries_and_escapes_xml() {
-            let definition = launchd_definition(
-                "io.meshharbor.serve",
-                Path::new("/Users/name/bin/meshharbor"),
-                Path::new("/Users/name/a & <b>"),
-                "[::1]:7432".parse().unwrap(),
-                Path::new("/Users/name/serve.log"),
-            )
-            .unwrap();
+            let definition = |require_auth| {
+                launchd_definition(
+                    "io.meshharbor.serve",
+                    Path::new("/Users/name/bin/meshharbor"),
+                    Path::new("/Users/name/a & <b>"),
+                    "[::1]:7432".parse().unwrap(),
+                    require_auth,
+                    Path::new("/Users/name/serve.log"),
+                )
+                .unwrap()
+            };
+            assert!(
+                definition(true).contains(
+                    "<string>[::1]:7432</string><string>--require-auth</string>\n</array>"
+                )
+            );
+            let definition = definition(false);
+            assert!(!definition.contains("--require-auth"));
             assert!(definition.contains(
                 "<string>--data-dir</string><string>/Users/name/a &amp; &lt;b&gt;</string>"
             ));
@@ -530,6 +586,41 @@ mod unix {
             fs::write(&path, "manual config").unwrap();
             assert!(install_definition(&path, &definition).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), "manual config");
+        }
+
+        #[test]
+        fn reinstalling_updates_a_definition_from_an_earlier_version() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("meshharbor.service");
+            let (binary, root) = (Path::new("/bin/meshharbor"), Path::new("/data"));
+            let listen = "127.0.0.1:7432".parse().unwrap();
+            let definitions = |require_auth| {
+                [
+                    systemd_definition(binary, root, listen, require_auth).unwrap(),
+                    launchd_definition(
+                        "io.meshharbor.serve",
+                        binary,
+                        root,
+                        listen,
+                        require_auth,
+                        Path::new("/serve.log"),
+                    )
+                    .unwrap(),
+                ]
+            };
+            for (current, with_auth) in definitions(false).into_iter().zip(definitions(true)) {
+                let earlier: String = current
+                    .split_inclusive('\n')
+                    .filter(|line| !line.contains("UMask") && !line.contains("ExitTimeOut"))
+                    .collect();
+                assert_ne!(earlier, current);
+                fs::write(&path, &earlier).unwrap();
+                // Turning on authentication is still a different configuration.
+                assert!(install_definition(&path, &with_auth).is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), earlier);
+                install_definition(&path, &current).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), current);
+            }
         }
     }
 }

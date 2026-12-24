@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::{
+    access::{SECRET_FILES, SECRETS_DIR},
     cloud_generation::CREDENTIALS_DIR,
     data_dir_lock::{DataDirLock, RUNTIME_LOCK_FILE, SERVICE_LOCK_FILE},
     service,
@@ -133,9 +134,13 @@ fn validate_entries(root: &Path, allow_service_log: bool) -> io::Result<Vec<(Pat
                     entries.push((entry.path(), true));
                     metadata.is_dir()
                 }
+                Some(SECRETS_DIR) if metadata.is_dir() => {
+                    entries.push((entry.path(), true));
+                    contains_only(&entry.path(), &SECRET_FILES)?
+                }
                 Some("service") if allow_service_log && metadata.is_dir() => {
                     entries.push((entry.path(), true));
-                    service_log_directory(&entry.path())?
+                    contains_only(&entry.path(), &["serve.log"])?
                 }
                 _ => false,
             };
@@ -147,9 +152,10 @@ fn validate_entries(root: &Path, allow_service_log: bool) -> io::Result<Vec<(Pat
         }
     }
     if !has_database
-        && entries
-            .iter()
-            .any(|(path, _)| path.file_name().is_some_and(|name| name != "service"))
+        && entries.iter().any(|(path, _)| {
+            path.file_name()
+                .is_some_and(|name| name != "service" && name != SECRETS_DIR)
+        })
     {
         return Err(io::Error::other(format!(
             "No MeshHarbor database found in {}. Refusing to delete an unrecognized data directory.",
@@ -159,11 +165,15 @@ fn validate_entries(root: &Path, allow_service_log: bool) -> io::Result<Vec<(Pat
     Ok(entries)
 }
 
-fn service_log_directory(directory: &Path) -> io::Result<bool> {
+/// These names are too common to delete a directory by its name alone.
+fn contains_only(directory: &Path, files: &[&str]) -> io::Result<bool> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let metadata = fs::symlink_metadata(entry.path())?;
-        if entry.file_name() != "serve.log" || !metadata.is_file() || is_link(&metadata) {
+        if !files.iter().any(|name| entry.file_name() == *name)
+            || !metadata.is_file()
+            || is_link(&metadata)
+        {
             return Ok(false);
         }
     }

@@ -10,7 +10,9 @@ use meshharbor_core::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::task;
+use tokio::{sync::Notify, task};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Serialize)]
 struct Status {
@@ -30,11 +32,14 @@ impl Status {
 }
 
 #[derive(Clone)]
-pub(crate) struct HuggingFaceStatuses(Arc<Mutex<[(Status, u64); 2]>>);
+pub(crate) struct HuggingFaceStatuses(Arc<Mutex<[(Status, u64); 2]>>, Arc<Notify>);
 
 impl Default for HuggingFaceStatuses {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new([(Status::CHECKING, 0); 2])))
+        Self(
+            Arc::new(Mutex::new([(Status::CHECKING, 0); 2])),
+            Arc::default(),
+        )
     }
 }
 
@@ -42,23 +47,20 @@ impl HuggingFaceStatuses {
     pub(crate) fn start(&self, root: &Path) {
         let statuses = self.clone();
         let root = root.to_path_buf();
-        task::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                let root = root.clone();
-                let statuses = statuses.clone();
-                let _ = task::spawn_blocking(move || {
-                    for profile in [Pixal3dProfile::Mlx, Pixal3dProfile::Cuda] {
-                        statuses.refresh(&root, profile);
-                    }
-                })
-                .await;
-            }
-        });
+        task::spawn(refresh_on_demand(
+            self.1.clone(),
+            REFRESH_INTERVAL,
+            move || {
+                for profile in [Pixal3dProfile::Mlx, Pixal3dProfile::Cuda] {
+                    statuses.refresh(&root, profile);
+                }
+            },
+        ));
     }
 
     pub(crate) fn decorate(&self, runtime: &mut RuntimeDoctor) {
+        // Wakes the checker only if it is idle and the last result has expired.
+        self.1.notify_waiters();
         let statuses = self.0.lock().expect("Hugging Face status mutex poisoned");
         for backend in &mut runtime.model_backends {
             if let Some(profile) = backend["id"].as_str().and_then(|id| {
@@ -154,6 +156,21 @@ impl HuggingFaceStatuses {
     }
 }
 
+/// Each check starts Python and contacts Hugging Face. Check once at startup,
+/// then only while a client is reading the result, and never more than once per
+/// interval. An idle server makes no requests.
+async fn refresh_on_demand(
+    requested: Arc<Notify>,
+    interval: Duration,
+    check: impl Fn() + Clone + Send + 'static,
+) {
+    loop {
+        let _ = task::spawn_blocking(check.clone()).await;
+        tokio::time::sleep(interval).await;
+        requested.notified().await;
+    }
+}
+
 fn account_status(
     root: &Path,
     profile: Pixal3dProfile,
@@ -207,5 +224,33 @@ pub(crate) fn check_access(root: &Path, profile: Pixal3dProfile) -> CoreResult<H
     match profile {
         Pixal3dProfile::Mlx => Pixal3dRuntimeManager::new(root).huggingface_model_access(),
         Pixal3dProfile::Cuda => Pixal3dCudaRuntimeManager::new(root).huggingface_model_access(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn checks_stop_while_nobody_reads_the_status() {
+        let requested = Arc::new(Notify::new());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let count = checks.clone();
+        let worker = tokio::spawn(refresh_on_demand(
+            requested.clone(),
+            Duration::from_millis(20),
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(checks.load(Ordering::Relaxed), 1, "only the startup check");
+        for _ in 0..5 {
+            requested.notify_waiters();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(checks.load(Ordering::Relaxed), 2, "reads share one check");
+        worker.abort();
     }
 }

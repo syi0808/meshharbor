@@ -33,13 +33,21 @@ pub(super) fn run(command: ServiceCommand, root: &Path) -> io::Result<()> {
         ServiceCommand::Uninstall => "uninstall",
     };
     let mut task = task_command(operation)?;
-    if let ServiceCommand::Install { listen } = command {
+    if let ServiceCommand::Install {
+        listen,
+        require_auth,
+    } = command
+    {
         validate_listen(listen)?;
         let binary = env::current_exe()?;
         let root = std::path::absolute(root)?;
         task.env("MESHHARBOR_TASK_BINARY", task_path(&binary)?).env(
             "MESHHARBOR_TASK_ARGUMENTS",
-            format!("--data-dir {} serve --listen {listen}", quoted_path(&root)?),
+            format!(
+                "--data-dir {} serve --listen {listen}{}",
+                quoted_path(&root)?,
+                if require_auth { " --require-auth" } else { "" }
+            ),
         );
     }
     run_task(task, operation)
@@ -158,6 +166,7 @@ impl StopEvent {
 pub(crate) async fn serve(
     root: &Path,
     listen: SocketAddr,
+    require_auth: bool,
     id: Uuid,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_listen(listen)?;
@@ -178,7 +187,7 @@ pub(crate) async fn serve(
         if unsafe { FreeConsole() } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        crate::serve(root, listen, stop.wait(), |message| {
+        crate::serve(root, listen, require_auth, stop.wait(), |message| {
             tracing::info!("{message}")
         })
         .await

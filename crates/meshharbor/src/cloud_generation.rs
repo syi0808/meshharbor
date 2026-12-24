@@ -1420,7 +1420,6 @@ mod tests {
                 "mesh.cleanup",
                 json!({}),
             )
-            .await
             .unwrap();
             assert_eq!(local_job.state, JobState::Running);
             loop {

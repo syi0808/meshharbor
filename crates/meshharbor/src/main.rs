@@ -1,9 +1,9 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
+use access::{ApiAccess, ApiToken, authenticate, is_api_path};
 use axum::http::Method;
 use axum::{
     Extension, Json, Router,
-    body::Bytes,
     extract::DefaultBodyLimit,
     extract::rejection::JsonRejection,
     extract::{Path, Query, Request, State},
@@ -12,9 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand};
 use huggingface_status::HuggingFaceStatuses;
-use job_scheduler::JobScheduler;
+use job_scheduler::{JobScheduler, Submission, SubmissionKey};
 use meshharbor_core::{
     CoreError, GenerationInput, GenerationOptions, MAX_ASSET_BYTES, MODEL_GENERATION_OPERATION,
     OperationCore, Pixal3dProfile, RuntimeJobKind,
@@ -33,6 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 include!(concat!(env!("OUT_DIR"), "/studio_assets.rs"));
 
+mod access;
 mod actions;
 mod asset_export;
 mod blender_bridge;
@@ -76,6 +78,10 @@ enum Command {
     Serve {
         #[arg(long, default_value = DEFAULT_LISTEN)]
         listen: SocketAddr,
+        /// Require the API token from Studio and the Blender add-on as well.
+        /// Use this if other people have accounts on this machine.
+        #[arg(long, env = "MESHHARBOR_REQUIRE_AUTH", value_parser = clap::builder::BoolishValueParser::new())]
+        require_auth: bool,
         #[cfg(windows)]
         #[arg(long, hide = true)]
         background_id: Option<uuid::Uuid>,
@@ -341,7 +347,7 @@ impl McpServer {
                 }
                 let server = engine_client::configured_address()?;
                 Ok(serde_json::to_value(
-                    blender_bridge::install_local(server).await?,
+                    blender_bridge::install_local(&self.data_dir, server).await?,
                 )?)
             }
             .await,
@@ -664,6 +670,7 @@ fn open_operation_core(root: &std::path::Path) -> Result<OperationCore, CoreErro
 async fn serve(
     root: &std::path::Path,
     listen: SocketAddr,
+    require_auth: bool,
     shutdown: impl Future<Output = ()> + Send + 'static,
     report_startup: impl FnOnce(String),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -672,23 +679,23 @@ async fn serve(
             "Refusing non-loopback bind; remote listening is not implemented in this build.".into(),
         );
     }
-    let token = resolve_api_token(std::env::var("MESHHARBOR_API_TOKEN"))?;
+    let configured_token = std::env::var("MESHHARBOR_API_TOKEN");
     let listener = TcpListener::bind(listen).await?;
     let listen = listener.local_addr()?;
     let jobs = open_job_service(root).await?;
     let state = &jobs.state;
+    let token = ApiToken::resolve(configured_token, require_auth.then_some(root))?;
+    let access = if require_auth {
+        ApiAccess::required(token.value().into(), access::blender_key(root)?)
+    } else {
+        ApiAccess::open(token.value().into())
+    };
     let statuses = HuggingFaceStatuses::default();
     let discovery = RuntimeDiscovery::start(state.core.clone(), statuses.clone());
-    let app = api_router_with_statuses(
-        state.clone(),
-        token.value.clone(),
-        statuses,
-        discovery.clone(),
-        listen,
-    );
+    let app = api_router_with_statuses(state.clone(), access, statuses, discovery.clone(), listen);
     report_startup(format!(
         "MeshHarbor REST API listening at http://{listen}; {}",
-        token_startup_log(&token)
+        token.startup_log(state.core.store().root())
     ));
     let shutdown_state = state.clone();
     let served = axum::serve(listener, app)
@@ -725,10 +732,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Command::Serve {
         listen,
+        require_auth,
         background_id: Some(id),
     } = &cli.command
     {
-        return service::windows::serve(&cli.data_dir, *listen, *id).await;
+        return service::windows::serve(&cli.data_dir, *listen, *require_auth, *id).await;
     }
 
     tracing_subscriber::fmt()
@@ -742,8 +750,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     match cli.command {
-        Command::Serve { listen, .. } => {
-            serve(&root, listen, shutdown_signal(), |message| {
+        Command::Serve {
+            listen,
+            require_auth,
+            ..
+        } => {
+            serve(&root, listen, require_auth, shutdown_signal(), |message| {
                 eprintln!("{message}")
             })
             .await?;
@@ -776,7 +788,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::InstallBlenderAddon { server } => {
-            let result = blender_bridge::install_local(server).await?;
+            let result = blender_bridge::install_local(&root, server).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Library { command } => {
@@ -964,9 +976,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 fn api_router(state: AppState, token: String) -> Router {
+    api_router_with_access(state, ApiAccess::open(token))
+}
+
+#[cfg(test)]
+fn api_router_with_access(state: AppState, access: ApiAccess) -> Router {
     api_router_with_statuses(
         state,
-        token,
+        access,
         HuggingFaceStatuses::default(),
         RuntimeDiscovery(tokio::sync::watch::channel(false).1),
         SocketAddr::from(([127, 0, 0, 1], 7432)),
@@ -975,7 +992,7 @@ fn api_router(state: AppState, token: String) -> Router {
 
 fn api_router_with_statuses(
     state: AppState,
-    token: String,
+    access: ApiAccess,
     statuses: HuggingFaceStatuses,
     discovery: RuntimeDiscovery,
     listen: SocketAddr,
@@ -1108,119 +1125,9 @@ fn api_router_with_statuses(
         ))
         .layer(Extension(discovery))
         .layer(Extension(statuses))
-        .layer(middleware::from_fn_with_state(token, authenticate))
+        .layer(Extension(access.clone()))
+        .layer(middleware::from_fn_with_state(access, authenticate))
         .with_state(state)
-}
-
-async fn authenticate(State(token): State<String>, request: Request, next: Next) -> Response {
-    const DASHBOARD_MARKER: &str = "local-ui-v1";
-    let path = request.uri().path();
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let host_ok = host.is_some_and(is_loopback_authority);
-    if path.starts_with("/api/v1/blender/client/") {
-        let headers = request.headers();
-        if host_ok
-            && request.method() == Method::POST
-            && ![
-                header::ORIGIN,
-                header::REFERER,
-                header::HeaderName::from_static("sec-fetch-site"),
-            ]
-            .iter()
-            .any(|name| headers.contains_key(name))
-            && headers
-                .get("x-meshharbor-blender")
-                .is_some_and(|value| value == "local-addon-v1")
-        {
-            return next.run(request).await;
-        }
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"A native loopback Blender client is required."})),
-        )
-            .into_response();
-    }
-    let origin_ok = request
-        .headers()
-        .get(header::ORIGIN)
-        .map(|value| {
-            value
-                .to_str()
-                .ok()
-                .zip(host)
-                .is_some_and(|(origin, authority)| is_same_http_origin(origin, authority))
-        })
-        .unwrap_or(true);
-    let authorization = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let bearer_authorized = authorization
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|provided| constant_time_equal(provided.as_bytes(), token.as_bytes()));
-    let origin_required = is_api_path(request.uri().path())
-        && request.method() != Method::GET
-        && request.method() != Method::HEAD
-        && authorization.is_none();
-    let origin_present = request.headers().contains_key(header::ORIGIN);
-    if !host_ok || !origin_ok || (origin_required && !origin_present) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"API requests require a loopback Host; tokenless state-changing requests require an exact same-origin Origin."})),
-        )
-            .into_response();
-    }
-    if !is_api_path(path) || path == "/api/v1/health" {
-        return next.run(request).await;
-    }
-    let authorized = bearer_authorized;
-    // The built-in Studio is same-origin with this loopback server. Its
-    // non-simple marker header prevents HTML forms and cross-origin simple
-    // requests from using the tokenless dashboard path. Exact Origin matching
-    // above also rejects local services on another port and DNS-rebinding hosts.
-    let origin_matches_host = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .zip(host)
-        .is_some_and(|(origin, authority)| is_same_http_origin(origin, authority));
-    // Browsers omit Origin on some same-origin GETs. Fetch Metadata supplies
-    // the browser-enforced provenance in that case; never use this exception
-    // for state-changing requests.
-    let same_origin_fetch = request
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok())
-        == Some("same-origin");
-    let safe_read = request.method() == Method::GET || request.method() == Method::HEAD;
-    let dashboard_authorized = request
-        .headers()
-        .get("x-meshharbor-dashboard")
-        .and_then(|value| value.to_str().ok())
-        == Some(DASHBOARD_MARKER)
-        && (origin_matches_host
-            || (safe_read && request.headers().get(header::ORIGIN).is_none() && same_origin_fetch));
-    let dashboard_only = path == "/api/v1/blender/install"
-        || path.starts_with("/api/v1/connections/cloud/")
-        || (request.method() == Method::POST
-            && path.starts_with("/api/v1/connections/huggingface/")
-            && path.split('/').count() == 6);
-    if dashboard_authorized || (authorized && !dashboard_only) {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": if dashboard_only {
-                "A same-origin Studio request is required."
-            } else {
-                "A valid bearer token or same-origin Studio request is required."
-            }})),
-        )
-            .into_response()
-    }
 }
 
 async fn api_studio_fallback(request: Request) -> Response {
@@ -1300,10 +1207,14 @@ async fn api_studio_fallback(request: Request) -> Response {
     with_studio_frame_guards((headers, body).into_response())
 }
 
+/// Studio loads only its own files and talks only to this server. Previews use
+/// blob URLs, and the mesh decoder is WebAssembly. Inline styles position the UI.
+const STUDIO_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 fn with_studio_frame_guards(mut response: Response) -> Response {
     response.headers_mut().insert(
-        header::HeaderName::from_static("content-security-policy"),
-        header::HeaderValue::from_static("frame-ancestors 'none'"),
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(STUDIO_CSP),
     );
     response.headers_mut().insert(
         header::HeaderName::from_static("x-frame-options"),
@@ -1312,9 +1223,14 @@ fn with_studio_frame_guards(mut response: Response) -> Response {
     response
 }
 
-async fn api_health() -> Json<Value> {
-    Json(json!({"status":"ok","service":"meshharbor"}))
+async fn api_health(Extension(access): Extension<ApiAccess>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "meshharbor",
+        "auth_required": access.is_required(),
+    }))
 }
+
 async fn api_runtime(
     State(state): State<AppState>,
     Extension(discovery): Extension<RuntimeDiscovery>,
@@ -1337,7 +1253,9 @@ async fn api_runtime_jobs(
     State(state): State<AppState>,
     Path(backend): Path<String>,
 ) -> Result<Json<Vec<meshharbor_core::Job>>, ApiError> {
-    Ok(Json(state.core.store().list_runtime_jobs(&backend)?))
+    Ok(Json(
+        blocking(move || state.core.store().list_runtime_jobs(&backend)).await?,
+    ))
 }
 
 fn retopology_options(target_quads: Option<u32>) -> meshharbor_core::QuadRetopologyOptions {
@@ -1543,11 +1461,13 @@ async fn api_start_model_environment(
         )
         .into());
     }
-    let job = start_runtime_job(
-        state.core,
-        state.scheduler,
-        RuntimeJobKind::EnvironmentSetup,
-    )
+    let job = blocking(move || {
+        start_runtime_job(
+            state.core,
+            state.scheduler,
+            RuntimeJobKind::EnvironmentSetup,
+        )
+    })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -1576,7 +1496,7 @@ async fn api_start_catalog_install(
             );
         }
     };
-    let job = start_runtime_job(state.core, state.scheduler, kind).await?;
+    let job = blocking(move || start_runtime_job(state.core, state.scheduler, kind)).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 async fn api_operations(
@@ -1604,13 +1524,15 @@ async fn api_simplify(
     Path(asset_id): Path<String>,
     Json(body): Json<actions::SimplifyMesh>,
 ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
-    let job = start_simplify_job(
-        state.core,
-        state.scheduler,
-        &asset_id,
-        body.target_triangles,
-        body.max_error,
-    )
+    let job = blocking(move || {
+        start_simplify_job(
+            state.core,
+            state.scheduler,
+            &asset_id,
+            body.target_triangles,
+            body.max_error,
+        )
+    })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -1623,13 +1545,15 @@ macro_rules! mesh_endpoint {
             Json(body): Json<$options>,
         ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
             let parameters = serde_json::to_value(body).map_err(CoreError::from)?;
-            let job = start_mesh_operation_job(
-                state.core,
-                state.scheduler,
-                &asset_id,
-                $operation,
-                parameters,
-            )
+            let job = blocking(move || {
+                start_mesh_operation_job(
+                    state.core,
+                    state.scheduler,
+                    &asset_id,
+                    $operation,
+                    parameters,
+                )
+            })
             .await?;
             Ok((StatusCode::ACCEPTED, Json(job)))
         }
@@ -1659,13 +1583,23 @@ mesh_endpoint!(
 async fn api_generate_model(
     State(state): State<AppState>,
     Extension(discovery): Extension<RuntimeDiscovery>,
+    headers: HeaderMap,
     Json(body): Json<actions::GenerateModel>,
 ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
+    let submission = SubmissionKey::from_headers(&headers, &body)?;
     if cloud_catalog::Model::for_backend(&body.parameters.backend_id).is_none() {
         discovery.wait().await;
     }
-    let job =
-        start_generation_job(state.core, state.scheduler, body.input, body.parameters).await?;
+    let job = blocking(move || {
+        start_generation_job(
+            state.core,
+            state.scheduler,
+            body.input,
+            body.parameters,
+            submission,
+        )
+    })
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -1675,7 +1609,8 @@ async fn api_retry_job(
     Path(job_id): Path<String>,
     Json(confirmation): Json<actions::RetryJob>,
 ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
-    let saved = read_job_record(&state.core, &job_id)?;
+    let core = state.core.clone();
+    let saved = blocking(move || read_job_record(&core, &job_id)).await?;
     if !matches!(
         saved.state,
         meshharbor_core::JobState::Failed | meshharbor_core::JobState::Cancelled
@@ -1700,6 +1635,15 @@ async fn api_retry_job(
     {
         discovery.wait().await;
     }
+    let job = blocking(move || retry_job(state, saved, confirmation.confirm_download)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+fn retry_job(
+    state: AppState,
+    saved: meshharbor_core::Job,
+    confirm_download: bool,
+) -> Result<meshharbor_core::Job, CoreError> {
     let kind = match saved.operation.as_str() {
         "runtime.environment.setup" => Some(RuntimeJobKind::EnvironmentSetup),
         "runtime.pixal3d.cuda_install_multiview" => Some(RuntimeJobKind::CudaInstallMultiview),
@@ -1713,25 +1657,22 @@ async fn api_retry_job(
             return Err(CoreError::Conflict(
                 "GeoSAM2 is now installed in one job. Use Install model in Settings → Models."
                     .into(),
-            )
-            .into());
+            ));
         }
         _ => None,
     };
     let job = if let Some(kind) = kind {
-        if kind.downloads_weights() && !confirmation.confirm_download {
+        if kind.downloads_weights() && !confirm_download {
             return Err(CoreError::InvalidInput(
                 "Confirm the model download before retrying this installation.".into(),
-            )
-            .into());
+            ));
         }
-        start_runtime_job(state.core, state.scheduler, kind).await?
+        start_runtime_job(state.core, state.scheduler, kind)?
     } else {
         if saved.parameters["input_mode"] == "text" {
             return Err(CoreError::Conflict(
                 "Text prompts are not saved. Enter the prompt again in New model.".into(),
-            )
-            .into());
+            ));
         }
         let asset_id = saved
             .input_asset_id
@@ -1748,8 +1689,8 @@ async fn api_retry_job(
                     state.scheduler,
                     GenerationInput::Image { asset_id },
                     options,
-                )
-                .await?
+                    None,
+                )?
             }
             "mesh.simplify" => {
                 let options: actions::SimplifyMesh =
@@ -1760,8 +1701,7 @@ async fn api_retry_job(
                     &asset_id,
                     options.target_triangles,
                     options.max_error,
-                )
-                .await?
+                )?
             }
             operation @ ("mesh.cleanup"
             | "mesh.voxel_remesh"
@@ -1769,25 +1709,34 @@ async fn api_retry_job(
             | "render.optimize"
             | "mesh.compress"
             | "mesh.retopology"
-            | meshharbor_core::LATO2_OPERATION) => {
-                start_mesh_operation_job(
-                    state.core,
-                    state.scheduler,
-                    &asset_id,
-                    operation,
-                    parameters,
-                )
-                .await?
-            }
+            | meshharbor_core::LATO2_OPERATION) => start_mesh_operation_job(
+                state.core,
+                state.scheduler,
+                &asset_id,
+                operation,
+                parameters,
+            )?,
             _ => {
                 return Err(CoreError::OperationUnavailable(
                     "This recorded operation is no longer available for retry.".into(),
-                )
-                .into());
+                ));
             }
         }
     };
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    Ok(job)
+}
+
+/// SQLite can wait for a large write to finish, so keep it off async workers.
+/// Once started, the work completes even if the client disconnects. Submit a
+/// job and start its worker inside one call, so neither can happen alone.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
+) -> Result<T, CoreError> {
+    task::spawn_blocking(work).await.unwrap_or_else(|error| {
+        Err(CoreError::OperationUnavailable(format!(
+            "Server worker failed: {error}"
+        )))
+    })
 }
 
 fn read_job_history(
@@ -1815,14 +1764,15 @@ async fn api_list_jobs(
     Query(query): Query<JobHistoryQuery>,
 ) -> Result<Json<Vec<meshharbor_core::Job>>, ApiError> {
     let limit = query.limit.unwrap_or(50);
-    let jobs = if query.include_active.unwrap_or(false) || query.before.is_some() {
-        state
-            .core
-            .store()
-            .list_dashboard_jobs(limit, query.before.as_deref())?
-    } else {
-        read_job_history(&state.core, limit)?
-    };
+    let jobs = blocking(move || {
+        if query.include_active.unwrap_or(false) || query.before.is_some() {
+            let store = state.core.store();
+            store.list_dashboard_jobs(limit, query.before.as_deref())
+        } else {
+            read_job_history(&state.core, limit)
+        }
+    })
+    .await?;
     Ok(Json(jobs))
 }
 
@@ -1830,17 +1780,17 @@ async fn api_get_job(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> Result<Json<meshharbor_core::Job>, ApiError> {
-    Ok(Json(read_job_record(&state.core, &job_id)?))
+    Ok(Json(
+        blocking(move || read_job_record(&state.core, &job_id)).await?,
+    ))
 }
 
 async fn api_job_steps(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(state.core.store().job_steps(&job_id)?),
-    ))
+    let steps = blocking(move || state.core.store().job_steps(&job_id)).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(steps)))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1854,12 +1804,10 @@ async fn api_cancel_job(
     Path(job_id): Path<String>,
     Query(query): Query<CancelJobQuery>,
 ) -> Result<Json<meshharbor_core::Job>, ApiError> {
-    Ok(Json(cancel_job(
-        &state.core,
-        &state.scheduler,
-        &job_id,
-        query.queued_only,
-    )?))
+    let job =
+        blocking(move || cancel_job(&state.core, &state.scheduler, &job_id, query.queued_only))
+            .await?;
+    Ok(Json(job))
 }
 
 fn cancel_job(
@@ -1925,7 +1873,7 @@ fn finish_asset_worker(
     }
 }
 
-async fn start_simplify_job(
+fn start_simplify_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
     asset_id: &str,
@@ -1963,7 +1911,7 @@ async fn start_simplify_job(
     Ok(job)
 }
 
-async fn start_mesh_operation_job(
+fn start_mesh_operation_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
     asset_id: &str,
@@ -2002,11 +1950,12 @@ async fn start_mesh_operation_job(
     Ok(job)
 }
 
-async fn start_generation_job(
+fn start_generation_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
     input: GenerationInput,
     options: GenerationOptions,
+    submission: Option<SubmissionKey>,
 ) -> Result<meshharbor_core::Job, CoreError> {
     let cloud = cloud_catalog::Model::for_backend(&options.backend_id)
         .map(|model| {
@@ -2034,12 +1983,16 @@ async fn start_generation_job(
         }
     }
     parameters["input_mode"] = json!(input.mode());
-    let (job, reserved) = scheduler.submit(
+    let (job, reserved) = match scheduler.submit_generation(
         core.store(),
-        MODEL_GENERATION_OPERATION,
         input.asset_id(),
         &parameters,
-    )?;
+        submission,
+    )? {
+        Submission::Started(job, reserved) => (job, reserved),
+        // The first request already started a worker for this job.
+        Submission::Repeated(job) => return Ok(job),
+    };
     let job_id = job.id.clone();
     tokio::spawn(async move {
         let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
@@ -2104,7 +2057,7 @@ fn acquire_generation_runtime_lock(
     })
 }
 
-async fn start_runtime_job(
+fn start_runtime_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
     kind: RuntimeJobKind,
@@ -2442,96 +2395,6 @@ fn default_max_error() -> f32 {
     0.02
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApiTokenSource {
-    Generated,
-    Configured,
-}
-
-struct ApiToken {
-    value: String,
-    source: ApiTokenSource,
-}
-
-fn resolve_api_token(value: Result<String, std::env::VarError>) -> std::io::Result<ApiToken> {
-    match value {
-        Ok(value) if value.trim().is_empty() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "MESHHARBOR_API_TOKEN must not be empty or whitespace-only; unset it to generate a temporary token.",
-        )),
-        Ok(value) => Ok(ApiToken {
-            value,
-            source: ApiTokenSource::Configured,
-        }),
-        Err(std::env::VarError::NotPresent) => Ok(ApiToken {
-            value: uuid::Uuid::new_v4().to_string(),
-            source: ApiTokenSource::Generated,
-        }),
-        Err(std::env::VarError::NotUnicode(_)) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "MESHHARBOR_API_TOKEN must contain valid Unicode text.",
-        )),
-    }
-}
-
-fn token_startup_log(token: &ApiToken) -> String {
-    match token.source {
-        ApiTokenSource::Generated => format!("temporary bearer token: {}", token.value),
-        ApiTokenSource::Configured => {
-            "bearer token supplied via MESHHARBOR_API_TOKEN (value not logged)".to_string()
-        }
-    }
-}
-
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
-}
-
-fn is_loopback_authority(authority: &str) -> bool {
-    // Do not trim or loosely normalize Host: accepting whitespace or a suffix
-    // here makes DNS-rebinding and proxy ambiguity harder to reason about.
-    if matches!(
-        authority,
-        "localhost" | "localhost." | "127.0.0.1" | "[::1]" | "::1"
-    ) {
-        return true;
-    }
-    if authority
-        .parse::<SocketAddr>()
-        .is_ok_and(|address| address.ip().is_loopback())
-    {
-        return true;
-    }
-    authority.rsplit_once(':').is_some_and(|(host, port)| {
-        port.parse::<u16>().is_ok() && matches!(host, "localhost" | "localhost." | "127.0.0.1")
-    })
-}
-
-fn is_same_http_origin(origin: &str, authority: &str) -> bool {
-    origin.strip_prefix("http://") == Some(authority)
-}
-
-fn is_api_path(path: &str) -> bool {
-    path == "/api/v1" || path.starts_with("/api/v1/")
-}
-
-fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
     decode_base64_with_limit(encoded, MAX_ASSET_BYTES)
 }
@@ -2551,49 +2414,14 @@ fn decode_base64_with_limit(encoded: &str, max_decoded_bytes: usize) -> Result<V
         ));
     }
 
-    let mut output = Vec::with_capacity((raw.len() / 4 * 3).min(max_decoded_bytes));
-    for (block_index, block) in raw.as_chunks::<4>().0.iter().enumerate() {
-        let last = block_index + 1 == raw.len() / 4;
-        let mut values = [0u8; 4];
-        let mut padding = 0;
-        for (index, byte) in block.iter().enumerate() {
-            if *byte == b'=' {
-                if !last || index < 2 {
-                    return Err("Base64 padding is invalid.".into());
-                }
-                padding += 1;
-            } else {
-                if padding > 0 {
-                    return Err("Base64 data appears after padding.".into());
-                }
-                values[index] = base64_value(*byte)
-                    .ok_or_else(|| "Base64 contains a non-alphabet character.".to_string())?;
-            }
-        }
-        if padding > 2 {
-            return Err("Base64 padding is invalid.".into());
-        }
-        let bytes_to_append = 3 - padding;
-        if output
-            .len()
-            .checked_add(bytes_to_append)
-            .is_none_or(|length| length > max_decoded_bytes)
-        {
-            return Err(format!(
-                "Base64 asset exceeds the {max_decoded_bytes}-byte limit."
-            ));
-        }
-        let n = ((values[0] as u32) << 18)
-            | ((values[1] as u32) << 12)
-            | ((values[2] as u32) << 6)
-            | values[3] as u32;
-        output.push((n >> 16) as u8);
-        if padding < 2 {
-            output.push((n >> 8) as u8);
-        }
-        if padding == 0 {
-            output.push(n as u8);
-        }
+    let output = STANDARD
+        .decode(raw)
+        .map_err(|error| format!("Base64 input is invalid: {error}"))?;
+    // Four characters can hold up to two bytes more than the limit allows.
+    if output.len() > max_decoded_bytes {
+        return Err(format!(
+            "Base64 asset exceeds the {max_decoded_bytes}-byte limit."
+        ));
     }
     Ok(output)
 }

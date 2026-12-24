@@ -35,7 +35,7 @@ cd meshharbor
 cargo run --locked --bin meshharbor -- serve --listen 127.0.0.1:7432
 ```
 
-Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do not expose it through a public proxy.
+Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do not expose it through a public proxy. If other people have accounts on the computer, add [`--require-auth`](docs/rest-api.md#require-authentication).
 
 - **Open and refine a GLB:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
 - **Generate with a local model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
