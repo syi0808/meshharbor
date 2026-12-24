@@ -3,11 +3,18 @@ from pathlib import Path
 import re
 import unittest
 
+import quadriflow_candidate_inputs as candidate_inputs
+
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "quadriflow-candidate-build.yml"
 BUILD_WORKFLOW = WORKFLOWS / "quadriflow-candidate-build-reusable.yml"
 WINDOWS_REVERIFY_WORKFLOW = WORKFLOWS / "quadriflow-windows-reverify.yml"
+CANDIDATE_QA_WORKFLOWS = (
+    "quadriflow-linux-runtime-qa.yml",
+    "quadriflow-windows-archive-qa.yml",
+    "quadriflow-windows-reverify.yml",
+)
 BUILD_JOB_IDS = (
     "build_linux_primary",
     "build_linux_independent",
@@ -252,13 +259,12 @@ class CandidateWorkflowSecurityTests(unittest.TestCase):
                     f"block scalar at line {index + 1} has no indented body",
                 )
 
-    def test_fixed_windows_reverification_executes_only_after_verification(self):
+    def test_windows_reverification_executes_only_after_verification(self):
         workflow = WINDOWS_REVERIFY_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("pull_request:", workflow)
         self.assertNotIn("push:", workflow)
         self.assertIn("github.ref == 'refs/heads/main'", workflow)
-        self.assertIn("inputs.confirm_fixed_windows_candidate == true", workflow)
         self.assertIn("runs-on: windows-2022", workflow)
 
         for permission in ("contents: read", "actions: read", "attestations: read"):
@@ -273,30 +279,20 @@ class CandidateWorkflowSecurityTests(unittest.TestCase):
         ):
             self.assertNotIn(denied_capability, workflow)
 
-        for fixed_value in (
-            "9288f601578f8c9b5735a1b255b661f6ebcd1c50",
-            "43721747855",
-            "14166790603",
-            "quadriflow-signed-windows-x86_64",
-            "b099d0f64cdddbef091bdfae9cbecc914e3888b280ab796b390f364c26ed562e",
-            "6d798982935a78308f4251ffa7ba51a3af1c2218d597a67211887795f8849b5d",
-        ):
-            self.assertIn(fixed_value, workflow)
-
-        self.assertIn("artifact-ids: 14166790603", workflow)
-        self.assertIn("run-id: 43721747855", workflow)
-        api_commands = [
-            line.strip() for line in workflow.splitlines() if "gh api " in line
-        ]
-        self.assertEqual(len(api_commands), 2)
-        self.assertTrue(all('gh api "repos/' in line for line in api_commands))
-        self.assertNotIn('gh api "/repos/', workflow)
+        # The candidate comes from inputs. Check them before any download.
+        self.assertNotRegex(workflow, r"[0-9]{9}|: \"?[0-9a-f]{40}\b")
+        self.assertIn("artifact-ids: ${{ inputs.artifact_id }}", workflow)
+        self.assertIn("run-id: ${{ inputs.run_id }}", workflow)
+        self.assertLess(
+            workflow.index("quadriflow_candidate_inputs.py --artifact-name quadriflow-signed-windows-x86_64"),
+            workflow.index("actions/download-artifact@"),
+        )
         self.assertIn("quadriflow_attestation_verify.py verify", workflow)
         self.assertIn("python scripts/quadriflow_candidate_native_smoke.py", workflow)
         self.assertLess(
             workflow.index("Verify the original signature"),
             workflow.index(
-                "Run the fixed signed candidate through the existing native smoke"
+                "Run the verified candidate through the existing native smoke"
             ),
         )
         self.assertIn('--artifact-dir "$CANDIDATE_DIR"', workflow)
@@ -308,15 +304,29 @@ class CandidateWorkflowSecurityTests(unittest.TestCase):
         self.assertIn("Ensure the candidate did not modify the checked-out source", workflow)
         self.assertIn('--artifact "$CANDIDATE_DIR/quadriflow.exe"', workflow)
         self.assertEqual(workflow.count("quadriflow.exe"), 1)
-        self.assertNotIn("inputs.artifact", workflow)
-        self.assertNotIn("inputs.run_id", workflow)
-        self.assertNotIn("inputs.source_commit", workflow)
-        input_references = re.findall(r"inputs[.]([A-Za-z0-9_]+)", workflow)
-        self.assertEqual(input_references, ["confirm_fixed_windows_candidate"])
         self.assertIn("persist-credentials: false", workflow)
         action_refs = re.findall(r"(?m)^\s+uses: [^@]+@([^\s]+)", workflow)
         self.assertGreater(len(action_refs), 0)
         self.assertTrue(all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in action_refs))
+
+    def test_dispatched_candidate_inputs_are_required_and_never_reach_a_script_body(self):
+        for name in CANDIDATE_QA_WORKFLOWS:
+            with self.subTest(workflow=name):
+                workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+                declared = re.findall(
+                    r"(?m)^      ([a-z0-9_]+):\n        description: .+\n        required: true\n        type: string$",
+                    workflow,
+                )
+                used = re.findall(r"(?m)^ +([A-Za-z0-9_-]+): \$\{\{ inputs\.([a-z0-9_]+) \}\}$", workflow)
+                self.assertEqual({value for _, value in used}, set(declared))
+                # Each mention is a whole env or action value, so no shell parses an input.
+                self.assertEqual(len(re.findall(r"\binputs\.", workflow)), len(used))
+                variables = {variable for variable, _ in used if variable.startswith("MESHHARBOR_")}
+                checked = {*candidate_inputs.REQUIRED, *candidate_inputs.OPTIONAL, "GITHUB_REPOSITORY"}
+                self.assertLessEqual(variables - {"MESHHARBOR_TEST_SIGNED_ARCHIVE_SHA256"}, checked)
+                self.assertLessEqual({*candidate_inputs.REQUIRED} - {"GITHUB_REPOSITORY"}, variables)
+                self.assertIn("github.ref == 'refs/heads/main'", workflow)
+                self.assertNotIn("43721747855", workflow)
 
     def test_workflow_triggers_and_action_pins_are_fail_closed(self):
         self.assertIn("workflow_dispatch:", self.workflow)

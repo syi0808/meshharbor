@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import quadriflow_apt_package_evidence as evidence
+import quadriflow_notices as notices
 
 
 def dpkg_row(binary, version, architecture, source, source_version, status="installed"):
@@ -95,6 +96,26 @@ class AptPackageEvidenceTests(unittest.TestCase):
         copied = result / notice["evidence_path"]
         self.assertEqual(copied.read_bytes(), self.notice_bytes)
         self.assertEqual(notice["sha256"], hashlib.sha256(self.notice_bytes).hexdigest())
+
+    def test_collects_every_notice_size_the_packager_accepts(self):
+        self.assertEqual(evidence.MAX_NOTICE_BYTES, notices.MAX_FILE_BYTES)
+        self.assertEqual(evidence.MAX_TOTAL_NOTICE_BYTES, notices.MAX_TOTAL_BYTES)
+        # Ubuntu noble-updates libboost1.83-dev copyright size, over the old 2 MiB limit.
+        data = b"a" * 2_175_463 + b"\n"
+        self._write_notice("libboost1.83-dev", data)
+        result = evidence.collect(
+            ["libboost-dev"], self.output, documentation_root=self.docs, runner=self._runner()
+        )
+        manifest = evidence.verify_bundle(result)
+        self.assertEqual(manifest["packages"][0]["copyright_notice"]["bytes"], len(data))
+
+        self._write_notice("libboost1.83-dev", b"a" * (notices.MAX_FILE_BYTES + 1))
+        rejected = self.root / "oversize"
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.collect(
+                ["libboost-dev"], rejected, documentation_root=self.docs, runner=self._runner()
+            )
+        self.assertFalse(rejected.exists())
 
     def test_explicit_packages_are_sorted_and_duplicate_names_rejected(self):
         rows = dict(self.rows)
@@ -399,6 +420,10 @@ class AptPackageEvidenceTests(unittest.TestCase):
             {"const": "installed"},
         )
         self.assertIn("sha256", schema["$defs"]["copyrightNotice"]["required"])
+        self.assertEqual(
+            schema["$defs"]["copyrightNotice"]["properties"]["bytes"]["maximum"],
+            evidence.MAX_NOTICE_BYTES,
+        )
         self.assertFalse(schema["additionalProperties"])
         resolved_pattern = (
             schema["$defs"]["copyrightNotice"]["properties"]["resolved_path"]["pattern"]

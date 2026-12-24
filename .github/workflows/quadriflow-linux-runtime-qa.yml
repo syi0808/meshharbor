@@ -1,21 +1,41 @@
-name: Check fixed QuadriFlow on stock Ubuntu
+name: Check a QuadriFlow candidate on stock Ubuntu
 
 on:
   workflow_dispatch:
     inputs:
-      confirm_fixed_linux_candidate:
-        description: Run only the already-signed Linux candidate from run 43721747855
+      run_id:
+        description: Candidate build run ID
         required: true
-        type: boolean
-        default: false
+        type: string
+      run_attempt:
+        description: Attempt number of that run
+        required: true
+        type: string
+        default: "1"
+      source_commit:
+        description: Full MeshHarbor commit on main that the run built
+        required: true
+        type: string
+      artifact_id:
+        description: ID of quadriflow-candidate-linux-x86_64-X64 (kept for 7 days)
+        required: true
+        type: string
+      artifact_sha256:
+        description: SHA-256 of that artifact ZIP, as reported by GitHub
+        required: true
+        type: string
+      expected_output_sha256:
+        description: quad_obj_sha256 from the run's Linux native-smoke.json
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  verify-fixed-linux-candidate:
+  verify-linux-candidate:
     name: Stock Ubuntu 24.04 runtime-only QA
-    if: ${{ github.repository == 'syi0808/meshharbor' && github.ref == 'refs/heads/main' && inputs.confirm_fixed_linux_candidate == true }}
+    if: ${{ github.repository == 'syi0808/meshharbor' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -26,15 +46,12 @@ jobs:
       run:
         shell: bash
     env:
-      MESHHARBOR_ORIGINAL_SOURCE_COMMIT: "9288f601578f8c9b5735a1b255b661f6ebcd1c50"
-      MESHHARBOR_ORIGINAL_WORKFLOW_COMMIT: "9288f601578f8c9b5735a1b255b661f6ebcd1c50"
-      MESHHARBOR_ORIGINAL_RUN_ID: "43721747855"
-      MESHHARBOR_ORIGINAL_RUN_ATTEMPT: "1"
-      MESHHARBOR_LINUX_ARTIFACT_ID: "14166189219"
-      MESHHARBOR_LINUX_ARTIFACT_NAME: "quadriflow-candidate-linux-x86_64-X64"
-      MESHHARBOR_LINUX_ARTIFACT_SIZE: "419171"
-      MESHHARBOR_LINUX_ARTIFACT_SHA256: "6f64f2a243117e049836b760767a153fe2a3698fcbc532e246d1821db80f90cc"
-      MESHHARBOR_BUILD_RECIPE_SHA256: "6d798982935a78308f4251ffa7ba51a3af1c2218d597a67211887795f8849b5d"
+      MESHHARBOR_CANDIDATE_RUN_ID: ${{ inputs.run_id }}
+      MESHHARBOR_CANDIDATE_RUN_ATTEMPT: ${{ inputs.run_attempt }}
+      MESHHARBOR_CANDIDATE_SOURCE_COMMIT: ${{ inputs.source_commit }}
+      MESHHARBOR_CANDIDATE_ARTIFACT_ID: ${{ inputs.artifact_id }}
+      MESHHARBOR_CANDIDATE_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
+      MESHHARBOR_EXPECTED_OUTPUT_SHA256: ${{ inputs.expected_output_sha256 }}
     steps:
       - name: Check out the verifier source without credentials
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -47,78 +64,25 @@ jobs:
         with:
           python-version: "3.12.8"
 
-      - name: Validate the fixed original run, artifact, and recipe
+      - name: Check the inputs against the candidate run and artifact
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MESHHARBOR_ORIGINAL_RUN_ID" > "$RUNNER_TEMP/original-run.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MESHHARBOR_ORIGINAL_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/original-artifacts.json"
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
+        run: python scripts/quadriflow_candidate_inputs.py --artifact-name quadriflow-candidate-linux-x86_64-X64
 
-          run = json.loads(Path(os.environ["RUNNER_TEMP"], "original-run.json").read_text(encoding="utf-8"))
-          artifacts = json.loads(Path(os.environ["RUNNER_TEMP"], "original-artifacts.json").read_text(encoding="utf-8"))
-          expected_run_id = int(os.environ["MESHHARBOR_ORIGINAL_RUN_ID"])
-          source_commit = os.environ["MESHHARBOR_ORIGINAL_SOURCE_COMMIT"]
-          expected_run = {
-              "head_branch": "main",
-              "head_sha": source_commit,
-              "event": "workflow_dispatch",
-              "path": ".github/workflows/quadriflow-candidate-build.yml",
-              "run_attempt": int(os.environ["MESHHARBOR_ORIGINAL_RUN_ATTEMPT"]),
-              "status": "completed",
-              "conclusion": "failure",
-          }
-          for key, expected in expected_run.items():
-              if run.get(key) != expected:
-                  raise SystemExit(f"Original run {key} did not match the fixed candidate")
-          if int(run.get("id", 0)) != expected_run_id:
-              raise SystemExit("Original workflow run ID did not match the fixed candidate")
-
-          artifact_id = int(os.environ["MESHHARBOR_LINUX_ARTIFACT_ID"])
-          matches = [item for item in artifacts.get("artifacts", []) if item.get("id") == artifact_id]
-          if len(matches) != 1:
-              raise SystemExit("The fixed Linux verification artifact ID was not unique in the original run")
-          artifact = matches[0]
-          expected_artifact = {
-              "name": os.environ["MESHHARBOR_LINUX_ARTIFACT_NAME"],
-              "size_in_bytes": int(os.environ["MESHHARBOR_LINUX_ARTIFACT_SIZE"]),
-              "digest": "sha256:" + os.environ["MESHHARBOR_LINUX_ARTIFACT_SHA256"],
-              "expired": False,
-          }
-          for key, expected in expected_artifact.items():
-              if artifact.get(key) != expected:
-                  raise SystemExit(f"Fixed Linux artifact {key} did not match the reviewed archive")
-          artifact_run = artifact.get("workflow_run")
-          if not isinstance(artifact_run, dict) or artifact_run.get("id") != expected_run_id:
-              raise SystemExit("Fixed Linux artifact did not come from the original workflow run")
-          if artifact_run.get("head_sha") != source_commit or artifact_run.get("head_branch") != "main":
-              raise SystemExit("Fixed Linux artifact source did not match the original main commit")
-
-          recipe_path = Path("scripts/quadriflow-platform-smoke.py")
-          recipe_digest = hashlib.sha256(recipe_path.read_bytes()).hexdigest()
-          if recipe_digest != os.environ["MESHHARBOR_BUILD_RECIPE_SHA256"]:
-              raise SystemExit("The checked-out recipe did not match the original attested source bytes")
-          PY
-
-      - name: Download only the fixed previously verified Linux artifact by immutable ID
+      - name: Download the verified Linux artifact by immutable ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          artifact-ids: 14166189219
+          artifact-ids: ${{ inputs.artifact_id }}
           merge-multiple: true
-          path: ${{ runner.temp }}/quadriflow-fixed-linux-candidate
+          path: ${{ runner.temp }}/quadriflow-linux-candidate
           repository: ${{ github.repository }}
-          run-id: 43721747855
+          run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Stage exact payload for a fresh verification report
         env:
-          DOWNLOADED_DIR: ${{ runner.temp }}/quadriflow-fixed-linux-candidate
-          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-fixed-linux-reverified
+          DOWNLOADED_DIR: ${{ runner.temp }}/quadriflow-linux-candidate
+          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-linux-reverified
         run: |
           set -euo pipefail
           mkdir -- "$CANDIDATE_DIR"
@@ -132,21 +96,21 @@ jobs:
       - name: Verify the original signature, workflow, source, materials, and executable digest before smoke
         env:
           GH_TOKEN: ${{ github.token }}
-          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-fixed-linux-reverified
+          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-linux-reverified
         run: >-
           python scripts/quadriflow_attestation_verify.py verify
           --artifact "$CANDIDATE_DIR/quadriflow"
           --bundle "$CANDIDATE_DIR/provenance.sigstore.json"
-          --source-commit "$MESHHARBOR_ORIGINAL_SOURCE_COMMIT"
-          --workflow-commit "$MESHHARBOR_ORIGINAL_WORKFLOW_COMMIT"
-          --workflow-run-id "$MESHHARBOR_ORIGINAL_RUN_ID"
-          --workflow-run-attempt "$MESHHARBOR_ORIGINAL_RUN_ATTEMPT"
+          --source-commit "$MESHHARBOR_CANDIDATE_SOURCE_COMMIT"
+          --workflow-commit "$MESHHARBOR_CANDIDATE_SOURCE_COMMIT"
+          --workflow-run-id "$MESHHARBOR_CANDIDATE_RUN_ID"
+          --workflow-run-attempt "$MESHHARBOR_CANDIDATE_RUN_ATTEMPT"
           --platform linux-x86_64
           --output "$CANDIDATE_DIR/verification.json"
 
       - name: Run the verified candidate in an unmodified Ubuntu 24.04 container
         env:
-          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-fixed-linux-reverified
+          CANDIDATE_DIR: ${{ runner.temp }}/quadriflow-linux-reverified
           UBUNTU_IMAGE: docker.io/library/ubuntu@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc
         run: |
           set -euo pipefail
@@ -160,10 +124,10 @@ jobs:
           test -f "$fixture"
           test ! -L "$fixture"
           printf '%s  %s\n' \
-            a925c519b1339d8152705376622bde4817f66e307800c12f1a3ce61d7e25a1e9 "$exe" \
-            8d136440a73a2ee0e68f136edf075d43fbafb938252d899e26e36beba6fd009e "$bundle" \
             b8dc26f8c3ac17b60d29c8145531c52254a3da511fdb9271185c781dc2e4d956 "$fixture" \
             | sha256sum --check
+          # The previous step tied these bytes to the signed provenance.
+          sha256sum "$exe" "$bundle" > "$RUNNER_TEMP/verified-candidate.sha256"
           chmod u+x "$exe"
           docker pull --platform linux/amd64 "$UBUNTU_IMAGE"
           docker image inspect --format '{{.Os}}/{{.Architecture}}' "$UBUNTU_IMAGE" | grep -Fx linux/amd64
@@ -211,6 +175,6 @@ jobs:
           test ! -L "$scratch/cube-quad.obj"
           test -s "$scratch/cube-quad.obj"
           test "$(wc -c < "$scratch/cube-quad.obj")" -le 1048576
-          printf '%s  %s\n' 021f46b872796ea5b3b36ae0b755f64d7831131eab066a2b069fdfd523becbc8 "$scratch/cube-quad.obj" | sha256sum --check
-          printf '%s  %s\n' a925c519b1339d8152705376622bde4817f66e307800c12f1a3ce61d7e25a1e9 "$exe" | sha256sum --check
+          printf '%s  %s\n' "$MESHHARBOR_EXPECTED_OUTPUT_SHA256" "$scratch/cube-quad.obj" | sha256sum --check
+          sha256sum --check "$RUNNER_TEMP/verified-candidate.sha256"
           echo "Runtime-only smoke passed; this is not a MeshHarbor installation or textured-asset test."

@@ -20,7 +20,7 @@ class LinuxRuntimeWorkflowTests(unittest.TestCase):
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
 
     def test_fresh_verifier_and_runtime_share_staging_directory(self):
-        self.assertEqual(self.workflow.count("/quadriflow-fixed-linux-reverified"), 3)
+        self.assertEqual(self.workflow.count("/quadriflow-linux-reverified"), 3)
         self.assertIn('--output "$CANDIDATE_DIR/verification.json"', self.workflow)
         self.assertNotIn("quadriflow-linux-reverification.json", self.workflow)
         self.assertLess(

@@ -1,0 +1,96 @@
+name: MLX workers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/mlx-workers.yml"
+      - "crates/core/src/lato2.rs"
+      - "crates/core/src/lato2_mlx/**"
+      - "crates/core/src/mlx_fallback.py"
+      - "crates/core/src/pixal3d_mlx_*.py"
+      - "crates/core/src/trellis_text_mlx/**"
+      - "runtimes/geosam2/**"
+      - "runtimes/pixal3d/mlx/**"
+      - "scripts/test_*mlx*.py"
+      - "scripts/unittest_strict.py"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/mlx-workers.yml"
+      - "crates/core/src/lato2.rs"
+      - "crates/core/src/lato2_mlx/**"
+      - "crates/core/src/mlx_fallback.py"
+      - "crates/core/src/pixal3d_mlx_*.py"
+      - "crates/core/src/trellis_text_mlx/**"
+      - "runtimes/geosam2/**"
+      - "runtimes/pixal3d/mlx/**"
+      - "scripts/test_*mlx*.py"
+      - "scripts/unittest_strict.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    # Apple Silicon. Suites that need Metal check for a device first.
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions the managed installers and the Pixal3D uv.lock pin.
+        include:
+          - name: LATO.2 MLX
+            packages: mlx==0.31.2 torch==2.11.0 numpy==1.26.4
+            directory: crates/core/src/lato2_mlx
+            pattern: test_*.py
+            metal: true
+          - name: Pixal3D and TRELLIS text MLX
+            packages: mlx==0.31.2 numpy==2.4.6 pillow==12.2.0 safetensors==0.7.0
+            directory: scripts
+            pattern: test_*mlx*.py
+            metal: true
+          - name: GeoSAM2
+            packages: numpy==2.5.5
+            directory: runtimes/geosam2
+            pattern: test_*.py
+            metal: false
+    env:
+      PACKAGES: ${{ matrix.packages }}
+      DIRECTORY: ${{ matrix.directory }}
+      PATTERN: ${{ matrix.pattern }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up pinned Python runtime
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12.8"
+      - name: Install pinned packages
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          python -m pip install --disable-pip-version-check --only-binary :all: "${packages[@]}"
+      - name: Require a working Metal device
+        if: matrix.metal
+        run: |
+          python - <<'PY'
+          import sys
+          import mlx.core as mx
+
+          # mx.metal.is_available() only says that MLX was built with Metal.
+          try:
+              mx.eval(mx.ones(4, stream=mx.gpu) + 1)
+          except RuntimeError as error:
+              print(f"::error title=No Metal device::The MLX kernels were not tested on this runner. {' '.join(str(error).split())}")
+              sys.exit(1)
+          print(mx.device_info())
+          PY
+      - name: Run tests without skips
+        run: python -B scripts/unittest_strict.py -s "$DIRECTORY" -p "$PATTERN"

@@ -21,6 +21,7 @@ import uuid
 
 PIN = "810b7a0967c35b0dc85b4464e3835e26a756c967"
 MAX_FILES = 512
+# Per-notice and total limits, shared with quadriflow_apt_package_evidence.
 # An unmodified Ubuntu Boost 1.83 copyright notice is over 2 MiB.
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_BYTES = 16 * 1024 * 1024

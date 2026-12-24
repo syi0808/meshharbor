@@ -1,40 +1,20 @@
 name: Experimental retopology worker
 
+# rust.yml lints and tests the workspace, with the worker feature enabled.
 on:
   workflow_dispatch:
-  pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  lockfile:
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Install pinned Rust formatter and linter
-        run: |
-          rustup toolchain install 1.93.1 --profile minimal --component clippy,rustfmt
-          rustup override set 1.93.1
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run strict Clippy with optional remesher
-        run: cargo clippy --workspace --all-targets --features meshharbor/experimental-retopology-worker --locked -- -D warnings
-      - name: Run workspace tests with optional remesher and committed lockfile
-        env:
-          # Non-credential sentinels prove managed child processes do not inherit HF tokens.
-          HF_TOKEN: meshharbor-test-sentinel-not-a-credential
-          HUGGING_FACE_HUB_TOKEN: meshharbor-test-sentinel-not-a-credential
-        run: cargo test --workspace --features meshharbor/experimental-retopology-worker --locked
-      - name: Test runtime, QuadriFlow and packaging helpers
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      - name: Install declared minimum Rust toolchain
-        uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759
-      - name: Run workspace tests on minimum Rust version
-        run: cargo +1.88.0 test --workspace --features meshharbor/experimental-retopology-worker --locked
+        with:
+          persist-credentials: false
       - name: Export resolved lockfile for review
         run: |
           echo "MESHHARBOR_LOCKFILE_B64_BEGIN"
@@ -49,7 +29,6 @@ jobs:
           if-no-files-found: error
 
   linked-quad:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
