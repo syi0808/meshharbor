@@ -11,6 +11,16 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 
+/// A cloud job mostly waits for its provider, so several can share the engine.
+const CLOUD_SLOTS: u32 = 3;
+
+// A small edit may run beside a local inference, so its memory use must not
+// matter to the inference. At these limits an edit peaks at about 250 MiB: three
+// times the file size, plus some 230 bytes per triangle.
+const SMALL_EDIT_BYTES: u64 = 64 * 1024 * 1024;
+const SMALL_EDIT_TRIANGLES: u64 = 200_000;
+const SMALL_EDIT_PRIMITIVES: u64 = 32;
+
 // Only a small, bounded CPU edit and a local inference can overlap.
 // Every edit still takes the edit permit, preserving per-model ordering.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +32,8 @@ enum Work {
 }
 
 impl Work {
+    /// Whether waiting work must stay behind earlier waiting work. How much
+    /// can run at once is up to the semaphores.
     fn conflicts(self, earlier: Self) -> bool {
         !matches!(
             (self, earlier),
@@ -33,9 +45,15 @@ impl Work {
         if matches!(
             operation,
             "mesh.cleanup" | "mesh.simplify" | "render.optimize" | "mesh.compress"
-        ) && source.byte_size <= 4 * 1024 * 1024
-            && matches!(source.metadata["triangles"].as_u64(), Some(1..=50_000))
-            && matches!(source.metadata["primitive_count"].as_u64(), Some(1..=32))
+        ) && source.byte_size <= SMALL_EDIT_BYTES
+            && matches!(
+                source.metadata["triangles"].as_u64(),
+                Some(1..=SMALL_EDIT_TRIANGLES)
+            )
+            && matches!(
+                source.metadata["primitive_count"].as_u64(),
+                Some(1..=SMALL_EDIT_PRIMITIVES)
+            )
         {
             Self::SmallEdit
         } else {
@@ -113,7 +131,7 @@ impl Queue {
 }
 
 pub(crate) struct JobScheduler {
-    cloud_slot: Arc<Semaphore>,
+    cloud_slots: Arc<Semaphore>,
     slot: Arc<Semaphore>,
     edit_slot: Arc<Semaphore>,
     queue: Mutex<Queue>,
@@ -124,7 +142,7 @@ pub(crate) struct JobScheduler {
 impl Default for JobScheduler {
     fn default() -> Self {
         Self {
-            cloud_slot: Arc::new(Semaphore::new(1)),
+            cloud_slots: Arc::new(Semaphore::new(CLOUD_SLOTS as usize)),
             slot: Arc::new(Semaphore::new(1)),
             edit_slot: Arc::new(Semaphore::new(1)),
             queue: Mutex::new(Queue::default()),
@@ -158,8 +176,8 @@ impl JobScheduler {
         let _local = self.slot.acquire().await.expect("job semaphore open");
         let _edit = self.edit_slot.acquire().await.expect("edit semaphore open");
         let _cloud = self
-            .cloud_slot
-            .acquire()
+            .cloud_slots
+            .acquire_many(CLOUD_SLOTS)
             .await
             .expect("cloud semaphore open");
     }
@@ -167,7 +185,7 @@ impl JobScheduler {
     // Exclusive operations and shutdown acquire permits in the same order.
     fn slots(&self, work: Work) -> (&Arc<Semaphore>, Option<&Arc<Semaphore>>) {
         match work {
-            Work::Cloud => (&self.cloud_slot, None),
+            Work::Cloud => (&self.cloud_slots, None),
             Work::Inference => (&self.slot, None),
             Work::SmallEdit => (&self.edit_slot, None),
             Work::Exclusive => (&self.slot, Some(&self.edit_slot)),
@@ -513,10 +531,10 @@ mod tests {
         scheduler.remove(&blocked.id);
         assert!(scheduler.acquire(&blocked.id).await.is_none());
         drop(setup);
-        asset.metadata["triangles"] = serde_json::json!(50_001);
+        asset.metadata["triangles"] = serde_json::json!(SMALL_EDIT_TRIANGLES + 1);
         assert!(Work::edit("mesh.cleanup", &asset) == Work::Exclusive);
         asset.metadata["triangles"] = serde_json::json!(2);
-        asset.byte_size = 4 * 1024 * 1024 + 1;
+        asset.byte_size = SMALL_EDIT_BYTES + 1;
         assert!(Work::edit("mesh.cleanup", &asset) == Work::Exclusive);
     }
 
@@ -594,9 +612,26 @@ mod tests {
                 .unwrap()
         };
         let cloud = serde_json::json!({"provider":"meshy"});
-        let (running, first) = submit(cloud.clone());
+        let mut running = Vec::new();
+        for _ in 0..CLOUD_SLOTS {
+            let (job, permit) = submit(cloud.clone());
+            assert_eq!(job.state, JobState::Running);
+            running.push((job, permit.unwrap()));
+        }
+        let (next_cloud, reserved) = submit(cloud.clone());
         let (waiting, second) = submit(cloud);
-        assert!(first.is_some() && second.is_none());
+        assert!(reserved.is_none() && second.is_none());
+        // A free slot goes to the front of the queue, even if a later job asks first.
+        drop(running.pop());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                scheduler.start(&store, &waiting.id, None)
+            )
+            .await
+            .is_err()
+        );
+        let next_cloud = scheduler.start(&store, &next_cloud.id, None).await.unwrap();
         let (_, local) = scheduler
             .submit(&store, "mesh.cleanup", None, &serde_json::json!({}))
             .unwrap();
@@ -608,7 +643,7 @@ mod tests {
         let local = scheduler.start(&store, &next.id, reserved).await.unwrap();
         scheduler.stop(&store).unwrap();
         assert_eq!(
-            store.get_job(&running.id).unwrap().unwrap().state,
+            store.get_job(&running[0].0.id).unwrap().unwrap().state,
             JobState::Cancelling
         );
         assert_eq!(
@@ -617,12 +652,13 @@ mod tests {
         );
         assert!(scheduler.start(&store, &waiting.id, second).await.is_none());
         drop(local);
+        drop(running);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), scheduler.drain())
                 .await
                 .is_err()
         );
-        drop(first);
+        drop(next_cloud);
         scheduler.drain().await;
     }
 
