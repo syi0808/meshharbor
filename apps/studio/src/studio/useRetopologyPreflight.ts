@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { MeshHarborApi } from './api';
+import { engineProblem, type MeshHarborApi } from './api';
 import { notify } from './notify';
 import type { RetopologyPreflight } from './types';
 
@@ -17,8 +17,7 @@ export function useRetopologyPreflight(api: MeshHarborApi, assetId: string | nul
       }).catch(cause => {
         if (controller.signal.aborted) return;
         setResult({ assetId, targetQuads, report: null });
-        const detail = cause instanceof Error ? cause.message.replace(/^operation unavailable:\s*/i, '') : undefined;
-        notify('error', 'Retopology input check failed.', detail);
+        notify('error', 'Retopology input check failed.', engineProblem(cause, 'The engine did not answer.'));
       });
     }, 300);
 

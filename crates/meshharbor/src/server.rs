@@ -24,7 +24,7 @@ use crate::{
         api_job_steps, api_list_jobs, api_retry_job, api_swap_generation_queue,
     },
     job_scheduler::JobScheduler,
-    library, mesh_api, openapi,
+    library, mesh_api, openapi, repart_api,
     runtime_api::{
         acquire_runtime_write_lock, api_check_huggingface_connection, api_disconnect_huggingface,
         api_huggingface_connection, api_install_quadriflow_backend, api_model_access,
@@ -330,6 +330,7 @@ fn api_router_with_statuses(
         .route_layer(middleware::from_fn(wait_for_runtime))
         .merge(blender_bridge::routes(listen))
         .merge(mesh_api::routes())
+        .merge(repart_api::routes())
         .merge(openapi::routes())
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/runtime", get(api_runtime))

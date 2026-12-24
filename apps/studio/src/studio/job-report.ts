@@ -144,6 +144,16 @@ const JOB_REPORT_SCHEMAS: Record<string, JobReportSchema> = {
       { key: 'output_bytes', label: 'Output size', formatter: 'bytes' },
     ],
   },
+  'mesh.repart': {
+    title: 'Separated part',
+    metrics: [
+      { key: 'part_triangles', label: 'Triangles in the part', formatter: 'count' },
+      { key: 'remainder_triangles', label: 'Remaining triangles', formatter: 'count' },
+      { key: 'unseen_triangles', label: 'Triangles no view shows', formatter: 'count' },
+      { key: 'clicks', label: 'Points', formatter: 'count' },
+      { key: 'backend_id', label: 'Backend', formatter: 'text' },
+    ],
+  },
   'mesh.separate_parts': {
     title: 'Connected parts',
     metrics: [

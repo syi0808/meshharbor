@@ -26,7 +26,7 @@ pub use compress::{CompressionReport, compress_mesh_glb};
 pub(crate) use generated::validate_generated_glb;
 pub(crate) use geometry::{
     encode_position_only_glb, encode_triangle_geometry_glb, extract_retopology_geometry,
-    extract_voxel_remesh_geometry,
+    extract_voxel_remesh_geometry, read_single_mesh,
 };
 #[cfg(test)]
 pub(crate) use images::test_png_with_dimensions;

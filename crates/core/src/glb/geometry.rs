@@ -17,22 +17,33 @@ pub(crate) fn extract_voxel_remesh_geometry(
 ) -> Result<(Vec<[f32; 3]>, Vec<u32>), CoreError> {
     use crate::retopology::{MAX_TRIANGLES, MAX_VERTICES};
 
+    read_single_mesh(bytes, "Voxel Remesh", MAX_VERTICES, MAX_TRIANGLES)
+}
+
+/// The positions and indices of a GLB with nothing but one static, indexed and
+/// untransformed mesh. `operation` is named in the errors for any other GLB.
+pub(crate) fn read_single_mesh(
+    bytes: &[u8],
+    operation: &str,
+    max_vertices: usize,
+    max_triangles: usize,
+) -> Result<(Vec<[f32; 3]>, Vec<u32>), CoreError> {
     let glb = GlbFile::parse(bytes)?;
     let binary = glb.binary.as_deref().ok_or_else(|| {
-        CoreError::OperationUnavailable("Voxel Remesh requires an embedded GLB buffer.".into())
+        CoreError::OperationUnavailable(format!("{operation} requires an embedded GLB buffer."))
     })?;
     let document = &glb.document;
     validate_static_glb(document)?;
     validate_single_embedded_buffer(document, binary.len())?;
     if !glb.other_chunks.is_empty() || !array(document, "extensionsRequired").is_empty() {
-        return Err(CoreError::OperationUnavailable(
-            "Voxel Remesh does not support required extensions or unknown GLB chunks.".into(),
-        ));
+        return Err(CoreError::OperationUnavailable(format!(
+            "{operation} does not support required extensions or unknown GLB chunks."
+        )));
     }
     let geometry_error = || {
-        CoreError::OperationUnavailable(
-            "Voxel Remesh requires one static indexed triangle primitive.".into(),
-        )
+        CoreError::OperationUnavailable(format!(
+            "{operation} requires one static indexed triangle primitive."
+        ))
     };
     let [mesh] = array(document, "meshes") else {
         return Err(geometry_error());
@@ -48,16 +59,15 @@ pub(crate) fn extract_voxel_remesh_geometry(
         return Err(geometry_error());
     }
     if !is_untransformed_mesh_chain(document) {
-        return Err(CoreError::OperationUnavailable(
-            "Voxel Remesh requires a single scene with one untransformed mesh node or parent chain."
-                .into(),
-        ));
+        return Err(CoreError::OperationUnavailable(format!(
+            "{operation} requires a single scene with one untransformed mesh node or parent chain."
+        )));
     }
 
     let accessors = array(document, "accessors");
     for (reference, limit) in [
-        (&primitive["attributes"]["POSITION"], MAX_VERTICES),
-        (&primitive["indices"], MAX_TRIANGLES * 3),
+        (&primitive["attributes"]["POSITION"], max_vertices),
+        (&primitive["indices"], max_triangles * 3),
     ] {
         let count = reference
             .as_u64()
@@ -66,7 +76,7 @@ pub(crate) fn extract_voxel_remesh_geometry(
             .ok_or_else(geometry_error)?;
         if count == 0 || count > limit as u64 {
             return Err(CoreError::OperationUnavailable(format!(
-                "Voxel Remesh accepts up to {MAX_VERTICES} vertices and {MAX_TRIANGLES} triangles."
+                "{operation} accepts up to {max_vertices} vertices and {max_triangles} triangles."
             )));
         }
     }
@@ -76,9 +86,9 @@ pub(crate) fn extract_voxel_remesh_geometry(
         .iter()
         .any(|index| *index as usize >= positions.len())
     {
-        return Err(CoreError::InvalidInput(
-            "Voxel Remesh index references a missing position.".into(),
-        ));
+        return Err(CoreError::InvalidInput(format!(
+            "{operation} index references a missing position."
+        )));
     }
     Ok((positions, indices))
 }

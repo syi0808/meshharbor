@@ -2,6 +2,7 @@ mod runtime_bundle {
     include!(concat!(env!("OUT_DIR"), "/pixal3d_runtime_bundle.rs"));
 }
 
+mod blender;
 mod bundled_source;
 mod command_env;
 mod cuda_runtime;
@@ -27,6 +28,7 @@ mod quadriflow;
 mod quadriflow_attestation;
 mod quadriflow_installer;
 mod quadriflow_manifest;
+mod repart;
 mod retopology;
 mod runtime;
 mod store;
@@ -34,6 +36,7 @@ mod topology;
 mod uv_bootstrap;
 mod voxel_remesh;
 
+pub use blender::{Blender, blender_command, find_blender};
 pub use cuda_runtime::Pixal3dCudaRuntimeManager;
 pub use generation::{
     GenerationInput, GenerationInputMode, GenerationOptions, GenerationResult,
@@ -78,6 +81,9 @@ pub use quadriflow_manifest::{
     QuadriFlowReleaseManifest, QuadriFlowSource, QuadriFlowWorkflowEvidence,
     bundled_quadriflow_release_manifest, parse_quadriflow_release_manifest,
     validate_quadriflow_release_manifest, verify_quadriflow_payload_file,
+};
+pub use repart::{
+    MAX_REPART_CLICKS, REPART_VIEW_COUNT, REPART_VIEW_SIZE, REPART_VIEWS_OPERATION, RepartViews,
 };
 pub use retopology::{
     REMESH_PROTOCOL_VERSION, RemeshRequest, RemeshResponse, RetopologyOptions, RetopologyReport,

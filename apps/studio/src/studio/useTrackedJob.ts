@@ -94,7 +94,7 @@ function announceCompletion(latest: Job, operationLabel: (operation: string) => 
     if (latest.operation.startsWith('runtime.')) {
       notify('success', latest.operation === 'runtime.models.install'
         ? (latest.parameters?.backend_id?.startsWith('geosam2-')
-          ? 'GeoSAM2 backend and weights installed for the command-line prototype.'
+          ? 'GeoSAM2 is ready. Open Separate a part to use it.'
           : 'Model installed and ready for offline generation.')
         : latest.operation === 'runtime.environment.setup'
         ? 'Shared environment is ready. Sign in to Hugging Face in Connections to install models.'
@@ -138,6 +138,11 @@ function announceCompletion(latest: Job, operationLabel: (operation: string) => 
       const levels = Array.isArray(resultReport.lods) ? resultReport.lods.length : 0;
       notify('success', `Model ready: ${Number(resultReport.triangles_after ?? 0).toLocaleString()} triangles, ${formatSize(Number(resultReport.output_bytes ?? 0))}.`,
         levels ? `Saved ${levels} detail level${levels === 1 ? '' : 's'}. Download them with Detail levels.` : undefined);
+    } else if (latest.operation === 'mesh.repart_views') {
+      notify('success', 'Views ready. Choose a part in Separate a part.');
+    } else if (latest.operation === 'mesh.repart') {
+      notify('success', `Part separated: ${Number(resultReport.part_triangles ?? 0).toLocaleString()} triangles.`,
+        'Use Parts below the model to highlight it.');
     } else if (latest.operation === 'mesh.retopology') {
       const projection = resultReport.appearance_projection;
       const coverage = projection && typeof projection === 'object'

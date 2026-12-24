@@ -1,4 +1,4 @@
-import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, ImagesIcon, PackageIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
+import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, ImagesIcon, PackageIcon, PuzzlePieceIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
 import type { Artifact, Asset, MeshOperationId } from './types';
 
 export const DEFAULT_VOXEL_RESOLUTION = 96;
@@ -87,6 +87,13 @@ export const meshOperationOptions: Array<{ id: MeshOperationId; title: string; l
     description: 'Rebuild one indexed triangle mesh as a closed surface. Fine details can change. The new version contains geometry only; UVs, materials, and textures stay on the source.',
   },
   {
+    id: 'mesh.repart',
+    title: 'Separate a part (experimental)',
+    label: 'Separate a part',
+    icon: PuzzlePieceIcon,
+    description: 'Point at a part and GeoSAM2 cuts it from the rest of the model. UVs, materials, and textures stay the same. Requires a static GLB with one mesh and one material.',
+  },
+  {
     id: 'uv.unwrap',
     title: 'UV atlas rebake',
     icon: BoundingBoxIcon,
@@ -143,6 +150,7 @@ export function detailLevels(asset: Asset): Array<{ level: number; triangles: nu
 export function studioOperationLabel(operation: string): string {
   switch (operation) {
     case 'mesh.simplify': return 'Optimize mesh';
+    case 'mesh.repart_views': return 'Render part views';
     case 'mesh.separate_parts': return 'Connected parts (retired)';
     case 'model.generate':
     case 'image.generate': return 'Generate model';

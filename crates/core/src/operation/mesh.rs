@@ -8,14 +8,16 @@ use super::{
     prepare::{PrepareOptions, prepare},
 };
 use crate::{
-    Asset, AtlasBakeOptions, CoreError, CoreResult, QuadRetopologyOptions, bake_glb,
+    Artifact, Asset, AtlasBakeOptions, CoreError, CoreResult, QuadRetopologyOptions, bake_glb,
     compress_mesh_glb,
     glb::{
         self, MeshCleanupOptions, TextureOptions, cleanup_glb_with_options, optimize_textures_glb,
     },
     job_execution::JobExecution,
     lato2::{Lato2Options, Lato2Runtime},
-    optimize_render_glb, simplify_glb,
+    optimize_render_glb,
+    repart::{self, RepartOptions, separate_part},
+    simplify_glb,
     voxel_remesh::{VoxelRemeshOptions, voxel_remesh_glb},
 };
 
@@ -92,6 +94,10 @@ impl OperationCore {
             MeshRequest::Lato2(options) => {
                 Lato2Runtime::require_mesh(self.store.root(), options)?;
             }
+            MeshRequest::Repart(options) => {
+                options.require_backend(self.store.root())?;
+                options.check_clicks(self.store.root(), &mesh_source_artifact(&source)?.sha256)?;
+            }
             _ => {}
         }
         Ok(source)
@@ -139,16 +145,14 @@ impl OperationCore {
         let request = MeshRequest::parse(operation, parameters)?;
         let source = self.mesh_processing_source(asset_id, operation)?;
         request.check_source(&source)?;
-        let bytes = self
-            .store
-            .read_artifact(&mesh_source_artifact(&source)?.id)?
-            .bytes;
+        let model = mesh_source_artifact(&source)?;
+        let bytes = self.store.read_artifact(&model.id)?.bytes;
         execution.stage("process_mesh")?;
         let MeshOutput {
             glb,
             report,
             attachments,
-        } = self.run_mesh_request(request, &bytes, execution)?;
+        } = self.run_mesh_request(request, model, &bytes, execution)?;
         let mut metadata = json!({"operation": operation.id(), "report": report});
         if attachments.iter().any(|file| file.kind == "quad_topology") {
             metadata["quad_topology_artifact"] = json!(true);
@@ -170,6 +174,7 @@ impl OperationCore {
     fn run_mesh_request(
         &self,
         request: MeshRequest,
+        model: &Artifact,
         bytes: &[u8],
         execution: JobExecution<'_>,
     ) -> CoreResult<MeshOutput> {
@@ -220,6 +225,13 @@ impl OperationCore {
                 )?,
             ),
             MeshRequest::Prepare(options) => prepare(bytes, options, execution),
+            MeshRequest::Repart(options) => MeshOutput::new(separate_part(
+                self.store.root(),
+                &model.sha256,
+                bytes,
+                &options,
+                execution,
+            )?),
             MeshRequest::Unwrap(options) => {
                 MeshOutput::new(bake_glb(bytes, options).map_err(map_atlas_bake_error)?)
             }
@@ -273,6 +285,7 @@ enum MeshRequest {
     Unwrap(AtlasBakeOptions),
     Textures(TextureOptions),
     Prepare(PrepareOptions),
+    Repart(RepartOptions),
 }
 
 impl MeshRequest {
@@ -322,6 +335,11 @@ impl MeshRequest {
                 options.validate()?;
                 Self::Prepare(options)
             }
+            MeshOperation::Repart => {
+                let options: RepartOptions = parse_options(operation, parameters)?;
+                options.validate()?;
+                Self::Repart(options)
+            }
             MeshOperation::UnwrapUv => {
                 let options: AtlasBakeOptions = parse_options(operation, parameters)?;
                 meshharbor_atlas_baker::validate_options(options).map_err(map_atlas_bake_error)?;
@@ -339,6 +357,9 @@ impl MeshRequest {
             )
         {
             glb::validate_triangle_budget(options.target_triangles, triangles, primitives)?;
+        }
+        if let Self::Repart(_) = self {
+            repart::check_source(source)?;
         }
         Ok(())
     }
@@ -386,7 +407,7 @@ fn default_overdraw_threshold() -> f32 {
     DEFAULT_OVERDRAW_THRESHOLD
 }
 
-fn mesh_source_artifact(source: &Asset) -> CoreResult<&crate::Artifact> {
+pub(crate) fn mesh_source_artifact(source: &Asset) -> CoreResult<&crate::Artifact> {
     // The other files of a version, such as its quad OBJ, are not its model.
     ["source", "derived"]
         .into_iter()

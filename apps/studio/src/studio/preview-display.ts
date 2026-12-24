@@ -32,12 +32,15 @@ export function restorePreviewMaterials<
   originalMaterials.clear();
 }
 
-export function separatedPartInfo(metadata: Record<string, unknown>) {
+/** The names of the parts a model was split into, in the order of its primitives. */
+export function separatedPartNames(metadata: Record<string, unknown>): string[] | null {
   const report = metadata.report;
+  if (metadata.operation === 'mesh.repart') return ['Remaining model', 'Separated part'];
   if (metadata.operation !== 'mesh.separate_parts' || !report || typeof report !== 'object') return null;
   const { output_primitives: count, grouped_components: grouped } = report as Record<string, unknown>;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 256) return null;
-  return { count, grouped: typeof grouped === 'number' && grouped > 0 };
+  return Array.from({ length: count }, (_, index) =>
+    index === count - 1 && typeof grouped === 'number' && grouped > 0 ? 'Grouped fragments' : `Part ${index + 1}`);
 }
 
 export function applyPreviewPartMaterials<Mesh extends PreviewMaterialTarget, Material>(

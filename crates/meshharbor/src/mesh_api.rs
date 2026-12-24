@@ -30,6 +30,7 @@ pub(crate) const fn segment(operation: MeshOperation) -> &'static str {
         MeshOperation::Compress => "compress",
         MeshOperation::OptimizeTextures => "optimize-textures",
         MeshOperation::Prepare => "prepare",
+        MeshOperation::Repart => "repart",
     }
 }
 
@@ -55,6 +56,10 @@ pub(crate) fn visit(visitor: &mut impl Visitor) {
     visitor.route::<actions::PrepareMesh>(
         Prepare,
         "Queue every delivery edit for the web or a game engine as one job",
+    );
+    visitor.route::<actions::RepartMesh>(
+        Repart,
+        "Queue the separation of a part selected in the rendered views",
     );
     visitor.route::<QuadRetopologyOptions>(Retopology, "Queue QuadriFlow retopology");
     visitor.route::<actions::RetopologizeLato2>(RetopologyLato2, "Queue LATO.2 retopology");

@@ -12,13 +12,14 @@ import { Disclosure } from './Disclosure';
 import { HelpTip } from './HelpTip';
 import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, type meshCapabilities, meshOperationOptions, MIN_VOXEL_RESOLUTION, toolAcceptsMesh } from './mesh-tools';
 import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
+import { RepartSettings } from './RepartSettings';
 import type { SettingsSection } from './SettingsPage';
 import type { Asset, MeshOperationId, MeshParameters, Operation, RuntimeInfo } from './types';
 import type { MeshToolForm } from './useMeshToolForm';
 
 export function MeshToolInspector({
   tool: toolId, form, asset, mesh, runtime, operations, connected, busy, runningOperation, canSimplify, installingBackend,
-  onChooseModel, onSimplify, onRun, onInstallBackend, openSettings,
+  onChooseModel, onSimplify, onRun, onRenderViews, onInstallBackend, openSettings,
 }: {
   tool: 'optimize' | MeshOperationId;
   form: MeshToolForm;
@@ -35,6 +36,7 @@ export function MeshToolInspector({
   onChooseModel: () => void;
   onSimplify: () => void;
   onRun: (operation: MeshOperationId, parameters: MeshParameters) => void;
+  onRenderViews: () => void;
   onInstallBackend: () => void;
   openSettings: (section: SettingsSection) => void;
 }) {
@@ -118,6 +120,9 @@ export function MeshToolInspector({
       {tool.id === 'mesh.retopology_lato2' ? runtime && <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={runningOperation === tool.id}
         disabled={!mesh.editable || !available || !idle}
         onRun={parameters => onRun('mesh.retopology_lato2', parameters)}
+        onSetup={() => openSettings('models')} /> : tool.id === 'mesh.repart' ? operations.length > 0 && <RepartSettings form={form.repart}
+        available={available} disabled={!editable || !idle} rendering={runningOperation === 'mesh.repart_views'}
+        onRender={onRenderViews} onRun={parameters => onRun('mesh.repart', parameters)}
         onSetup={() => openSettings('models')} /> : <div className="grid gap-2">
         {form.parameters.map(field => 'choices' in field ? <Field key={field.name}>
           <FieldLabel htmlFor={`mesh-parameter-${field.name}`}>{field.label}</FieldLabel>

@@ -1,20 +1,22 @@
 import { useState } from 'react';
 import type { MeshHarborApi } from './api';
 import { DEFAULT_VOXEL_RESOLUTION, MAX_VOXEL_RESOLUTION, meshParameterFields, MIN_VOXEL_RESOLUTION } from './mesh-tools';
-import type { Asset, MeshOperationId } from './types';
+import type { Asset, MeshOperationId, MeshParameters } from './types';
+import { useRepart } from './useRepart';
 import { useRetopologyPreflight } from './useRetopologyPreflight';
 import type { Inspector } from './workbench-state';
 
 const MAX_TRIANGLES = 10_000_000;
 
 /** Settings of the mesh tools. They are kept while the user switches between tools. */
-export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
+export function useMeshToolForm({ api, tool, asset, editable, checkInput, canRepart }: {
   api: MeshHarborApi;
   tool: Inspector;
   asset: Asset | null;
   editable: boolean;
-  /** Whether the engine is free to check the input of a retopology run. */
+  /** Whether the engine is free to check the input of the open tool. */
   checkInput: boolean;
+  canRepart: boolean;
 }) {
   const [targetTriangles, setTargetTriangles] = useState(4000);
   const [maxErrorDraft, setMaxErrorDraft] = useState('0.02');
@@ -36,6 +38,8 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
   const { checking: checkingInput, report: inputCheck } = useRetopologyPreflight(api,
     tool === 'mesh.retopology' && checkInput && validQuadTarget && editable && asset ? asset.id : null, requestedQuads);
 
+  const repart = useRepart(api, editable && asset ? asset.id : null, tool === 'mesh.repart' && checkInput && canRepart);
+
   const voxelResolution = Number(voxelResolutionDraft);
   const validVoxelResolution = Number.isInteger(voxelResolution)
     && voxelResolution >= MIN_VOXEL_RESOLUTION && voxelResolution <= MAX_VOXEL_RESOLUTION;
@@ -56,13 +60,14 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
     maxErrorDraft, setMaxErrorDraft, maxError, validMaxError,
     quadTargetEnabled, setQuadTargetEnabled, targetQuads, setTargetQuads, validQuadTarget, checkingInput, inputCheck,
     voxelResolutionDraft, setVoxelResolutionDraft, validVoxelResolution,
+    repart,
     parameters,
     setParameter(name: string, draft: string) { setParameterDrafts(current => ({ ...current, [name]: draft })); },
     /** Whether the tool's own settings allow a run. */
     ready: tool === 'mesh.retopology' ? inputCheck !== null
       : tool === 'mesh.voxel_remesh' ? validVoxelResolution : parameters.every(field => field.valid),
     /** The entered settings of a tool, as the engine expects them. */
-    parametersFor(operation: MeshOperationId): Record<string, number | string> {
+    parametersFor(operation: MeshOperationId): MeshParameters {
       if (operation === 'mesh.voxel_remesh') return { resolution: voxelResolution };
       if (operation === 'mesh.retopology') return requestedQuads === undefined ? {} : { target_quads: requestedQuads };
       return Object.fromEntries(parameters.flatMap(field => field.value === undefined ? [] : [[field.name, field.value]]));

@@ -1,6 +1,6 @@
 # Semantic repart feasibility
 
-**Decision:** prototype guided separation with GeoSAM2. It can label meaningful regions inside a single connected mesh, but a label is not a cut, a complete part, or a joint. The [source-checkout prototype](../runtimes/geosam2/README.md) exports a selected part and remainder; no AI repart operation is shipped in Studio. The previous connected-component operation has been retired; its saved outputs and job history remain readable.
+**Decision:** prototype guided separation with GeoSAM2. It can label meaningful regions inside a single connected mesh, but a label is not a cut, a complete part, or a joint. The prototype has since become the experimental [Separate a part](../runtimes/geosam2/README.md) tool, which exports a selected part and the remainder; it does not fill cuts or set up joints. This page records the study that led to it. The previous connected-component operation has been retired; its saved outputs and job history remain readable.
 
 ## Candidates
 

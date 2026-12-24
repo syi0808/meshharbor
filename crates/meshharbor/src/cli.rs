@@ -464,14 +464,14 @@ pub(crate) fn default_data_dir_for(
     }
 }
 
-/// Simplify has its own command, and LATO.2 needs the running engine.
+/// Simplify has its own command, and LATO.2 and Repart need the running engine.
 fn local_mesh_operation() -> impl clap::builder::TypedValueParser<Value = MeshOperation> {
     let ids = MeshOperation::ALL
         .into_iter()
         .filter(|operation| {
             !matches!(
                 operation,
-                MeshOperation::Simplify | MeshOperation::RetopologyLato2
+                MeshOperation::Simplify | MeshOperation::RetopologyLato2 | MeshOperation::Repart
             )
         })
         .map(MeshOperation::id);

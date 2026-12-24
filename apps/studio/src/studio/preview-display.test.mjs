@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyPreviewMaterial, applyPreviewPartIsolation, applyPreviewPartMaterials, isLocalPreviewResource, restorePreviewMaterials, separatedPartInfo } from './preview-display.ts';
+import { applyPreviewMaterial, applyPreviewPartIsolation, applyPreviewPartMaterials, isLocalPreviewResource, restorePreviewMaterials, separatedPartNames } from './preview-display.ts';
 
 test('triangle wireframe swaps preview materials and restores original references without changing geometry', () => {
   const sharedMaterial = { name: 'shared material', wireframe: false };
@@ -83,11 +83,15 @@ test('part highlighting colors each primitive and dims unselected parts without 
 });
 
 test('only a part separation result with a bounded primitive count can enable part display', () => {
-  assert.deepEqual(separatedPartInfo({
+  const names = separatedPartNames({
     operation: 'mesh.separate_parts', report: { output_primitives: 256, grouped_components: 10 },
-  }), { count: 256, grouped: true });
-  assert.equal(separatedPartInfo({ operation: 'mesh.cleanup', report: { output_primitives: 2 } }), null);
-  assert.equal(separatedPartInfo({ operation: 'mesh.separate_parts', report: { output_primitives: 257 } }), null);
+  });
+  assert.deepEqual([names.length, names[0], names[254], names[255]], [256, 'Part 1', 'Part 255', 'Grouped fragments']);
+  assert.deepEqual(separatedPartNames({ operation: 'mesh.separate_parts', report: { output_primitives: 2, grouped_components: 0 } }),
+    ['Part 1', 'Part 2']);
+  assert.deepEqual(separatedPartNames({ operation: 'mesh.repart' }), ['Remaining model', 'Separated part']);
+  assert.equal(separatedPartNames({ operation: 'mesh.cleanup', report: { output_primitives: 2 } }), null);
+  assert.equal(separatedPartNames({ operation: 'mesh.separate_parts', report: { output_primitives: 257 } }), null);
 });
 
 test('part isolation follows the selection and restores only visibility it changed', () => {

@@ -157,6 +157,7 @@ export function App() {
   const meshForm = useMeshToolForm({
     api, tool: inspector, asset: selectedAsset, editable: mesh.editable,
     checkInput: !settingsSection && connected && !isRunning && !localGenerationActive,
+    canRepart: implemented('mesh.repart'),
   });
   const canSimplify = mesh.editable && meshForm.validTriangleLimit && meshForm.validMaxError && implemented('mesh.simplify');
   const canGenerate = catalog !== null && form.profile?.ready === true
@@ -562,6 +563,7 @@ export function App() {
           runtime={runtime} operations={operations} connected={connected} busy={busy} runningOperation={isRunning ? job.operation : null}
           canSimplify={canSimplify} installingBackend={quadriflow.installing}
           onChooseModel={browseModels} onSimplify={simplify} onRun={runMeshOperation}
+          onRenderViews={() => startEdit(id => api.createRepartViewsJob(id), 'Could not start rendering the views.')}
           onInstallBackend={quadriflow.install} openSettings={openSettings} />}
   </InspectorPanel>;
 
