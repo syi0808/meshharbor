@@ -863,13 +863,19 @@ fn prepare_quadriflow_input(
     }
     let (positions, indices, project_appearance) = match extract_retopology_geometry(bytes) {
         Ok((positions, indices)) => (positions, indices, false),
-        Err(_) => {
-            let source = meshharbor_atlas_baker::extract_projection_source_mesh(bytes)
-                    .map_err(|error| {
-                        CoreError::OperationUnavailable(format!(
-                            "Retopology accepts either supported untextured geometry or one static embedded PNG PBR mesh for projection: {error}"
-                        ))
-                    })?;
+        Err(geometry_error) => {
+            let source = meshharbor_atlas_baker::extract_projection_source_mesh(bytes).map_err(
+                |error| {
+                    let geometry_error = match geometry_error {
+                        CoreError::InvalidInput(message)
+                        | CoreError::OperationUnavailable(message) => message,
+                        other => other.to_string(),
+                    };
+                    CoreError::OperationUnavailable(format!(
+                        "Retopology accepts either supported untextured geometry or one static embedded PNG PBR mesh for projection: {error}. As untextured geometry: {geometry_error}"
+                    ))
+                },
+            )?;
             (source.positions, source.indices, true)
         }
     };

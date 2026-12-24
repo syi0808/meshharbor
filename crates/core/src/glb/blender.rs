@@ -93,7 +93,7 @@ pub(super) fn decode_meshopt(glb: &mut GlbFile) -> Result<(), CoreError> {
     }
     glb.document["buffers"] = json!([{"byteLength": decoded.len()}]);
     for list in ["extensionsUsed", "extensionsRequired"] {
-        if let Some(names) = glb.document[list].as_array_mut() {
+        if let Some(names) = glb.document.get_mut(list).and_then(Value::as_array_mut) {
             names.retain(|name| {
                 !name
                     .as_str()
@@ -116,9 +116,13 @@ pub fn export_embedded_gltf(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     let bytes = prepare_blender_glb(bytes)?;
     let mut glb = GlbFile::parse(&bytes)?;
     if let Some(binary) = glb.binary.take() {
-        let buffer = glb.document["buffers"].get_mut(0).ok_or_else(|| {
-            CoreError::InvalidInput("The GLB has no descriptor for its embedded buffer.".into())
-        })?;
+        let buffer = glb
+            .document
+            .get_mut("buffers")
+            .and_then(|buffers| buffers.get_mut(0))
+            .ok_or_else(|| {
+                CoreError::InvalidInput("The GLB has no descriptor for its embedded buffer.".into())
+            })?;
         let data = number(buffer, "byteLength")
             .filter(|length| {
                 binary.len().saturating_sub(*length) <= 3 && buffer.get("uri").is_none()

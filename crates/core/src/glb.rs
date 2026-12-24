@@ -2843,25 +2843,21 @@ fn decode_float_vectors(
         .get("normalized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Bound the allocation by the validated view, not by an untrusted count.
+    let fits = count == 0
+        || (count - 1)
+            .checked_mul(stride)
+            .and_then(|last| start.checked_add(last)?.checked_add(element_size))
+            .is_some_and(|end| end <= view_end);
+    if !fits {
+        return Err(CoreError::InvalidInput(format!(
+            "{semantic} accessor exceeds the GLB binary chunk."
+        )));
+    }
     let mut vectors = Vec::with_capacity(count);
     for vertex in 0..count {
-        let offset =
-            start
-                .checked_add(vertex.checked_mul(stride).ok_or_else(|| {
-                    CoreError::InvalidInput(format!("{semantic} offset overflowed."))
-                })?)
-                .ok_or_else(|| CoreError::InvalidInput(format!("{semantic} offset overflowed.")))?;
-        let element_end = offset
-            .checked_add(element_size)
-            .filter(|end| *end <= view_end)
-            .ok_or_else(|| {
-                CoreError::InvalidInput(format!(
-                    "{semantic} accessor exceeds the GLB binary chunk."
-                ))
-            })?;
-        let element = binary.get(offset..element_end).ok_or_else(|| {
-            CoreError::InvalidInput(format!("{semantic} accessor exceeds the GLB binary chunk."))
-        })?;
+        let offset = start + vertex * stride;
+        let element = &binary[offset..offset + element_size];
         let mut vector = Vec::with_capacity(dimensions);
         for component in 0..dimensions {
             let part = &element[component * component_size..(component + 1) * component_size];
@@ -3472,6 +3468,59 @@ mod tests {
                 &binary[old..old + len]
             );
         }
+    }
+
+    #[test]
+    fn oversized_accessor_count_is_rejected_before_allocation() {
+        let mut glb = GlbFile::parse(&grid_glb(4)).unwrap();
+        for count in [17u64, 1 << 52, u64::MAX] {
+            glb.document["accessors"][0]["count"] = json!(count);
+            let bytes = glb.write().unwrap();
+            for result in [
+                cleanup_glb(&bytes).map(|_| ()),
+                optimize_render_glb(&bytes, 1.05).map(|_| ()),
+                simplify_glb(&bytes, 4, 1.0).map(|_| ()),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("exceeds the GLB binary chunk"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_untextured_retopology_input_explains_both_checks() {
+        let mut glb = GlbFile::parse(&tetrahedron_glb()).unwrap();
+        glb.document["nodes"][0]["scale"] = json!([2.0, 2.0, 2.0]);
+        let error = crate::quadriflow_preflight_glb(&glb.write().unwrap(), Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TEXCOORD_0"), "{error}");
+        assert!(
+            error.contains("bake transforms into vertex positions"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gltf_export_tolerates_missing_buffer_and_extension_lists() {
+        let glb = GlbFile {
+            document: json!([]),
+            binary: Some(vec![0; 4]),
+            other_chunks: Vec::new(),
+        };
+        let error = export_embedded_gltf(glb.write().unwrap()).unwrap_err();
+        assert!(matches!(error, CoreError::InvalidInput(_)));
+
+        // Meshopt data with an uncompressed fallback is used but not required.
+        let (compressed, _) = compress_mesh_glb(&grid_glb(12)).unwrap();
+        let mut glb = GlbFile::parse(&compressed).unwrap();
+        glb.document
+            .as_object_mut()
+            .unwrap()
+            .remove("extensionsRequired");
+        let restored = prepare_blender_glb(glb.write().unwrap()).unwrap();
+        let restored = GlbFile::parse(&restored).unwrap();
+        assert!(restored.document.get("extensionsRequired").is_none());
     }
 
     #[test]
