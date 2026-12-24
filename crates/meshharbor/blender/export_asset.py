@@ -2,16 +2,28 @@
 
 import math
 from pathlib import Path
+import re
 import sys
 import zipfile
 
 import bpy
 from bpy_extras import image_utils
 
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+OBJ_FILES = {".obj", ".mtl", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".webp"}
+FILE_REFERENCE = re.compile(rb"\s*(mtllib|map_|bump|norm|disp|decal|refl)", re.IGNORECASE)
+# An absolute path, or one with a parent folder in it, up to its last separator.
+OUTSIDE_PATH = re.compile(rb"(\s\"?)(?:[A-Za-z]:|[\\/]|[^\s]*?\.\.[\\/])(?:.*[\\/])?")
+
 
 def import_mesh(source):
     if source.suffix == ".glb":
         return bpy.ops.import_scene.gltf(filepath=str(source))
+    if source.suffix == ".stl":
+        # STL has no units. Read the millimeters that the STL export writes.
+        return apply_transforms(bpy.ops.wm.stl_import(filepath=str(source), global_scale=0.001))
+    if source.suffix in (".obj", ".zip"):
+        return apply_transforms(import_obj(source))
 
     # FBX paths can point anywhere on the host. The bundled importer still
     # handles embedded bytes itself, so give it placeholders instead of letting
@@ -33,6 +45,62 @@ def import_mesh(source):
         if not image.packed_file:
             bpy.data.images.remove(image, do_unlink=True)
     return result
+
+
+def apply_transforms(result):
+    # These formats have plain geometry. Blender adds a rotation and scale for its
+    # own axes and units, which other tools would have to take into account.
+    for obj in bpy.context.scene.objects:
+        if obj.type == "MESH":
+            obj.data.transform(obj.matrix_world)
+            obj.matrix_world.identity()
+    return result
+
+
+def import_obj(source):
+    """Load one OBJ, alone or zipped with its materials and textures."""
+    directory = source.parent / "unpacked"
+    directory.mkdir()
+    if source.suffix == ".zip":
+        remaining = MAX_UNPACKED_BYTES
+        with zipfile.ZipFile(source) as archive:
+            for entry in archive.infolist():
+                name = Path(entry.filename)
+                if entry.is_dir() or name.suffix.lower() not in OBJ_FILES or name.name.startswith("._"):
+                    continue
+                remaining -= entry.file_size
+                if remaining < 0:
+                    raise ValueError("The archive is too large")
+                archive.extract(entry, directory)
+    else:
+        source.rename(directory / source.name)
+    models = [path for path in directory.rglob("*") if path.suffix.lower() == ".obj"]
+    if len(models) != 1:
+        raise ValueError("Expected exactly one OBJ")
+    for path in list(directory.rglob("*")):
+        if path.suffix.lower() in (".obj", ".mtl"):
+            keep_references_inside(path)
+
+    result = bpy.ops.wm.obj_import(filepath=str(models[0]))
+    root = directory.resolve()
+    for image in list(bpy.data.images):
+        if not Path(bpy.path.abspath(image.filepath)).resolve().is_relative_to(root):
+            bpy.data.images.remove(image, do_unlink=True)
+    return result
+
+
+def keep_references_inside(path):
+    # Materials and textures can be named by any host or network path, which
+    # Blender would open. Point those at files next to the one naming them.
+    rewritten = path.with_name(path.name + ".rewritten")
+    with path.open("rb") as source, rewritten.open("wb") as target:
+        for line in source:
+            if FILE_REFERENCE.match(line):
+                if line.rstrip().endswith(b"\\"):
+                    continue
+                line = OUTSIDE_PATH.sub(rb"\1", line)
+            target.write(line)
+    rewritten.replace(path)
 
 
 def split_channel(image, channel, factor, destination):

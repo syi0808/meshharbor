@@ -410,6 +410,16 @@ impl Store {
         self.import_with_metadata(name, bytes, None, "source", Value::Null)
     }
 
+    /// Save a file converted from another format. `metadata` tells where it came from.
+    pub fn import_converted_asset(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        metadata: Value,
+    ) -> CoreResult<Asset> {
+        self.import_with_metadata(name, bytes, None, "source", metadata)
+    }
+
     pub fn import_derived_asset(
         &self,
         name: &str,

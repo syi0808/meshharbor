@@ -7,7 +7,7 @@ import { test } from './studio-fixture.mjs';
 async function openCube(page, name, bytes) {
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: bytes });
   const selected = page.getByRole('region', { name: 'Selected asset' });

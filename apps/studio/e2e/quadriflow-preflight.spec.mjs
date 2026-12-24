@@ -8,7 +8,7 @@ const isPreflight = request => request.url().endsWith('/retopology-preflight');
 async function importCube(page, name, options) {
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: quadriflowCube(options) });
   await expect(page.getByRole('region', { name: 'Selected asset' }).getByTitle(name, { exact: true })).toBeVisible();

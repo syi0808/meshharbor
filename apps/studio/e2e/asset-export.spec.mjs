@@ -9,7 +9,7 @@ test('converts a saved model to self-contained glTF without a generation job', a
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name, mimeType: 'model/gltf-binary', buffer: original });
   const selected = page.getByRole('region', { name: 'Selected asset' });

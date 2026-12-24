@@ -46,7 +46,7 @@ pub fn inspect_asset(filename: &str, bytes: &[u8]) -> Result<AssetDescriptor, Co
         .unwrap_or("")
         .to_ascii_lowercase();
     Err(CoreError::InvalidInput(format!(
-        "Unsupported or malformed asset '{}'. Accepted inputs are PNG, JPEG, and GLB.",
+        "Unsupported or malformed asset '{}'. Accepted inputs are PNG, JPEG, and GLB. FBX, OBJ, and STL files can be imported through Blender.",
         if extension.is_empty() {
             "file"
         } else {

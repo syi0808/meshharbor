@@ -11,7 +11,7 @@ test('Inventory captures material thumbnails and reuses them after reload', asyn
   reference.data.fill(255);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    inventory.getByRole('button', { name: 'Open GLB' }).click(),
+    inventory.getByRole('button', { name: 'Open model' }).click(),
   ]);
   await chooser.setFiles([
     { name: 'painted.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() },
@@ -50,7 +50,7 @@ test('Inventory captures material thumbnails and reuses them after reload', asyn
   expect(new Set(bounds.map(card => Math.round(card.x))).size).toBe(2);
   await images.click();
   await expect(painted).toHaveCount(0);
-  await expect(inventory.getByRole('button', { name: 'Open GLB' })).toHaveCount(0);
+  await expect(inventory.getByRole('button', { name: 'Open model' })).toHaveCount(0);
   const [imageChooser] = await Promise.all([
     page.waitForEvent('filechooser'),
     inventory.getByRole('button', { name: 'Import images' }).click(),
@@ -98,7 +98,7 @@ test('the Empty drop surface accepts images through the workbench', async ({ pag
     return data;
   }, Array.from(PNG.sync.write(image)));
   await workbench.dispatchEvent('dragover', { dataTransfer: transfer });
-  const overlay = page.locator('[data-slot="empty"]').filter({ hasText: 'Drop a GLB or source image here' });
+  const overlay = page.locator('[data-slot="empty"]').filter({ hasText: 'Drop a 3D model or source image here' });
   await expect(overlay).toBeVisible();
   await workbench.dispatchEvent('drop', { dataTransfer: transfer });
   await expect(overlay).toHaveCount(0);
@@ -121,7 +121,7 @@ test('cold thumbnail and viewport share one transfer, then WebGL rests until dis
   await page.goto(studioOrigin);
   const [chooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('button', { name: 'Open GLB', exact: true }).click(),
+    page.getByRole('button', { name: 'Open model', exact: true }).click(),
   ]);
   await chooser.setFiles({ name: 'cold.glb', mimeType: 'model/gltf-binary', buffer: texturedGlb() });
   await expect(page.locator('img[data-asset-thumbnail]')).toHaveJSProperty('naturalWidth', 320);

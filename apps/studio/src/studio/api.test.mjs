@@ -8,7 +8,7 @@ import {
 } from './api.ts';
 import {
   importAssetBatch, MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES,
-  MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion,
+  MAX_MODEL_IMPORT_BYTES, planAssetImportUiCompletion,
 } from './asset-import.ts';
 import { jobResultCardModel, jobReportMatchesAsset } from './job-report.ts';
 
@@ -38,7 +38,7 @@ test('multi-file import validates mixed files, uploads sequentially, keeps going
   assert.equal(maxActiveUploads, 1, 'files must be uploaded one at a time');
   assert.deepEqual(result.assets, [{ id: 'Model.GLB' }, { id: 'texture.PNG' }]);
   assert.deepEqual(result.failures.map(({ index, fileName, message }) => [index, fileName, message]), [
-    [1, 'notes.txt', 'Unsupported file type. Choose a .glb, .png, .jpg, or .jpeg file.'],
+    [1, 'notes.txt', 'Unsupported file type. Choose a GLB, FBX, OBJ, STL, PNG, or JPEG file, or a ZIP with an OBJ and its materials.'],
     [2, 'too-large.png', 'File exceeds the 16 MiB image limit.'],
     [3, 'broken.jpg', 'Server rejected the image.'],
   ]);
@@ -87,7 +87,7 @@ test('multi-file import reports attempted failures without retrying them', async
 test('multi-file import refuses empty and oversized assets before calling the uploader', async () => {
   const files = [
     { name: 'empty.glb', size: 0 },
-    { name: 'too-large.glb', size: MAX_GLB_IMPORT_BYTES + 1 },
+    { name: 'too-large.glb', size: MAX_MODEL_IMPORT_BYTES + 1 },
     { name: 'ok.jpg', size: MAX_IMAGE_IMPORT_BYTES },
   ];
   const calls = [];
@@ -100,7 +100,7 @@ test('multi-file import refuses empty and oversized assets before calling the up
   assert.deepEqual(result.assets, ['ok.jpg']);
   assert.deepEqual(result.failures.map(({ fileName, message }) => [fileName, message]), [
     ['empty.glb', 'The file is empty.'],
-    ['too-large.glb', 'File exceeds the 512 MiB GLB limit.'],
+    ['too-large.glb', 'File exceeds the 512 MiB 3D model limit.'],
   ]);
 });
 

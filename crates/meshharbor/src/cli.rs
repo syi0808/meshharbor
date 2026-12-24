@@ -14,6 +14,7 @@ use tokio::{fs, io::AsyncReadExt};
 
 use crate::{
     DEFAULT_LISTEN, engine_client, library,
+    model_import::import_file,
     output_files::{preflight_cli_output_paths, write_cli_output},
     runtime_api::acquire_generation_runtime_lock,
     server::open_operation_core,
@@ -206,7 +207,8 @@ impl LocalCommand {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("asset");
-                let asset = OperationCore::open(root)?.import_asset(name, &bytes)?;
+                let core = OperationCore::open(root)?;
+                let asset = import_file(&core, name.into(), bytes).await?;
                 println!("{}", serde_json::to_string_pretty(&asset)?);
             }
             LocalCommand::Inspect { file } => {

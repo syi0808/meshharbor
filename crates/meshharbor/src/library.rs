@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::{
     BoxError, data_dir_lock,
+    model_import::import_file,
     server::{ApiError, AppState, blocking},
 };
 
@@ -206,8 +207,9 @@ pub(super) async fn api_import_asset(
             MAX_ASSET_BYTES / (1024 * 1024)
         ))));
     }
-    let asset = blocking(move || state.core.import_asset(&query.filename, &body)).await?;
-    Ok(Json(asset))
+    Ok(Json(
+        import_file(&state.core, query.filename, body.into()).await?,
+    ))
 }
 
 pub(super) async fn api_get_asset(

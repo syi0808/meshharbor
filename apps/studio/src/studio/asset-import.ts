@@ -1,6 +1,6 @@
 export const MAX_ASSET_IMPORT_FILES = 10;
 export const MAX_IMAGE_IMPORT_BYTES = 16 * 1024 * 1024;
-export const MAX_GLB_IMPORT_BYTES = 512 * 1024 * 1024;
+export const MAX_MODEL_IMPORT_BYTES = 512 * 1024 * 1024;
 
 export type AssetImportKind = 'mesh' | 'image';
 
@@ -66,11 +66,11 @@ export async function importAssetBatch<TFile extends { name: string; size: numbe
     const file = files[index];
     if (!file) continue;
     const name = file.name.toLowerCase();
-    const kind: AssetImportKind | null = name.endsWith('.glb')
+    const kind: AssetImportKind | null = /\.(glb|fbx|obj|stl|zip)$/.test(name)
       ? 'mesh'
       : /\.(png|jpe?g)$/.test(name) ? 'image' : null;
     if (!kind) {
-      failures.push({ index, fileName: file.name, message: 'Unsupported file type. Choose a .glb, .png, .jpg, or .jpeg file.' });
+      failures.push({ index, fileName: file.name, message: 'Unsupported file type. Choose a GLB, FBX, OBJ, STL, PNG, or JPEG file, or a ZIP with an OBJ and its materials.' });
       continue;
     }
     if (!Number.isFinite(file.size) || file.size < 0) {
@@ -81,13 +81,13 @@ export async function importAssetBatch<TFile extends { name: string; size: numbe
       failures.push({ index, fileName: file.name, message: 'The file is empty.' });
       continue;
     }
-    const sizeLimit = kind === 'image' ? MAX_IMAGE_IMPORT_BYTES : MAX_GLB_IMPORT_BYTES;
+    const sizeLimit = kind === 'image' ? MAX_IMAGE_IMPORT_BYTES : MAX_MODEL_IMPORT_BYTES;
     if (file.size > sizeLimit) {
       const sizeLimitMiB = sizeLimit / (1024 * 1024);
       failures.push({
         index,
         fileName: file.name,
-        message: `File exceeds the ${sizeLimitMiB} MiB ${kind === 'image' ? 'image' : 'GLB'} limit.`,
+        message: `File exceeds the ${sizeLimitMiB} MiB ${kind === 'image' ? 'image' : '3D model'} limit.`,
       });
       continue;
     }

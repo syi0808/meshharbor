@@ -37,7 +37,7 @@ cargo run --locked --bin meshharbor -- serve --listen 127.0.0.1:7432
 
 Open **http://127.0.0.1:7432**. The server is single-user and loopback-only; do not expose it through a public proxy. If other people have accounts on the computer, add [`--require-auth`](docs/rest-api.md#require-authentication).
 
-- **Open and refine a GLB:** Select **Inventory → 3D models → Open GLB**. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
+- **Open and refine a model:** Select **Inventory → 3D models → Open model**. FBX, OBJ, and STL files are converted to GLB, which needs Blender 4.2 or later. Use **Optimize**, compare **Original** and **Result**, then **Export GLB**.
 - **Generate with a local model:** Install a backend in **Settings → Models**. Once ready, open **New model**, provide its input, and click **Generate 3D**. Studio opens the inventory and selects the new card as it goes from queued to completed.
 - **Generate with a cloud model:** Connect your API key in **Settings → Connections**, then pick a Tripo or Meshy model under **New model → Generation model**. This sends the chosen input to the provider and uses your account credits.
 

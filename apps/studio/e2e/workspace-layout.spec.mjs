@@ -71,7 +71,7 @@ test('LATO.2 appears once and submits distinct Mesh to Mesh and Image to 3D jobs
   await page.goto(studioOrigin);
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
   const tools = page.getByRole('group', { name: 'Model tools' });
-  const reference = await chooseFile(page, page.getByRole('button', { name: 'Open GLB', exact: true }),
+  const reference = await chooseFile(page, page.getByRole('button', { name: 'Open model', exact: true }),
     'lato2-panel.glb', 'model/gltf-binary', texturedGlb({ singleMaterial: true }));
   await tools.getByRole('button', { name: 'Mesh to Mesh', exact: true }).click();
   const mesh = page.getByRole('complementary', { name: 'Mesh to Mesh' });
@@ -123,7 +123,7 @@ test('the tool panel stays docked on desktop and stacks on mobile while inventor
   const tools = page.getByRole('group', { name: 'Model tools' });
   const inventory = page.getByRole('banner').getByRole('button', { name: 'Inventory', exact: true });
   await expect(tools.getByRole('button', { name: 'Optimize' })).toBeEnabled();
-  await chooseFile(page, page.getByRole('button', { name: 'Open GLB', exact: true }), 'layout.glb',
+  await chooseFile(page, page.getByRole('button', { name: 'Open model', exact: true }), 'layout.glb',
     'model/gltf-binary', texturedGlb());
   const selected = page.getByRole('region', { name: 'Selected asset' });
   const rightDock = page.locator('#workbench-sidebar-dock');
@@ -156,7 +156,7 @@ test('the tool panel stays docked on desktop and stacks on mobile while inventor
   expect((await inventory.boundingBox()).y).toBeLessThan((await selected.boundingBox()).y);
   await inventory.click();
   const sheet = page.getByRole('dialog', { name: 'Inventory' });
-  await expect(sheet.getByRole('button', { name: 'Open GLB' })).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Open model' })).toBeVisible();
   await expect(sheet.getByRole('button', { name: 'Jobs', exact: true })).toHaveCount(0);
   await expect.poll(async () => {
     const { x, width } = await sheet.boundingBox();
@@ -278,7 +278,7 @@ test('generation uses its explicit reference and opens and selects the new inven
   await expect(generate.getByLabel('Text prompt')).toHaveCount(0);
   expect((await model.boundingBox()).y).toBeLessThan((await generate.getByRole('region', { name: 'Reference image' }).boundingBox()).y);
   await expect(generate.getByRole('button', { name: 'Generate 3D' })).toBeDisabled();
-  const active = await chooseFile(page, page.getByRole('button', { name: 'Open GLB', exact: true }), 'inspected.glb',
+  const active = await chooseFile(page, page.getByRole('button', { name: 'Open model', exact: true }), 'inspected.glb',
     'model/gltf-binary', texturedGlb());
   const selected = page.getByRole('region', { name: 'Selected asset' });
   await expect(selected.getByTitle(active.name)).toBeVisible();
@@ -466,7 +466,7 @@ test('generation can be queued, reordered and selected before its preview is rea
   });
   await page.goto(studioOrigin);
   await expect(page.locator('main')).toHaveAttribute('data-connection', 'connected');
-  const original = await chooseFile(page, page.getByRole('button', { name: 'Open GLB', exact: true }), 'original.glb', 'model/gltf-binary', texturedGlb());
+  const original = await chooseFile(page, page.getByRole('button', { name: 'Open model', exact: true }), 'original.glb', 'model/gltf-binary', texturedGlb());
   const image = new PNG({ width: 2, height: 2 });
   const form = page.getByRole('complementary', { name: 'Generate model' });
   const submit = form.getByRole('button', { name: 'Generate 3D', exact: true });

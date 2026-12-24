@@ -26,7 +26,7 @@ pub(crate) struct McpServer {
 #[serde(deny_unknown_fields)]
 struct ImportArgs {
     filename: String,
-    /// Base64-encoded PNG, JPEG, or GLB bytes.
+    /// Base64-encoded PNG, JPEG, GLB, FBX, OBJ, or STL bytes, or a ZIP with an OBJ and its materials. The filename's extension tells which.
     bytes_base64: String,
 }
 
@@ -46,7 +46,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Upload base64-encoded PNG, JPEG, or GLB bytes into the running Studio engine. Large local files can be uploaded with the CLI without base64."
+        description = "Upload base64-encoded PNG, JPEG, or GLB bytes into the running Studio engine. FBX, OBJ, and STL files are converted to GLB with Blender 4.2 or later. Large local files can be uploaded with the CLI without base64."
     )]
     async fn import_engine_asset(&self, params: Parameters<ImportArgs>) -> CallToolResult {
         engine_tool_result(

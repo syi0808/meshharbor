@@ -151,7 +151,7 @@ The explicit `meshharbor local` group works directly against `--data-dir` withou
 
 ## File and output limits
 
-- Import and inspection accept GLBs up to 512 MiB and PNG/JPEG images up to 16 MiB and 16 megapixels. Import checks image structure and dimensions but does not decode pixels. Generation verifies stored image sizes and hashes before starting a worker. External image URIs in GLBs are not fetched.
+- Import and inspection accept GLBs up to 512 MiB and PNG/JPEG images up to 16 MiB and 16 megapixels. Import also converts FBX, OBJ, STL, and zipped OBJ files up to 512 MiB to GLB, which needs [Blender 4.2 or later](rest-api.md#importing-other-model-formats). Import checks image structure and dimensions but does not decode pixels. Generation verifies stored image sizes and hashes before starting a worker. External image URIs in GLBs are not fetched.
 - Create parent directories before exporting. `--output` and `--quad-output` reject existing files and symlinks. A failed write may leave a partial new file; inspect or remove it before retrying.
 - [QuadriFlow retopology](retopology-candidate.md) is unavailable in this build. When an approved sidecar is available, its preview GLB and editable quad OBJ must use distinct paths (case-only aliases are rejected on Windows).
 
