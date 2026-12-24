@@ -54,6 +54,34 @@ pub(crate) struct OptimizeRendering {
     pub overdraw_threshold: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TextureFormat {
+    /// Keep PNG as PNG and JPEG as JPEG.
+    Original,
+    /// Smaller files that browsers and Blender read.
+    Webp,
+    /// GPU-compressed textures that need KHR_texture_basisu support.
+    Ktx2,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, clap::Args)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OptimizeTextures {
+    /// Longest side in pixels (16 to 8192, default 2048). Smaller textures keep their size.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
+    /// Output format (default webp).
+    #[arg(long, value_enum)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<TextureFormat>,
+    /// Encoder quality from 1 to 100 (default 85).
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RetopologizeLato2 {

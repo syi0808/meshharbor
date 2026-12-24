@@ -105,7 +105,7 @@ function thumbnailRenderer() {
 }
 
 async function captureMesh(blob: Blob, signal: AbortSignal) {
-  const model = await loadPreviewModel(blob, signal);
+  const model = await loadPreviewModel(blob, signal, thumbnailRenderer);
   try {
     signal.throwIfAborted();
     const frame = frameFromObject(model);

@@ -1,10 +1,38 @@
-import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
+import { ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeTransparentIcon, GaugeIcon, GridFourIcon, ImagesIcon, SquaresFourIcon, type Icon } from '@phosphor-icons/react';
 import type { Asset, MeshOperationId } from './types';
 
 export const DEFAULT_VOXEL_RESOLUTION = 96;
 export const MIN_VOXEL_RESOLUTION = 16;
 export const MAX_VOXEL_RESOLUTION = 160;
-export const meshParameterFields = {
+
+export interface MeshNumberField {
+  name: string;
+  label: string;
+  min: number;
+  max: number;
+  step: '1' | 'any';
+  initial: string;
+}
+
+export interface MeshChoiceField {
+  name: string;
+  label: string;
+  choices: ReadonlyArray<{ value: string; label: string; description: string }>;
+  initial: string;
+}
+
+const textureFormats = [
+  { value: 'webp', label: 'WebP', description: 'Small downloads. Works in browsers and Blender; other viewers need EXT_texture_webp.' },
+  { value: 'ktx2', label: 'KTX2', description: 'Also stays compressed in video memory. Needs a viewer with KHR_texture_basisu; Blender cannot open it.' },
+  { value: 'original', label: 'Original format', description: 'Only shrinks textures. PNG and JPEG open everywhere.' },
+];
+
+export const meshParameterFields: Partial<Record<MeshOperationId, ReadonlyArray<MeshNumberField | MeshChoiceField>>> = {
+  'texture.optimize': [
+    { name: 'format', label: 'Format', initial: 'webp', choices: textureFormats },
+    { name: 'max_size', label: 'Largest side in pixels', min: 16, max: 8192, step: '1', initial: '2048' },
+    { name: 'quality', label: 'Quality', min: 1, max: 100, step: '1', initial: '85' },
+  ],
   'uv.unwrap': [
     { name: 'resolution', label: 'Atlas resolution', min: 64, max: 4096, step: '1', initial: '1024' },
     { name: 'padding', label: 'Chart padding', min: 0, max: 64, step: '1', initial: '8' },
@@ -12,7 +40,7 @@ export const meshParameterFields = {
   'render.optimize': [
     { name: 'overdraw_threshold', label: 'Overdraw threshold', min: 1, max: 1.5, step: 'any', initial: '1.05' },
   ],
-} as const;
+};
 
 export const meshOperationOptions: Array<{ id: MeshOperationId; title: string; label?: string; icon: Icon; description: string }> = [
   {
@@ -53,6 +81,13 @@ export const meshOperationOptions: Array<{ id: MeshOperationId; title: string; l
     description: 'Reorder triangles so the GPU can reuse vertices and avoid shading hidden pixels. The shape and triangle count stay the same; blended triangles keep their order.',
   },
   {
+    id: 'texture.optimize',
+    title: 'Texture optimization',
+    label: 'Textures',
+    icon: ImagesIcon,
+    description: 'Shrink large textures and store them in a smaller format. Geometry, materials, and animations stay the same.',
+  },
+  {
     id: 'mesh.compress',
     title: 'Compression',
     icon: ArrowsInIcon,
@@ -66,7 +101,13 @@ export function meshCapabilities(asset: Asset | null) {
   const compressed = isMesh && (asset.metadata.compressed === true || asset.metadata.operation === 'mesh.compress');
   const animated = isMesh && asset.metadata.has_animations === true;
   const deformable = isMesh && (asset.metadata.has_skins === true || asset.metadata.has_morph_targets === true);
-  return { isMesh, compressed, animated, deformable, editable: isMesh && !asset.trashed && !compressed && !animated && !deformable };
+  const texturesEditable = isMesh && !asset.trashed && !compressed;
+  return { isMesh, compressed, animated, deformable, texturesEditable, editable: texturesEditable && !animated && !deformable };
+}
+
+/** Texture edits leave the geometry alone, so they also accept animated models. */
+export function toolAcceptsMesh(tool: string, mesh: ReturnType<typeof meshCapabilities>): boolean {
+  return tool === 'texture.optimize' ? mesh.texturesEditable : mesh.editable;
 }
 
 export function studioOperationLabel(operation: string): string {

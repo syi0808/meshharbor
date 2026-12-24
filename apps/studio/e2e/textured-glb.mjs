@@ -4,8 +4,8 @@ import { PNG } from 'pngjs';
 const segments = 12;
 export const fixtureTriangles = 4 * segments ** 2;
 
-function encodePng(upper, lower) {
-  const png = new PNG({ width: 8, height: 8 });
+function encodePng(upper, lower, size) {
+  const png = new PNG({ width: size, height: size });
   for (let offset = 0; offset < png.data.length; offset += 4) {
     png.data.set(offset < png.data.length / 2 ? upper : lower, offset);
   }
@@ -57,7 +57,7 @@ function chunk(type, bytes, padding) {
   return Buffer.concat([header, aligned]);
 }
 
-export function texturedGlb({ singleMaterial = false } = {}) {
+export function texturedGlb({ singleMaterial = false, textureSize = 8 } = {}) {
   const payload = [];
   const bufferViews = [];
   const accessors = [];
@@ -91,9 +91,9 @@ export function texturedGlb({ singleMaterial = false } = {}) {
   const primitives = [panel(-1, -0.125, 0, addAccessor)];
   if (!singleMaterial) primitives.push(panel(0, 0.125, 1, addAccessor));
   const images = [
-    encodePng([225, 25, 16, 255], [16, 190, 25, 255]),
-    encodePng([25, 47, 230, 255], [230, 194, 19, 255]),
-    encodePng([255, 90, 24, 255], [255, 210, 115, 255]),
+    encodePng([225, 25, 16, 255], [16, 190, 25, 255], textureSize),
+    encodePng([25, 47, 230, 255], [230, 194, 19, 255], textureSize),
+    encodePng([255, 90, 24, 255], [255, 210, 115, 255], textureSize),
   ].map((png) => ({ mimeType: 'image/png', bufferView: addView(png) }));
   const binary = Buffer.concat(payload);
   const document = {

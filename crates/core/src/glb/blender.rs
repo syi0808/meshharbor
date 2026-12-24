@@ -7,6 +7,21 @@ use crate::CoreError;
 const COMPRESSION: [&str; 2] = ["KHR_meshopt_compression", "EXT_meshopt_compression"];
 
 pub fn prepare_blender_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+    let glb = GlbFile::parse(&bytes)?;
+    if array(&glb.document, "extensionsRequired")
+        .iter()
+        .any(|name| name == "KHR_texture_basisu")
+    {
+        return Err(CoreError::OperationUnavailable(
+            "Blender cannot read the KTX2 textures of this version. Choose an earlier version, or optimize its textures as WebP instead.".into(),
+        ));
+    }
+    drop(glb);
+    decoded_glb(bytes)
+}
+
+/// The same model without compressed geometry, which few tools read.
+fn decoded_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     validate_asset_size(bytes.len())?;
     let mut glb = GlbFile::parse(&bytes)?;
     if has_external_resources(&glb.document) {
@@ -113,7 +128,7 @@ pub(super) fn decode_meshopt(glb: &mut GlbFile) -> Result<(), CoreError> {
 
 /// Export text glTF with embedded buffers so it can be opened as a single file.
 pub fn export_embedded_gltf(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
-    let bytes = prepare_blender_glb(bytes)?;
+    let bytes = decoded_glb(bytes)?;
     let mut glb = GlbFile::parse(&bytes)?;
     if let Some(binary) = glb.binary.take() {
         let buffer = glb

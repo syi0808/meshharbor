@@ -130,7 +130,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Simplify, clean up, remesh, unwrap UVs, optimize rendering, compress, run retopology, or preflight QuadriFlow on a saved mesh version."
+        description = "Simplify, clean up, remesh, unwrap UVs, optimize textures or rendering, compress, run retopology, or preflight QuadriFlow on a saved mesh version."
     )]
     async fn engine_mesh(
         &self,

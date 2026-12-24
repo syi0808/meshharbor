@@ -114,6 +114,7 @@ const meshFeatures: Record<MeshOperationId, string> = {
   'uv.unwrap': 'unwrap-uv',
   'render.optimize': 'optimize-rendering',
   'mesh.compress': 'compress',
+  'texture.optimize': 'optimize-textures',
   'mesh.retopology': 'retopology',
   'mesh.retopology_lato2': 'retopology-lato2',
 };

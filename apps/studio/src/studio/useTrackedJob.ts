@@ -131,6 +131,10 @@ function announceCompletion(latest: Job, operationLabel: (operation: string) => 
     } else if (latest.operation === 'mesh.compress') {
       const saved = Number(resultReport.bytes_saved ?? 0);
       notify('success', `Compression complete. Saved ${formatSize(saved)}. The exported GLB requires KHR_meshopt_compression support.`);
+    } else if (latest.operation === 'texture.optimize') {
+      const before = Number(resultReport.texture_bytes_before ?? 0);
+      const after = Number(resultReport.texture_bytes_after ?? 0);
+      notify('success', `Texture optimization complete. Texture data: ${formatSize(before)} → ${formatSize(after)}.`);
     } else if (latest.operation === 'mesh.retopology') {
       const projection = resultReport.appearance_projection;
       const coverage = projection && typeof projection === 'object'

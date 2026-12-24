@@ -7,7 +7,9 @@ use super::{MeshOperation, MeshOperationResult, OperationCore, map_atlas_bake_er
 use crate::{
     Asset, AtlasBakeOptions, CoreError, CoreResult, QuadRetopologyOptions, bake_glb,
     compress_mesh_glb,
-    glb::{self, MeshCleanupOptions, cleanup_glb_with_options},
+    glb::{
+        self, MeshCleanupOptions, TextureOptions, cleanup_glb_with_options, optimize_textures_glb,
+    },
     job_execution::JobExecution,
     lato2::{Lato2Options, Lato2Runtime},
     optimize_render_glb, simplify_glb,
@@ -41,15 +43,18 @@ impl OperationCore {
                 crate::glb::COMPRESSED_GUIDANCE
             )));
         }
-        if source.metadata["has_animations"] == true {
-            return Err(CoreError::InvalidInput(format!(
-                "Cannot run {operation} on an animated GLB. Import a static GLB to edit this model."
-            )));
-        }
-        if source.metadata["has_skins"] == true || source.metadata["has_morph_targets"] == true {
-            return Err(CoreError::InvalidInput(format!(
-                "Cannot run {operation} on a GLB with skins or morph targets. Import a static GLB to edit this model."
-            )));
+        if operation.edits_geometry() {
+            if source.metadata["has_animations"] == true {
+                return Err(CoreError::InvalidInput(format!(
+                    "Cannot run {operation} on an animated GLB. Import a static GLB to edit this model."
+                )));
+            }
+            if source.metadata["has_skins"] == true || source.metadata["has_morph_targets"] == true
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "Cannot run {operation} on a GLB with skins or morph targets. Import a static GLB to edit this model."
+                )));
+            }
         }
         operation.validate_source_size(mesh_source_artifact(&source)?.byte_size)?;
         Ok(source)
@@ -202,6 +207,15 @@ impl OperationCore {
                 MeshOutput::new(optimize_render_glb(bytes, options.overdraw_threshold)?)
             }
             MeshRequest::Compress => MeshOutput::new(compress_mesh_glb(bytes)?),
+            MeshRequest::Textures(options) => MeshOutput::new(
+                optimize_textures_glb(bytes, options, || execution.checkpoint())?.ok_or_else(
+                    || {
+                        CoreError::OperationUnavailable(
+                            "No embedded texture would get smaller with these settings. No result was saved.".into(),
+                        )
+                    },
+                )?,
+            ),
             MeshRequest::Unwrap(options) => {
                 MeshOutput::new(bake_glb(bytes, options).map_err(map_atlas_bake_error)?)
             }
@@ -253,6 +267,7 @@ enum MeshRequest {
     Optimize(RenderOptimizationOptions),
     Compress,
     Unwrap(AtlasBakeOptions),
+    Textures(TextureOptions),
 }
 
 impl MeshRequest {
@@ -291,6 +306,11 @@ impl MeshRequest {
                     )));
                 }
                 Self::Compress
+            }
+            MeshOperation::OptimizeTextures => {
+                let options: TextureOptions = parse_options(operation, parameters)?;
+                options.validate()?;
+                Self::Textures(options)
             }
             MeshOperation::UnwrapUv => {
                 let options: AtlasBakeOptions = parse_options(operation, parameters)?;

@@ -163,6 +163,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
   const frameRef = useRef<PreviewFrame | null>(null);
   const currentAssetIdRef = useRef<string | null>(null);
   const activeComparisonGroupRef = useRef<string | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const onErrorRef = useRef(onError);
   const displayRef = useRef<PreviewDisplay | null>(null);
   const partPress = useRef<PartPress | null>(null);
@@ -211,6 +212,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     controls.minDistance = 0.1;
     controls.maxDistance = 300;
 
+    rendererRef.current = renderer;
     sceneRef.current = scene;
     cameraRef.current = camera;
     controlsRef.current = controls;
@@ -263,6 +265,7 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
         disposePreviewModel(currentModelRef.current);
         currentModelRef.current = null;
       }
+      rendererRef.current = null;
       sceneRef.current = null;
       cameraRef.current = null;
       controlsRef.current = null;
@@ -323,7 +326,10 @@ function MeshPreview({ asset, loadModel, onError, comparison, theme }: Props) {
     }
     setLoading(true);
 
-    const loadScene = async (source: Asset) => loadPreviewModel(await loadModel(source, signal), signal);
+    const loadScene = async (source: Asset) => loadPreviewModel(await loadModel(source, signal), signal, () => {
+      if (!rendererRef.current) throw new Error('The 3D preview is unavailable.');
+      return rendererRef.current;
+    });
 
     void (async () => {
       let model: THREE.Group | null = null;

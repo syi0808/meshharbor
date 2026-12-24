@@ -1,6 +1,6 @@
 //! Compress geometry with KHR_meshopt_compression.
 
-use super::{GlbFile, access::*, array};
+use super::{GlbFile, access::*, array, set_extension};
 use crate::CoreError;
 use meshharbor_atlas_baker::glb::{component_count, component_size};
 use serde_json::{Value, json};
@@ -210,15 +210,17 @@ pub fn compress_mesh_glb(bytes: &[u8]) -> Result<(Vec<u8>, CompressionReport), C
         });
     }
 
-    ensure_extension(
+    set_extension(
         &mut glb.document,
         "extensionsUsed",
         "KHR_meshopt_compression",
+        true,
     );
-    ensure_extension(
+    set_extension(
         &mut glb.document,
         "extensionsRequired",
         "KHR_meshopt_compression",
+        true,
     );
     let buffers = glb
         .document
@@ -546,17 +548,5 @@ fn encode_vertex_buffer_with_stride(
         252 => encode_stride!(252),
         256 => encode_stride!(256),
         _ => Ok(None),
-    }
-}
-
-fn ensure_extension(document: &mut Value, list_name: &str, extension: &str) {
-    if !document[list_name].is_array() {
-        document[list_name] = json!([]);
-    }
-    let list = document[list_name]
-        .as_array_mut()
-        .expect("extension list is an array");
-    if !list.iter().any(|item| item.as_str() == Some(extension)) {
-        list.push(json!(extension));
     }
 }

@@ -35,7 +35,7 @@ fn lookup<'a, T>(items: &'a [T], index: &Value, label: &str) -> CoreResult<&'a T
     items.get(number(index)?).ok_or_else(|| invalid(label))
 }
 
-fn embedded_data(uri: &Value) -> CoreResult<Vec<u8>> {
+pub(super) fn embedded_data(uri: &Value) -> CoreResult<Vec<u8>> {
     let (_, data) = uri
         .as_str()
         .and_then(|s| s.strip_prefix("data:"))

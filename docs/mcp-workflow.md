@@ -8,7 +8,7 @@ Run `meshharbor serve` (or the background service), then start the stdio adapter
 | `engine_assets` | `page`, `show`, `export` exact artifact bytes. |
 | `engine_models` | `list`, `versions`, `restore` the selected model version. |
 | `generate_model` | Generate from typed `input` and backend `parameters`; see [generation inputs](rest-api.md#generation-inputs). |
-| `engine_mesh` | `simplify`, `cleanup`, `voxel_remesh`, `unwrap_uv`, `optimize_rendering`, `compress`, `retopology`, `retopology_lato2`, `preflight`. |
+| `engine_mesh` | `simplify`, `cleanup`, `voxel_remesh`, `unwrap_uv`, `optimize_rendering`, `optimize_textures`, `compress`, `retopology`, `retopology_lato2`, `preflight`. |
 | `engine_generation_queue` | `list` or `swap` adjacent waiting generation jobs. |
 | `engine_jobs` | `list`, `show`, `steps`, `cancel`, `retry` an existing job. Use `recover_cloud` with a job ID to retrieve an existing paid result without resubmitting. |
 | `engine_runtime` | `health`, `status`, `operations`, `jobs`, `setup_environment`, `install`, `remove_model_files`, `quadriflow`, `install_quadriflow`. |

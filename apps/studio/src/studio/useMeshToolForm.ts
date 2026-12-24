@@ -40,14 +40,15 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
   const validVoxelResolution = Number.isInteger(voxelResolution)
     && voxelResolution >= MIN_VOXEL_RESOLUTION && voxelResolution <= MAX_VOXEL_RESOLUTION;
 
-  const parameters = tool === 'uv.unwrap' || tool === 'render.optimize'
-    ? meshParameterFields[tool].map(field => {
-      const draft = parameterDrafts[field.name] ?? field.initial;
-      const value = Number(draft);
-      const valid = draft !== '' && Number.isFinite(value) && value >= field.min && value <= field.max
-        && (field.step !== '1' || Number.isInteger(value));
-      return { ...field, draft, value, valid };
-    }) : [];
+  const fields = tool === 'generation' || tool === 'optimize' ? [] : meshParameterFields[tool] ?? [];
+  const parameters = fields.map(field => {
+    const draft = parameterDrafts[field.name] ?? field.initial;
+    if ('choices' in field) return { ...field, draft, value: draft, valid: true };
+    const value = Number(draft);
+    const valid = draft !== '' && Number.isFinite(value) && value >= field.min && value <= field.max
+      && (field.step !== '1' || Number.isInteger(value));
+    return { ...field, draft, value, valid };
+  });
 
   return {
     targetTriangles, setTargetTriangles, triangleInputMax, triangleSliderMax, validTriangleLimit,
@@ -60,7 +61,7 @@ export function useMeshToolForm({ api, tool, asset, editable, checkInput }: {
     ready: tool === 'mesh.retopology' ? inputCheck !== null
       : tool === 'mesh.voxel_remesh' ? validVoxelResolution : parameters.every(field => field.valid),
     /** The entered settings of a tool, as the engine expects them. */
-    parametersFor(operation: MeshOperationId): Record<string, number> {
+    parametersFor(operation: MeshOperationId): Record<string, number | string> {
       if (operation === 'mesh.voxel_remesh') return { resolution: voxelResolution };
       if (operation === 'mesh.retopology') return requestedQuads === undefined ? {} : { target_quads: requestedQuads };
       return Object.fromEntries(parameters.map(field => [field.name, field.value]));

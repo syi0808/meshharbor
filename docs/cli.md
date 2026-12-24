@@ -109,6 +109,7 @@ meshharbor engine mesh voxel-remesh "$ASSET_ID" --resolution 96
 meshharbor engine mesh unwrap-uv "$ASSET_ID" --resolution 1024 --padding 8
 meshharbor engine mesh optimize-rendering "$ASSET_ID" --overdraw-threshold 1.05
 meshharbor engine mesh compress "$ASSET_ID"
+meshharbor engine mesh optimize-textures "$ASSET_ID" --max-size 1024 --format webp
 meshharbor engine mesh preflight "$ASSET_ID"
 meshharbor engine mesh retopology "$ASSET_ID" --target-quads 1000
 meshharbor engine mesh retopology-lato2 "$ASSET_ID" --backend-id lato2-mlx --target-triangles 4000 --seed 42

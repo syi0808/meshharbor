@@ -130,6 +130,13 @@ pub(crate) enum Mesh {
     Compress {
         asset_id: String,
     },
+    /// Shrink embedded textures and convert them to WebP or KTX2.
+    OptimizeTextures {
+        asset_id: String,
+        #[command(flatten)]
+        #[serde(default)]
+        options: actions::OptimizeTextures,
+    },
     Retopology {
         asset_id: String,
         #[arg(long)]
@@ -675,6 +682,11 @@ impl Client {
                 serde_json::to_value(options)?,
             ),
             Mesh::Compress { asset_id } => (asset_id, MeshOperation::Compress, json!({})),
+            Mesh::OptimizeTextures { asset_id, options } => (
+                asset_id,
+                MeshOperation::OptimizeTextures,
+                serde_json::to_value(options)?,
+            ),
             Mesh::Retopology {
                 asset_id,
                 target_quads,

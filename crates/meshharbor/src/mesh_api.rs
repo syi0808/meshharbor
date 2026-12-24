@@ -28,6 +28,7 @@ pub(crate) const fn segment(operation: MeshOperation) -> &'static str {
         MeshOperation::UnwrapUv => "unwrap-uv",
         MeshOperation::OptimizeRendering => "optimize-rendering",
         MeshOperation::Compress => "compress",
+        MeshOperation::OptimizeTextures => "optimize-textures",
     }
 }
 
@@ -46,6 +47,10 @@ pub(crate) fn visit(visitor: &mut impl Visitor) {
     visitor
         .route::<actions::OptimizeRendering>(OptimizeRendering, "Queue render-order optimization");
     visitor.route::<actions::CompressMesh>(Compress, "Queue mesh compression");
+    visitor.route::<actions::OptimizeTextures>(
+        OptimizeTextures,
+        "Queue texture resizing and conversion",
+    );
     visitor.route::<QuadRetopologyOptions>(Retopology, "Queue QuadriFlow retopology");
     visitor.route::<actions::RetopologizeLato2>(RetopologyLato2, "Queue LATO.2 retopology");
 }
