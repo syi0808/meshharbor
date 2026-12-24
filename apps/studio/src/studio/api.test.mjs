@@ -4,10 +4,13 @@ import {
   MeshHarborApi, assetComparisonPairFromJob, assetComparisonPairForSelection, assetComparisonTarget,
   shouldAutoSelectComparisonResult, resolveComparisonAsset, quadTopologyArtifact, cancelJobNotice,
   isJobCancellable, isActiveJob, canRecoverCloudJob, canInspectJobHistoryRecord, preferTrackedTerminalJob,
-  shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay, importAssetBatch,
-  MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES, MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion,
-  jobResultCardModel, jobReportMatchesAsset,
+  shouldDeferTrackedJobCompletion, LatestRequestGuard, jobPollRetryDelay,
 } from './api.ts';
+import {
+  importAssetBatch, MAX_ASSET_IMPORT_FILES, MAX_IMAGE_IMPORT_BYTES,
+  MAX_GLB_IMPORT_BYTES, planAssetImportUiCompletion,
+} from './asset-import.ts';
+import { jobResultCardModel, jobReportMatchesAsset } from './job-report.ts';
 
 test('multi-file import validates mixed files, uploads sequentially, keeps going after failures, and reports progress', async () => {
   const files = [

@@ -1,6 +1,6 @@
 {
-  "_preview-model-DjN6XIRN.js": {
-    "file": "assets/preview-model-DjN6XIRN.js",
+  "_preview-model-Bgpeb424.js": {
+    "file": "assets/preview-model-Bgpeb424.js",
     "name": "preview-model",
     "imports": [
       "index.html"
@@ -10,7 +10,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-BX71tqzi.js",
+    "file": "assets/index-RF8jHKUK.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -19,7 +19,7 @@
       "src/studio/ModelPreview.tsx"
     ],
     "css": [
-      "assets/index-BzX7WhJF.css"
+      "assets/index-CIgOAhQr.css"
     ],
     "assets": [
       "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2",
@@ -100,32 +100,32 @@
     "src": "node_modules/.pnpm/@fontsource-variable+noto-sans@5.3.0/node_modules/@fontsource-variable/noto-sans/files/noto-sans-vietnamese-wght-normal.woff2"
   },
   "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js": {
-    "file": "assets/FBXLoader-Bs2Y4DIP.js",
+    "file": "assets/FBXLoader-BtmbsFL4.js",
     "name": "FBXLoader",
     "src": "node_modules/.pnpm/three@0.183.2/node_modules/three/examples/jsm/loaders/FBXLoader.js",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-DjN6XIRN.js",
+      "_preview-model-Bgpeb424.js",
       "index.html"
     ]
   },
   "src/studio/ModelPreview.tsx": {
-    "file": "assets/ModelPreview-i-RhAfzg.js",
+    "file": "assets/ModelPreview-DIhH2eLx.js",
     "name": "ModelPreview",
     "src": "src/studio/ModelPreview.tsx",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_preview-model-DjN6XIRN.js"
+      "_preview-model-Bgpeb424.js"
     ]
   },
   "src/studio/asset-thumbnails.ts": {
-    "file": "assets/asset-thumbnails-DX3WkAtQ.js",
+    "file": "assets/asset-thumbnails-B1TuyZqh.js",
     "name": "asset-thumbnails",
     "src": "src/studio/asset-thumbnails.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_preview-model-DjN6XIRN.js",
+      "_preview-model-Bgpeb424.js",
       "index.html"
     ]
   }

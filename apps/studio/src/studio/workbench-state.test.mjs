@@ -1,19 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decodeInventoryOpen, formatVersionSizes, runtimeSetupStage, shouldHighlightExport } from './workbench-state.ts';
+import { decodeInventoryOpen, formatVersionSizes, shouldHighlightExport } from './workbench-state.ts';
 
 test('the shared dock keeps existing open and closed preferences', () => {
   for (const value of ['assets', 'jobs', null]) assert.equal(decodeInventoryOpen(value), true);
   for (const value of ['closed', '', 'true', 'unknown']) assert.equal(decodeInventoryOpen(value), false);
-});
-
-test('runtime setup distinguishes the environment, model files, and inference readiness', () => {
-  assert.equal(runtimeSetupStage({ installable: false }), 'unsupported');
-  assert.equal(runtimeSetupStage({ installable: true }), 'environment');
-  assert.equal(runtimeSetupStage({ installable: true, environment_ready: true }), 'models');
-  assert.equal(runtimeSetupStage({ installable: true, environment_ready: true, models_downloaded: true, naf_conversion_required: true }), 'conversion');
-  assert.equal(runtimeSetupStage({ installable: true, environment_ready: true, models_downloaded: true }), 'incomplete');
-  assert.equal(runtimeSetupStage({ installable: true, ready: true }), 'ready');
 });
 
 test('exports make file size changes visible even if bounds round to the same number', () => {

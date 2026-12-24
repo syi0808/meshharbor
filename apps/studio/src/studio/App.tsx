@@ -1,51 +1,36 @@
-import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsInIcon, BoundingBoxIcon, BroomIcon, CubeIcon, CubeTransparentIcon, DownloadSimpleIcon, FileImageIcon, GaugeIcon, GearSixIcon, GridFourIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, WarningCircleIcon, type Icon } from '@phosphor-icons/react';
+import { ArrowDownIcon, ArrowsClockwiseIcon, CubeIcon, DownloadSimpleIcon, FileImageIcon, GearSixIcon, ImageSquareIcon, ListChecksIcon, PlusIcon, SlidersHorizontalIcon, SquaresFourIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assetComparisonPairForSelection,
   assetComparisonPairFromJob,
   shouldAutoSelectComparisonResult,
-  importAssetBatch,
-  MAX_ASSET_IMPORT_FILES,
-  planAssetImportUiCompletion,
   cancelJobNotice,
   canInspectJobHistoryRecord,
   savedJobAssetId,
   generationLabel,
   isActiveJob,
   isGenerationOperation,
-  isMissingResponse,
   isUnauthorizedResponse,
-  jobReportMatchesAsset,
-  jobResultCardModel,
   LatestRequestGuard,
   preferTrackedTerminalJob,
   shouldDeferTrackedJobCompletion,
   resolveComparisonAsset,
   MeshHarborApi,
   quadTopologyArtifact,
-  type AssetComparisonPair,
   type AssetComparisonSide,
-  type AssetImportProgress,
-  type JobReportCardModel,
 } from './api';
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import { importAssetBatch, MAX_ASSET_IMPORT_FILES, planAssetImportUiCompletion, type AssetImportProgress } from './asset-import';
+import { jobReportMatchesAsset, jobResultCardModel, type JobReportCardModel } from './job-report';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
-import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
-import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from '@/components/ui/native-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
-import { Slider } from '@/components/ui/slider';
-import { Spinner } from '@/components/ui/spinner';
 import { Toaster } from '@/components/ui/sonner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Textarea } from '@/components/ui/textarea';
 import { ActionButton } from './ActionButton';
 import { API_TOKEN_KEY, forgetApiToken, loadApiToken } from './api-token';
 import { BlenderExport } from './BlenderExport';
@@ -54,59 +39,40 @@ import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
 import { Disclosure } from './Disclosure';
 import { createPreviewLoader } from './preview-requests';
-import { CloudNotice } from './CloudNotice';
 import { InventorySearch } from './InventorySearch';
+import { OperationReport } from './OperationReport';
 import { PreviewSurface } from './PreviewSurface';
 import { LibraryManager } from './LibraryManager';
-import { clampAssetSearchQuery, EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets, toAssetPageFilters, type AssetBrowserFilters } from './inventory';
+import { EMPTY_ASSET_BROWSER_FILTERS, formatSize, inventoryAssetKey, matchesAssetBrowserFilters, mergeCachedAssets } from './inventory';
 import { JobsPanel, PendingGenerationCards, type StudioActivity } from './JobsPanel';
 import { JOB_PAGE_SIZE, generationJobName, jobStage } from './job-activity';
 import { MeshStudy } from './MeshStudy';
-import { GenerationParameterFields, generationParameters, selectableGenerationProfiles, visibleGenerationParameters } from './GenerationSettings';
-import { MeshToMeshSettings, selectableMeshToMeshModels } from './MeshToMeshSettings';
-import { buildPosedInput, defaultViews, isSavedReference, newView, PosedReferences, SingleReference, type ReferenceImage, type ViewDraft } from './GenerationReferences';
-import { loadGenerationDraft, saveGenerationDraft } from './generation-draft';
+import { GenerationInspector, type AssetImportPurpose } from './GenerationInspector';
+import { meshCapabilities, meshOperationOptions, studioOperationLabel } from './mesh-tools';
+import { MeshToolInspector } from './MeshToolInspector';
+import { isSavedReference } from './GenerationReferences';
 import { HelpTip } from './HelpTip';
+import { RetryJobDialog, StopJobDialog } from './JobActionDialogs';
 import { JobDetails } from './JobDetails';
 import { NotificationHistory } from './NotificationHistory';
 import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
 import { SignIn } from './SignIn';
-import { REPEAT_SUBMISSION_MS } from './submission-keys';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
+import { useAssetLibrary } from './useAssetLibrary';
+import { useAssetSelection } from './useAssetSelection';
 import { useEngineReconnect } from './useEngineReconnect';
 import { useEngineResource } from './useEngineResource';
+import { useGenerationForm } from './useGenerationForm';
+import { useMeshToolForm } from './useMeshToolForm';
 import { useTrackedJob } from './useTrackedJob';
 import { useJobFeed } from './useJobFeed';
 import { EngineConnections } from './useRetryAfterReconnect';
-import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
-import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, PosedViewMode, RuntimeBackendId } from './types';
+import type { Artifact, Asset, Job, MeshOperationId, ModelFormat, RuntimeBackendId } from './types';
 
 type Connection = 'disconnected' | 'connecting' | 'connected' | 'signed-out';
-type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
-const viewLabels: Record<GenerationViewMode, string> = { single: '1 view', four: '4 views', six: '6 views', custom: 'Custom views' };
-const inputModeLabels: Record<GenerationInputMode, string> = { image: 'Image', text: 'Text' };
-const generationModelGroups = [
-  { provider: undefined, label: 'Local' },
-  { provider: 'tripo', label: 'Tripo (cloud)' },
-  { provider: 'meshy', label: 'Meshy (cloud)' },
-] as const;
-const MAX_PROMPT_BYTES = 4096;
-const ASSET_PAGE_SIZE = 50;
-const DEFAULT_VOXEL_RESOLUTION = 96;
-const MIN_VOXEL_RESOLUTION = 16;
-const MAX_VOXEL_RESOLUTION = 160;
-const meshParameterFields = {
-  'uv.unwrap': [
-    { name: 'resolution', label: 'Atlas resolution', min: 64, max: 4096, step: '1', initial: '1024' },
-    { name: 'padding', label: 'Chart padding', min: 0, max: 64, step: '1', initial: '8' },
-  ],
-  'render.optimize': [
-    { name: 'overdraw_threshold', label: 'Overdraw threshold', min: 1, max: 1.5, step: 'any', initial: '1.05' },
-  ],
-} as const;
 const ASSET_GALLERY_GRID = 'grid min-w-0 grid-cols-2 gap-2 @min-[380px]:grid-cols-3';
 const artifactExtensions: Record<string, string> = {
   'model/gltf-binary': '.glb', 'model/gltf+json': '.gltf', 'application/vnd.autodesk.fbx': '.fbx',
@@ -119,52 +85,6 @@ function jobsFromLocation() {
     ? { jobId: new URLSearchParams(window.location.search).get('job') }
     : null;
 }
-
-const meshOperationOptions: Array<{ id: MeshOperationId; title: string; label?: string; icon: Icon; description: string }> = [
-  {
-    id: 'mesh.retopology_lato2',
-    title: 'Mesh to Mesh',
-    icon: SquaresFourIcon,
-    description: 'Rebuild a closed triangle mesh with LATO.2 and rebake the original colors. Requires a static GLB with one indexed primitive and an embedded PNG base-color map.',
-  },
-  {
-    id: 'mesh.retopology',
-    title: 'Quad retopology (experimental)',
-    label: 'Retopology',
-    icon: GridFourIcon,
-    description: 'Build a quad mesh with QuadriFlow. Supported PNG base color and metallic/roughness maps appear only in the GLB preview; the quad OBJ is geometry-only.',
-  },
-  {
-    id: 'mesh.cleanup',
-    title: 'Cleanup',
-    icon: BroomIcon,
-    description: 'Remove invalid and duplicate faces, then reduce redundant triangles within a small shape and UV error tolerance. No triangle target is needed.',
-  },
-  {
-    id: 'mesh.voxel_remesh',
-    title: 'Voxel Remesh',
-    icon: CubeTransparentIcon,
-    description: 'Rebuild one indexed triangle mesh as a closed surface. Fine details can change. The new version contains geometry only; UVs, materials, and textures stay on the source.',
-  },
-  {
-    id: 'uv.unwrap',
-    title: 'UV atlas rebake',
-    icon: BoundingBoxIcon,
-    description: 'Lay out a new UV atlas and copy the existing embedded PNG base color and metallic/roughness into it. This works on one supported primitive and does not transfer detail from a different mesh.',
-  },
-  {
-    id: 'render.optimize',
-    title: 'Render optimization',
-    icon: GaugeIcon,
-    description: 'Reorder triangles so the GPU can reuse vertices and avoid shading hidden pixels. The shape and triangle count stay the same; blended triangles keep their order.',
-  },
-  {
-    id: 'mesh.compress',
-    title: 'Compression',
-    icon: ArrowsInIcon,
-    description: 'Shrink geometry with KHR_meshopt_compression. Other viewers need a compatible decoder.',
-  },
-];
 
 export function App() {
   const [theme, setTheme] = useState(loadStudioTheme);
@@ -224,57 +144,16 @@ export function App() {
   }, [connection, detectingTools, refreshOperations, refreshRuntime, runtime]);
 
   const operations = catalog ?? [];
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [inventoryAssets, setInventoryAssets] = useState<Asset[]>([]);
-  const [assetSearchInput, setAssetSearchInput] = useState('');
   const [storedItemId, setStoredItemId] = useState('');
-  const assetSearchInputRef = useRef('');
-  const [assetFilters, setAssetFilters] = useState<AssetBrowserFilters>(EMPTY_ASSET_BROWSER_FILTERS);
-  const assetFiltersRef = useRef(assetFilters);
-  const assetBrowserInteractionRevision = useRef(0);
-  const assetSelectionInteractionRevision = useRef(0);
-  const [assetNextCursor, setAssetNextCursor] = useState<string | null>(null);
-  const [assetPageLoading, setAssetPageLoading] = useState(false);
-  const assetPageRequestGuard = useRef(new LatestRequestGuard());
+  const selection = useAssetSelection();
+  const { selectedId, setSelectedId, selectedIdRef, comparisonPair, setComparisonPair, select: selectId, revision: selectionRevision } = selection;
+  const library = useAssetLibrary({ api, connected: connection === 'connected', shownIds: selection.shownIds });
+  const { assets, inventoryAssets, beginConnecting: beginLibraryLoad, settle: settleLibrary, loadFirstPage } = library;
   const [detailsTarget, setDetailsTarget] = useState<Job | null>(null);
   const detailsTrigger = useRef<HTMLButtonElement | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selectedIdRef = useRef<string | null>(null);
-  const [comparisonPair, setComparisonPair] = useState<AssetComparisonPair | null>(null);
-  const comparisonPairRef = useRef(comparisonPair);
   const [comparisonLoadingSide, setComparisonLoadingSide] = useState<AssetComparisonSide | null>(null);
-  const [targetTriangles, setTargetTriangles] = useState(4000);
-  const [quadTargetEnabled, setQuadTargetEnabled] = useState(false);
-  const [targetQuads, setTargetQuads] = useState('10000');
-  const [voxelResolution, setVoxelResolution] = useState(String(DEFAULT_VOXEL_RESOLUTION));
-  const requestedQuads = quadTargetEnabled ? Number(targetQuads) : undefined;
-  const validQuadTarget = requestedQuads === undefined
-    || (Number.isInteger(requestedQuads) && requestedQuads >= 4 && requestedQuads <= 50000);
-  const requestedVoxelResolution = Number(voxelResolution);
-  const validVoxelResolution = Number.isInteger(requestedVoxelResolution)
-    && requestedVoxelResolution >= MIN_VOXEL_RESOLUTION && requestedVoxelResolution <= MAX_VOXEL_RESOLUTION;
-  const [maxErrorDraft, setMaxErrorDraft] = useState('0.02');
-  const maxError = Number(maxErrorDraft);
-  const validMaxError = maxErrorDraft !== '' && Number.isFinite(maxError) && maxError >= 0 && maxError <= 1;
-  const [meshParameterDrafts, setMeshParameterDrafts] = useState<Record<string, string>>({});
-  const [restoredDraft] = useState(loadGenerationDraft);
-  const [generationModelId, setGenerationModelId] = useState(restoredDraft.modelId);
-  const [generationDrafts, setGenerationDrafts] = useState(restoredDraft.parameters);
-  const [generationSource, setGenerationSource] = useState(() => savedReference(restoredDraft.reference));
-  const [generationPrompt, setGenerationPrompt] = useState(restoredDraft.prompt);
-  const [preferredInputMode, setPreferredInputMode] = useState(restoredDraft.inputMode);
-  const [preferredViewMode, setPreferredViewMode] = useState(restoredDraft.viewMode);
-  const [posedDrafts, setPosedDrafts] = useState<Partial<Record<PosedViewMode, ViewDraft[]>>>(() =>
-    mapViews(restoredDraft.views, view => ({ ...view, image: savedReference(view.image) })));
-  useEffect(() => saveGenerationDraft({
-    modelId: generationModelId,
-    inputMode: preferredInputMode,
-    viewMode: preferredViewMode,
-    prompt: generationPrompt,
-    parameters: generationDrafts,
-    reference: generationSource?.id ?? null,
-    views: mapViews(posedDrafts, view => ({ ...view, image: view.image?.id ?? null })),
-  }), [generationDrafts, generationModelId, generationPrompt, generationSource, posedDrafts, preferredInputMode, preferredViewMode]);
+  const form = useGenerationForm({ api, connected: connection === 'connected', runtime });
+  const generateInFlight = useRef(false);
   const historySelectionGuard = useRef(new LatestRequestGuard());
   const [job, setJobState] = useState<Job | null>(null);
   const [stopTarget, setStopTarget] = useState<Job | null>(null);
@@ -299,29 +178,13 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inventoryInputRef = useRef<HTMLInputElement>(null);
   const importBatchInFlight = useRef(false);
-  const publishInventoryAsset = useCallback((asset: Asset) => {
-    const filters = assetFiltersRef.current;
-    const current = filters.allVersions || !asset.model || asset.model.current_asset_id === asset.id;
-    if (!current || !matchesAssetBrowserFilters(asset, filters)) return;
-    const key = inventoryAssetKey(asset, filters);
-    setInventoryAssets(items => {
-      if (items.some(item => inventoryAssetKey(item, filters) === key)) {
-        return items.map(item => inventoryAssetKey(item, filters) === key ? asset : item);
-      }
-      return key === asset.id ? [asset, ...items] : items;
-    });
-  }, []);
-
-  const receiveJobAsset = useCallback((asset: Asset) => {
-    publishInventoryAsset(asset);
-    setAssets(current => mergeCachedAssets([asset], current));
-  }, [publishInventoryAsset]);
+  const receiveJobAsset = library.receive;
   const {
     recentJobs, historyJobs, historyPage, jobFeedLoaded, jobFeedFailed, selectedPendingJob, pendingSelectionRef, generationResult,
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
     invalidateFeed, refreshRecentJobs,
   } = useJobFeed({
-    api, connected: connection === 'connected', job, jobRef, assetFiltersRef,
+    api, connected: connection === 'connected', job, jobRef, assetFiltersRef: library.filtersRef,
     onAsset: receiveJobAsset, onFailure: checkEngineLost, operationLabel: studioOperationLabel,
   });
   const setJob = useCallback((next: Job | null) => {
@@ -349,42 +212,38 @@ export function App() {
     selectedComparisonPair?.inputAssetId,
     selectedComparisonPair?.resultAssetId,
   ].filter((id): id is string => id !== null && id !== undefined));
-  const matchingAssets = inventoryAssets.filter(asset => matchesAssetBrowserFilters(asset, assetFilters));
-  const shownAssetKeys = new Set(matchingAssets.map(asset => inventoryAssetKey(asset, assetFilters)));
-  const pinnedKeys = new Set(assets.filter(asset => pinnedAssetIds.has(asset.id)).map(asset => inventoryAssetKey(asset, assetFilters)));
+  const matchingAssets = inventoryAssets.filter(asset => matchesAssetBrowserFilters(asset, library.filters));
+  const shownAssetKeys = new Set(matchingAssets.map(asset => inventoryAssetKey(asset, library.filters)));
+  const pinnedKeys = new Set(assets.filter(asset => pinnedAssetIds.has(asset.id)).map(asset => inventoryAssetKey(asset, library.filters)));
   const pinnedAssets = assets.filter(asset => {
-    const key = inventoryAssetKey(asset, assetFilters);
-    if (asset.trashed || asset.kind !== assetFilters.kind || (!assetFilters.allVersions && asset.model && asset.id !== asset.model.current_asset_id)
+    const key = inventoryAssetKey(asset, library.filters);
+    if (asset.trashed || asset.kind !== library.filters.kind || (!library.filters.allVersions && asset.model && asset.id !== asset.model.current_asset_id)
       || !pinnedKeys.has(key) || shownAssetKeys.has(key)) return false;
     shownAssetKeys.add(key);
     return true;
   });
-  const hasActiveAssetFilters = assetFilters.query !== ''
-    || assetFilters.origin !== 'all' || assetFilters.allVersions === true;
+  const hasActiveAssetFilters = library.filters.query !== ''
+    || library.filters.origin !== 'all' || library.filters.allVersions === true;
   const showLibraryFilters = assets.length > 0 || hasActiveAssetFilters;
   const quadArtifact = quadTopologyArtifact(selectedAsset);
   const cloudExport = selectedAsset?.artifacts.find(artifact => artifact.kind === 'cloud_export');
   const cloudExportFormat = selectedAsset?.metadata.output_format;
   const cloudExportLabel = cloudExportFormat === 'gltf' ? 'glTF' : String(cloudExportFormat ?? '').toUpperCase();
-  const hasSelectedMesh = selectedAsset?.mime_type === 'model/gltf-binary';
-  const compressedMesh = hasSelectedMesh && (selectedAsset.metadata.compressed === true || selectedAsset.metadata.operation === 'mesh.compress');
-  const animatedMesh = hasSelectedMesh && selectedAsset.metadata.has_animations === true;
-  const deformableMesh = hasSelectedMesh && (selectedAsset.metadata.has_skins === true || selectedAsset.metadata.has_morph_targets === true);
-  const editableMesh = hasSelectedMesh && !selectedAsset.trashed && !compressedMesh && !animatedMesh && !deformableMesh;
+  const mesh = meshCapabilities(selectedAsset);
   const isFbx = selectedAsset?.mime_type === 'application/vnd.autodesk.fbx';
   const quadriflowBackend = runtime?.quadriflow_backend;
   const [installingBackend, setInstallingBackend] = useState(false);
   const isRunning = isActiveJob(job);
   const pendingGenerationJobs = recentJobs.filter(saved => isGenerationOperation(saved.operation) && isActiveJob(saved));
 
-  const retopologyAssetId = inspector === 'mesh.retopology' && !settingsSection
-    && connection === 'connected' && !isRunning && !localGenerationActive
-    && validQuadTarget && editableMesh ? selectedAsset.id : null;
-  const { checking: checkingRetopology, report: retopologyCheck } = useRetopologyPreflight(api, retopologyAssetId, requestedQuads);
+  const meshForm = useMeshToolForm({
+    api, tool: inspector, asset: selectedAsset, editable: mesh.editable,
+    checkInput: !settingsSection && connection === 'connected' && !isRunning && !localGenerationActive,
+  });
   const referenceNames = new Map(assets.map(asset => [asset.id, asset.name]));
-  if (generationSource && !isSavedReference(generationSource)) referenceNames.set(generationSource.id, generationSource.name);
+  if (form.source && !isSavedReference(form.source)) referenceNames.set(form.source.id, form.source.name);
   const visiblePendingGenerationJobs = pendingGenerationJobs.filter(saved => saved.id === selectedPendingJob?.id
-    || (assetFilters.origin !== 'original' && generationJobName(saved, referenceNames).toLowerCase().includes(assetFilters.query.toLowerCase())));
+    || (library.filters.origin !== 'original' && generationJobName(saved, referenceNames).toLowerCase().includes(library.filters.query.toLowerCase())));
   const currentDetails = detailsTarget ? recentJobs.find(saved => saved.id === detailsTarget.id) ?? detailsTarget : null;
   const localActivities: StudioActivity[] = [
     ...(settingsActivity ? [settingsActivity] : []),
@@ -404,46 +263,6 @@ export function App() {
       startedAt: exportStartedAt.current,
     }] : []),
   ];
-  const generationProfiles = useMemo(() => selectableGenerationProfiles(runtime), [runtime]);
-  const hasCloudGeneration = generationProfiles.some(profile => profile.cloud);
-  const selectedGenerationProfile = generationProfiles.find(profile => profile.modelId === generationModelId)
-    ?? generationProfiles.find(profile => !profile.cloud && profile.ready)
-    ?? (hasCloudGeneration ? undefined : generationProfiles[0]);
-  const cloudModel = selectedGenerationProfile?.cloud;
-  const inputModes = selectedGenerationProfile?.input_modes;
-  const inputMode = inputModes?.includes(preferredInputMode) ? preferredInputMode : inputModes?.[0] ?? 'image';
-  const viewMode = inputMode === 'image' && selectedGenerationProfile?.multiviewReady && selectedGenerationProfile.view_modes.includes(preferredViewMode)
-    ? preferredViewMode : 'single';
-  const posedViews = viewMode === 'single' ? [] : posedDrafts[viewMode] ?? defaultViews(viewMode);
-  const posedInput = viewMode === 'single' ? null : buildPosedInput(viewMode, posedViews, selectedGenerationProfile?.max_views ?? 1);
-  const generationAssetId = viewMode !== 'single' ? posedInput?.references[0].asset_id
-    : isSavedReference(generationSource) ? undefined : generationSource?.id;
-  const prompt = generationPrompt.trim();
-  const invalidPrompt = generationPrompt.includes('\0') || (cloudModel
-    ? Array.from(prompt).length > cloudModel.prompt_max_chars
-    : new TextEncoder().encode(generationPrompt).length > MAX_PROMPT_BYTES);
-  const generationInput: GenerationInput | null = inputMode === 'text'
-    ? prompt && !invalidPrompt ? { kind: 'text', prompt } : null
-    : generationAssetId ? { kind: 'image', asset_id: generationAssetId } : null;
-  const generationDraftKey = selectedGenerationProfile
-    ? cloudModel ? `${selectedGenerationProfile.id}:${inputMode}` : selectedGenerationProfile.id
-    : '';
-  const generationDraft = generationDrafts[generationDraftKey] ?? {};
-  const generationFields = selectedGenerationProfile
-    ? visibleGenerationParameters(selectedGenerationProfile, inputMode, generationDraft, viewMode !== 'single') : [];
-  const generationPayload = selectedGenerationProfile
-    ? generationParameters(generationFields, generationDraft, !!cloudModel) : null;
-  // A fast engine answers before the second half of a double-click, so hold
-  // the button for a moment after a submission. Any edit releases it at once.
-  const generationSubmission = JSON.stringify([selectedGenerationProfile?.id, generationInput, generationPayload, posedInput]);
-  const [submitted, setSubmitted] = useState<string | null>(null);
-  const generateInFlight = useRef(false);
-  const justSubmitted = submitted === generationSubmission;
-  useEffect(() => {
-    if (submitted === null) return;
-    const timer = window.setTimeout(() => setSubmitted(null), REPEAT_SUBMISSION_MS + 100);
-    return () => window.clearTimeout(timer);
-  }, [submitted]);
   function openSettings(section: SettingsSection, backendId?: string) {
     setSettingsBackend(backendId ?? null);
     if (sidebar.narrow && sidebar.open) sidebar.setOpen(false);
@@ -465,72 +284,6 @@ export function App() {
     }
     setFocusedJobId(jobId ?? null);
     sidebar.showPanel('jobs');
-  }
-
-  async function requestAssetPage(
-    filters: AssetBrowserFilters,
-    append: boolean,
-  ): Promise<string | null | undefined> {
-    if (connection !== 'connected') return;
-    const cursor = append ? assetNextCursor : null;
-    if (append && !cursor) return;
-
-    const requestId = assetPageRequestGuard.current.begin();
-    assetFiltersRef.current = filters;
-    setAssetFilters(filters);
-    setAssetPageLoading(true);
-    if (!append) setAssetNextCursor(null);
-    try {
-      const page = await api.assetPage(ASSET_PAGE_SIZE, cursor, toAssetPageFilters(filters));
-      if (!assetPageRequestGuard.current.isCurrent(requestId)) return;
-      setInventoryAssets(current => {
-        if (!append) return page.items;
-        const pageKeys = new Set(page.items.map(asset => inventoryAssetKey(asset, filters)));
-        return [...current.filter(asset => !pageKeys.has(inventoryAssetKey(asset, filters))), ...page.items];
-      });
-      setAssets((current) => {
-        const selectedPair = comparisonPairRef.current
-          ?? assetComparisonPairForSelection(current, selectedIdRef.current, null);
-        const preservedIds = [
-          selectedPair?.inputAssetId,
-          selectedPair?.resultAssetId,
-          selectedIdRef.current,
-          current.find(asset => asset.id === selectedIdRef.current)?.model?.current_asset_id,
-        ];
-        const pageIds = new Set(page.items.map((asset) => asset.id));
-        const retained = current.filter((asset) =>
-          !pageIds.has(asset.id) && (append || preservedIds.includes(asset.id)));
-        return mergeCachedAssets(page.items, retained);
-      });
-      setAssetNextCursor(page.next_cursor);
-      return null;
-    } catch (cause) {
-      if (!assetPageRequestGuard.current.isCurrent(requestId)) return;
-      return cause instanceof Error
-        ? 'Could not load the asset library. ' + cause.message
-        : 'Could not load the asset library.';
-    } finally {
-      if (assetPageRequestGuard.current.isCurrent(requestId)) setAssetPageLoading(false);
-    }
-  }
-
-  async function refreshAssets(append = false) {
-    const result = await requestAssetPage(assetFilters, append);
-    if (result === null) notify('success', append ? 'More assets loaded.' : 'Asset library refreshed.');
-    else if (result) notify('error', result);
-  }
-
-  function applyAssetBrowserFilters(filters: AssetBrowserFilters) {
-    const normalized = { ...filters, query: clampAssetSearchQuery(filters.query) };
-    assetBrowserInteractionRevision.current += 1;
-    assetSearchInputRef.current = normalized.query;
-    setAssetSearchInput(normalized.query);
-    if (connection !== 'connected') {
-      assetFiltersRef.current = normalized;
-      setAssetFilters(normalized);
-      return;
-    }
-    void requestAssetPage(normalized, false).then(problem => { if (problem) notify('error', problem); });
   }
 
   function invalidateHistoryRequests() {
@@ -597,8 +350,7 @@ export function App() {
       if (active) {
         setComparisonPair(null);
         if (inputAsset) {
-          const loadedInputAsset = inputAsset;
-          setAssets((current) => [loadedInputAsset, ...current.filter((item) => item.id !== loadedInputAsset.id)]);
+          library.add([inputAsset]);
         }
         if (latest.input_asset_id) {
           selectAssetId(latest.input_asset_id);
@@ -612,8 +364,7 @@ export function App() {
       setReportJob(latest.state === 'succeeded' ? latest : null);
       setComparisonPair(null);
       if (inputAsset) {
-        const loadedInputAsset = inputAsset;
-        setAssets((current) => [loadedInputAsset, ...current.filter((item) => item.id !== loadedInputAsset.id)]);
+        library.add([inputAsset]);
       }
       if (latest.input_asset_id) {
         selectAssetId(latest.input_asset_id);
@@ -622,8 +373,7 @@ export function App() {
         const resultAsset = derived;
         const pair = assetComparisonPairFromJob(latest, resultAsset);
         setComparisonPair(pair);
-        publishInventoryAsset(resultAsset);
-        setAssets(current => mergeCachedAssets([resultAsset], current));
+        library.receive(resultAsset);
         selectAssetId(resultAsset.id);
       }
     } catch (cause) {
@@ -653,13 +403,12 @@ export function App() {
     const request = connectionGuard.current.begin();
     historySelectionGuard.current.invalidate();
     invalidateFeed();
-    assetPageRequestGuard.current.invalidate();
-    setAssetPageLoading(true);
+    beginLibraryLoad();
     setComparisonLoadingSide(null);
     updateConnection('connecting');
     const hadToken = loadApiToken() !== null;
     const signOut = (refused: boolean) => {
-      setAssetPageLoading(false);
+      settleLibrary();
       setEngineAway(false);
       setTokenExpired(refused);
       updateConnection('signed-out');
@@ -669,30 +418,12 @@ export function App() {
       if (!connectionGuard.current.isCurrent(request)) return;
       setAuthRequired(health.auth_required === true);
       if (health.auth_required && !hadToken) return signOut(tokenRefused);
-      const assetPage = await api.assetPage(ASSET_PAGE_SIZE, null, toAssetPageFilters(assetFiltersRef.current));
+      const showFirstPage = await loadFirstPage();
       if (!connectionGuard.current.isCurrent(request)) return;
-      setInventoryAssets(assetPage.items);
-      setAssets((current) => {
-        const selectedPair = comparisonPairRef.current
-          ?? assetComparisonPairForSelection(current, selectedIdRef.current, null);
-        const pageIds = new Set(assetPage.items.map((asset) => asset.id));
-        const preservedIds = new Set([
-          selectedPair?.inputAssetId,
-          selectedPair?.resultAssetId,
-          selectedIdRef.current,
-        ]);
-        return mergeCachedAssets(assetPage.items, current.filter((asset) => preservedIds.has(asset.id) && !pageIds.has(asset.id)));
-      });
-      setAssetNextCursor(assetPage.next_cursor);
-      setSelectedId((current) => {
-        const next = pendingSelectionRef.current ? null : current && (assetPage.items.some((item) => item.id === current)
-          || current === selectedIdRef.current)
-          ? current
-          : assetPage.items.find((item) => item.kind === 'mesh')?.id ?? null;
-        selectedIdRef.current = next;
-        return next;
-      });
-      setAssetPageLoading(false);
+      const items = showFirstPage();
+      setSelectedId(current => pendingSelectionRef.current ? null
+        : current ?? items.find(item => item.kind === 'mesh')?.id ?? null);
+      settleLibrary();
       updateConnection('connected');
       setEngineAway(false);
       setConnections(count => count + 1);
@@ -700,13 +431,13 @@ export function App() {
     } catch (cause) {
       if (!connectionGuard.current.isCurrent(request)) return;
       if (isUnauthorizedResponse(cause) && hadToken) return signOut(true);
-      setAssetPageLoading(false);
+      settleLibrary();
       updateConnection('disconnected');
       setEngineAway(true);
       const message = cause instanceof Error ? cause.message : 'Could not connect to MeshHarbor.';
       if (!automatic) notify('error', 'Could not connect to the local engine.', message);
     }
-  }, [api, invalidateFeed, pendingSelectionRef, updateConnection]);
+  }, [api, beginLibraryLoad, invalidateFeed, loadFirstPage, pendingSelectionRef, setSelectedId, settleLibrary, updateConnection]);
 
   useEffect(() => {
     const requests = connectionGuard.current;
@@ -748,28 +479,10 @@ export function App() {
     reconnect: useCallback(() => void connect({ announce: true, automatic: true }), [connect]),
   });
 
-  useEffect(() => {
-    selectedIdRef.current = selectedId;
-  }, [selectedId]);
-
-  useEffect(() => {
-    assetFiltersRef.current = assetFilters;
-  }, [assetFilters]);
-
-  useEffect(() => {
-    assetSearchInputRef.current = assetSearchInput;
-  }, [assetSearchInput]);
-
-  useEffect(() => {
-    comparisonPairRef.current = comparisonPair;
-  }, [comparisonPair]);
-
   const selectAssetId = useCallback((assetId: string | null) => {
-    assetSelectionInteractionRevision.current += 1;
-    selectedIdRef.current = assetId;
     selectPending(null);
-    setSelectedId(assetId);
-  }, [selectPending]);
+    selectId(assetId);
+  }, [selectId, selectPending]);
 
   function selectPendingModel(pending: Job, reveal = false) {
     invalidateHistoryRequests();
@@ -778,33 +491,12 @@ export function App() {
     setComparisonPair(null);
     setReportJob(null);
     if (reveal) {
-      if (assetFiltersRef.current.kind !== 'mesh' || hasActiveAssetFilters || assetSearchInputRef.current) {
-        applyAssetBrowserFilters(EMPTY_ASSET_BROWSER_FILTERS);
+      if (library.filtersRef.current.kind !== 'mesh' || hasActiveAssetFilters || library.searchInputRef.current) {
+        library.applyFilters(EMPTY_ASSET_BROWSER_FILTERS);
       }
       sidebar.showPanel('inventory');
     } else if (sidebar.narrow) sidebar.setOpen(false);
   }
-
-  // Describe references restored from the draft. Replace only the placeholder,
-  // so an image chosen in the meantime is kept.
-  const savedReferenceIds = [...new Set([generationSource, ...Object.values(posedDrafts).flatMap(views => views.map(view => view.image))]
-    .filter(isSavedReference).map(image => image.id))].join(' ');
-  useEffect(() => {
-    if (!savedReferenceIds || connection !== 'connected') return;
-    const controller = new AbortController();
-    void Promise.all(savedReferenceIds.split(' ').map(id => api.derivedAsset(id, controller.signal)
-      .then(asset => [id, asset.kind === 'image' && !asset.trashed ? asset : null] as const)
-      // Keep the reference after a failed read and try again on reconnect.
-      .catch(cause => isMissingResponse(cause) ? [id, null] as const : null))).then(results => {
-      if (controller.signal.aborted) return;
-      const found = new Map(results.filter(result => result !== null));
-      const update = (current: ReferenceImage | null) =>
-        isSavedReference(current) && found.has(current.id) ? found.get(current.id) ?? null : current;
-      setGenerationSource(update);
-      setPosedDrafts(drafts => mapViews(drafts, view => ({ ...view, image: update(view.image) })));
-    });
-    return () => controller.abort();
-  }, [api, connection, savedReferenceIds]);
 
   const pendingPreviewJobId = selectedPendingJob?.id;
   const pendingPreviewAssetId = selectedPendingJob ? savedJobAssetId(selectedPendingJob) : undefined;
@@ -829,13 +521,13 @@ export function App() {
   useEffect(() => {
     if (job?.state !== 'succeeded' || !job.result?.asset_id || job.operation.startsWith('runtime.')) return;
     const controller = new AbortController();
-    const selection = assetSelectionInteractionRevision.current;
+    const started = selectionRevision.current;
     const current = () => !controller.signal.aborted && jobRef.current?.id === job.id;
     markJobResult(job.id);
     void api.jobResultAsset(job.result.asset_id, controller.signal).then(asset => {
       if (!current()) return;
       receiveJobAsset(asset);
-      if (selection !== assetSelectionInteractionRevision.current) return;
+      if (started !== selectionRevision.current) return;
       const pair = assetComparisonPairFromJob(job, asset);
       if (!shouldAutoSelectComparisonResult(pair, selectedIdRef.current)) return;
       setComparisonPair(pair);
@@ -902,11 +594,10 @@ export function App() {
       selectAssetId(null);
       setComparisonPair(null);
       setReportJob(null);
-      setGenerationSource(source => source?.id === asset.id ? null : source);
-      setPosedDrafts(drafts => mapViews(drafts, view => view.image?.id === asset.id ? { ...view, image: null } : view));
+      form.removeImage(asset.id);
     }
-    setAssets(current => mergeCachedAssets([asset], current));
-    const problem = await requestAssetPage(assetFiltersRef.current, false);
+    library.merge(asset);
+    const problem = await library.requestPage(library.filtersRef.current, false);
     if (problem) notify('error', problem);
   }
 
@@ -919,8 +610,7 @@ export function App() {
   }
 
   function showModelVersion(asset: Asset) {
-    publishInventoryAsset(asset);
-    setAssets(current => mergeCachedAssets([asset], current));
+    library.receive(asset);
     selectAsset(asset);
   }
 
@@ -933,7 +623,7 @@ export function App() {
     try {
       const asset = await resolveComparisonAsset(pair, side, assets, (assetId) => api.derivedAsset(assetId));
       if (!historySelectionGuard.current.isCurrent(requestId)) return;
-      setAssets((current) => [asset, ...current.filter((item) => item.id !== asset.id)]);
+      library.add([asset]);
       selectAssetId(asset.id);
     } catch (cause) {
       if (!historySelectionGuard.current.isCurrent(requestId)) return;
@@ -974,13 +664,14 @@ export function App() {
     importBatchInFlight.current = true;
     importStartedAt.current = Date.now();
     const startNotice = window.setTimeout(() => notify('info', 'Import in progress.'), 500);
-    const started = {
+    const snapshot = () => ({
       selectedId: selectedIdRef.current,
-      filters: { ...assetFiltersRef.current },
-      searchInput: assetSearchInputRef.current,
-      browserInteractionRevision: assetBrowserInteractionRevision.current,
-      selectionInteractionRevision: assetSelectionInteractionRevision.current,
-    };
+      filters: { ...library.filtersRef.current },
+      searchInput: library.searchInputRef.current,
+      browserInteractionRevision: library.browserRevision.current,
+      selectionInteractionRevision: selectionRevision.current,
+    });
+    const started = snapshot();
     setBusy(true);
     try {
       let firstUpload: File | undefined;
@@ -990,40 +681,23 @@ export function App() {
         return asset;
       }, setImportProgress);
       let refreshError: string | null = null;
-      let filtersToRefresh = assetFiltersRef.current;
+      let filtersToRefresh = library.filtersRef.current;
       if (result.assets.length > 0) {
-        setAssets((current) => {
-          const importedIds = new Set(result.assets.map((asset) => asset.id));
-          return [...result.assets, ...current.filter((asset) => !importedIds.has(asset.id))];
-        });
-
-        const current = {
-          selectedId: selectedIdRef.current,
-          filters: { ...assetFiltersRef.current },
-          searchInput: assetSearchInputRef.current,
-          browserInteractionRevision: assetBrowserInteractionRevision.current,
-          selectionInteractionRevision: assetSelectionInteractionRevision.current,
-        };
+        library.add(result.assets);
+        const current = snapshot();
         const plan = planAssetImportUiCompletion(started, current);
         if (purpose === 'reference') {
           const reference = result.assets.find(asset => asset.kind === 'image');
-          if (reference) setGenerationSource(reference);
+          if (reference) form.setSource(reference);
         } else if (typeof purpose === 'object') {
           const images = result.assets.filter(asset => asset.kind === 'image');
           if (images.length === result.attemptedCount && result.failures.length === 0) {
-            setPosedDrafts(previous => {
-              const drafts = previous[purpose.mode] ?? defaultViews(purpose.mode);
-              const next = purpose.index === undefined
-                ? images.map((image, index) => ({ ...(drafts[index] ?? newView(index)), image }))
-                : drafts.map((view, index) => index === purpose.index ? { ...view, image: images[0] } : view);
-              return { ...previous, [purpose.mode]: next };
-            });
+            form.placeImages(purpose.mode, images, purpose.index);
           } else {
             notify('warning', 'The reference mapping was kept unchanged because not every image imported successfully.');
           }
         } else if (plan.selectFirstImportedAsset) {
           invalidateHistoryRequests();
-          comparisonPairRef.current = null;
           setComparisonPair(null);
           selectAssetId(result.assets[0].id);
           if (firstUpload) loadPreview.rememberImport(result.assets[0], firstUpload);
@@ -1032,14 +706,13 @@ export function App() {
 
         if (purpose === 'library' && plan.resetFilters) {
           filtersToRefresh = { ...EMPTY_ASSET_BROWSER_FILTERS, kind: current.filters.kind };
-          assetSearchInputRef.current = '';
-          setAssetSearchInput('');
+          library.setSearchInput('');
         }
       }
       if (result.attemptedCount > 0) {
         // Reconcile ambiguous failures where the server may have stored an asset
         // before the response was lost, without ever replaying the upload.
-        refreshError = await requestAssetPage(filtersToRefresh, false) ?? null;
+        refreshError = await library.requestPage(filtersToRefresh, false) ?? null;
       }
 
       const consideredCount = Math.min(files.length, MAX_ASSET_IMPORT_FILES);
@@ -1082,7 +755,7 @@ export function App() {
     setReportJob(null);
     setComparisonPair(null);
     try {
-      const nextJob = await api.createSimplifyJob(selectedAsset.id, targetTriangles, maxError);
+      const nextJob = await api.createSimplifyJob(selectedAsset.id, meshForm.targetTriangles, meshForm.maxError);
       setJob(nextJob);
       notify('info', `Mesh simplification ${nextJob.state === 'queued' ? 'queued' : 'started'}.`);
     } catch (cause) {
@@ -1093,13 +766,12 @@ export function App() {
   }
 
   async function runMeshOperation(operation: MeshOperationId, parameters: Record<string, number | boolean | string> = {}) {
-    if (!editableMesh || (operation === 'mesh.retopology' && !retopologyCheck)) return;
+    if (!selectedAsset || !mesh.editable || (operation === 'mesh.retopology' && !meshForm.inputCheck)) return;
     invalidateHistoryRequests();
     setBusy(true);
     setReportJob(null);
     setComparisonPair(null);
     try {
-      if (operation === 'mesh.retopology' && requestedQuads !== undefined) parameters.target_quads = requestedQuads;
       const nextJob = await api.createMeshOperationJob(selectedAsset.id, operation, parameters);
       setJob(nextJob);
       notify('info', `${studioOperationLabel(operation)} ${nextJob.state === 'queued' ? 'queued' : 'started'}.`);
@@ -1111,19 +783,16 @@ export function App() {
   }
 
   async function generate() {
-    if (!generationInput || !selectedGenerationProfile || !generationPayload || !canGenerate || busy || connection !== 'connected'
-      || justSubmitted || generateInFlight.current) return;
+    const { request } = form;
+    if (!request || !canGenerate || busy || connection !== 'connected' || form.justSubmitted || generateInFlight.current) return;
     generateInFlight.current = true;
     setBusy(true);
     try {
-      const nextJob = await api.createModelGenerationJob(generationInput, selectedGenerationProfile.id, {
-        ...generationPayload,
-        ...(posedInput ? { view_input: posedInput } : {}),
-      });
-      setSubmitted(generationSubmission);
+      const nextJob = await api.createModelGenerationJob(request.input, request.backend, request.parameters);
+      form.markSubmitted();
       trackGeneration(nextJob);
       selectPendingModel(nextJob, true);
-      const label = generationLabel(generationInput.kind);
+      const label = generationLabel(request.input.kind);
       if (nextJob.state === 'succeeded') {
         notify('success', `${label} complete.`);
       } else if (nextJob.state === 'failed') {
@@ -1132,7 +801,7 @@ export function App() {
         notify('info', cancelJobNotice(nextJob));
       } else {
         notify('info', `${label} ${nextJob.state === 'queued' ? 'queued' : 'started'}.`,
-          nextJob.input_asset_name ?? (generationInput.kind === 'image' ? referenceNames.get(generationInput.asset_id) : undefined));
+          nextJob.input_asset_name ?? (request.input.kind === 'image' ? referenceNames.get(request.input.asset_id) : undefined));
       }
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'Could not start generation.');
@@ -1208,11 +877,11 @@ export function App() {
       notify('error', 'Enter a stored asset ID starting with asset_.');
       return;
     }
-    const revision = assetSelectionInteractionRevision.current;
+    const revision = selectionRevision.current;
     setBusy(true);
     try {
       const asset = await api.derivedAsset(id);
-      if (assetSelectionInteractionRevision.current === revision) showModelVersion(asset);
+      if (selectionRevision.current === revision) showModelVersion(asset);
     } catch (cause) {
       notify('error', cause instanceof Error ? cause.message : 'Could not open this asset.');
     } finally {
@@ -1294,14 +963,10 @@ export function App() {
     }
   }
 
-  const triangleCount = Number(selectedAsset?.metadata.triangles ?? 0);
-  const triangleInputMax = triangleCount ? Math.min(10_000_000, triangleCount - 1) : 10_000_000;
-  const triangleSliderMax = Math.max(2, triangleCount ? triangleInputMax : 20_000);
-  const validTriangleLimit = Number.isInteger(targetTriangles) && targetTriangles >= 1 && targetTriangles <= triangleInputMax;
-  const canSimplify = editableMesh && validTriangleLimit && validMaxError
+  const canSimplify = mesh.editable && meshForm.validTriangleLimit && meshForm.validMaxError
     && operations.some(operation => operation.id === 'mesh.simplify' && operation.implemented);
-  const canGenerate = catalog !== null && selectedGenerationProfile?.ready === true
-    && (cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
+  const canGenerate = catalog !== null && form.profile?.ready === true
+    && (form.cloudModel !== undefined || operations.some(operation => operation.id === 'model.generate' && operation.implemented));
   const isComparingResult = selectedComparisonPair
     ? selectedComparisonPair.resultAssetId === selectedId
     : Boolean(selectedAsset?.source_asset_id || selectedAsset?.model?.generated);
@@ -1318,26 +983,12 @@ export function App() {
   const showVersionStats = previewComparison && comparisonResult
     && (typeof beforeTriangles === 'number' || comparisonSizes);
   const meshTool = meshOperationOptions.find(tool => tool.id === openInspector);
-  const isRetopology = meshTool?.id === 'mesh.retopology';
-  const isMeshToMesh = meshTool?.id === 'mesh.retopology_lato2';
-  const isVoxelRemesh = meshTool?.id === 'mesh.voxel_remesh';
-  const meshParameters = meshTool?.id === 'uv.unwrap' || meshTool?.id === 'render.optimize'
-    ? meshParameterFields[meshTool.id].map(field => {
-      const draft = meshParameterDrafts[field.name] ?? field.initial;
-      const value = Number(draft);
-      const valid = draft !== '' && Number.isFinite(value) && value >= field.min && value <= field.max
-        && (field.step !== '1' || Number.isInteger(value));
-      return { ...field, draft, value, valid };
-    }) : [];
-  const meshToolAvailable = operations.some(operation => operation.id === meshTool?.id && operation.implemented);
-  const canPrepareRetopology = editableMesh && !busy && !checkingRetopology && connection === 'connected' && !isRunning;
-  const processingTool = isRunning && job.operation === meshTool?.id;
   const inspectorTitle = meshTool?.title ?? (openInspector === 'generation' ? 'Generate model' : 'Optimize mesh');
   const exportIsPrimary = shouldHighlightExport(activeView, isRunning, connection === 'connected');
 
   function renderAssetCard(asset: Asset) {
-    return <AssetGalleryCard key={inventoryAssetKey(asset, assetFilters)} asset={asset} loadPreview={loadPreview} showVersion={assetFilters.allVersions}
-      selected={selectedAsset !== null && inventoryAssetKey(asset, assetFilters) === inventoryAssetKey(selectedAsset, assetFilters)}
+    return <AssetGalleryCard key={inventoryAssetKey(asset, library.filters)} asset={asset} loadPreview={loadPreview} showVersion={library.filters.allVersions}
+      selected={selectedAsset !== null && inventoryAssetKey(asset, library.filters) === inventoryAssetKey(selectedAsset, library.filters)}
       onDragImage={image => {
         draggedImage.current = image;
         if (image && !busy && !isRunning) setInspector('generation');
@@ -1349,22 +1000,12 @@ export function App() {
     const image = draggedImage.current;
     if (!image || image.id !== id || image.kind !== 'image' || busy || isRunning) return;
     draggedImage.current = null;
-    if (viewMode === 'single') setGenerationSource(image);
-    else if (index !== undefined) setPosedDrafts(current => ({
-      ...current,
-      [viewMode]: (current[viewMode] ?? defaultViews(viewMode)).map((view, currentIndex) =>
-        currentIndex === index ? { ...view, image } : view),
-    }));
-  }
-
-  function singleReferencePicker() {
-    return <SingleReference image={generationSource} load={loadPreview} disabled={busy || isRunning}
-      onPick={files => void importFiles(files, 'reference')} onDropImage={attachInventoryReference} onClear={() => setGenerationSource(null)} />;
+    form.attach(image, index);
   }
 
   function inspectorBody() {
-    const usesModelTools = openInspector === 'generation' || isMeshToMesh;
-    const needsRuntime = usesModelTools || isRetopology;
+    const usesModelTools = openInspector === 'generation' || openInspector === 'mesh.retopology_lato2';
+    const needsRuntime = usesModelTools || openInspector === 'mesh.retopology';
     return <>
       {connection === 'connected' && usesModelTools && detectingTools && <p role="status" className="p-4 text-xs">Checking local Python and uv tools…</p>}
       {connection === 'connected' && needsRuntime && !runtime && <div className="grid gap-2 p-4 text-xs" role="status">
@@ -1379,254 +1020,18 @@ export function App() {
           <Button size="sm" variant="outline" onClick={() => void refreshOperations()}>Retry operations</Button>
         </> : 'Checking available operations…'}
       </div>}
-      {(openInspector === 'optimize' || meshTool) && (
-        <div className="grid min-w-0 gap-1 border-b px-4 py-3 text-xs">
-          <span className="text-muted-foreground">Selected model</span>
-          {hasSelectedMesh ? <span className="truncate font-medium" title={selectedAsset.name}>{selectedAsset.name}</span>
-            : <Button variant="outline" size="sm" className="justify-self-start" onClick={() => {
-              if (assetFilters.kind !== 'mesh') applyAssetBrowserFilters(EMPTY_ASSET_BROWSER_FILTERS);
-              sidebar.showPanel('inventory');
-            }}>Choose a 3D model</Button>}
-          {animatedMesh && <p className="text-muted-foreground" role="status">
-            This GLB is animated. Import a static GLB to edit this model.
-          </p>}
-          {deformableMesh && <p className="text-muted-foreground" role="status">
-            This GLB has skins or morph targets. Import a static GLB to edit this model.
-          </p>}
-          {compressedMesh && <p className="text-muted-foreground" role="status">
-            This GLB is compressed. Select an earlier uncompressed version in Version history or import an uncompressed GLB to edit it.
-          </p>}
-        </div>
-      )}
-      {openInspector === 'optimize' && <div className="grid gap-4 p-4 text-xs/relaxed">
-        <Field>
-          <div className="flex items-center gap-1">
-            <FieldLabel htmlFor="triangle-target">Triangle limit</FieldLabel>
-            <HelpTip label="About the triangle limit">Set a limit below the source triangle count. If the result cannot meet that limit, no result is saved.</HelpTip>
-          </div>
-          <Input id="triangle-target" type="number" min="1" max={Math.max(1, triangleInputMax)} step="1" value={targetTriangles}
-            aria-invalid={editableMesh && !validTriangleLimit} aria-describedby={editableMesh && !validTriangleLimit ? 'triangle-limit-description' : undefined}
-            onChange={(event) => setTargetTriangles(Number(event.target.value))} disabled={!editableMesh || triangleInputMax < 1 || isRunning || busy} />
-          {editableMesh && !validTriangleLimit && <FieldDescription id="triangle-limit-description">
-            {triangleInputMax < 1 ? 'This mesh already has one triangle.'
-              : triangleInputMax === 1 ? 'Enter 1 as the triangle limit.'
-              : `Enter a whole number from 1 to ${triangleInputMax.toLocaleString()}.`}
-          </FieldDescription>}
-        </Field>
-        <div className="flex items-center gap-2 text-muted-foreground [&>span]:shrink-0">
-          <span>Smaller</span>
-          <Slider className="min-w-0 flex-1" aria-label="Triangle limit" min={1} max={triangleSliderMax} step={1}
-            value={[Math.max(1, Math.min(targetTriangles, triangleSliderMax))]} onValueChange={([value]) => setTargetTriangles(value)}
-            disabled={!editableMesh || triangleInputMax <= 1 || isRunning || busy} />
-          <span>More detail</span>
-        </div>
-        <Accordion type="single" collapsible>
-          <AccordionItem value="shape-protection">
-            <AccordionTrigger>Shape protection</AccordionTrigger>
-            <AccordionContent>
-              <div className="grid gap-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1"><span>Error tolerance</span>
-                    <HelpTip label="About error tolerance">Lower tolerance protects the shape but may prevent the mesh from reaching the triangle limit. The limit is never exceeded.</HelpTip>
-                  </div>
-                </div>
-                <Slider aria-label="Quick geometric error adjustment" min={0.001} max={0.08} step={0.001}
-                  value={[validMaxError ? Math.max(0.001, Math.min(0.08, maxError)) : 0.02]}
-                  onValueChange={([value]) => setMaxErrorDraft(String(value))} disabled={!editableMesh || isRunning || busy} />
-                <Input aria-label="Maximum geometric error" aria-invalid={!validMaxError} type="number" min="0" max="1" step="any"
-                  value={maxErrorDraft} onChange={event => setMaxErrorDraft(event.currentTarget.value)} disabled={!editableMesh || isRunning || busy} />
-                {!validMaxError && <FieldDescription>Enter an error tolerance from 0 to 1.</FieldDescription>}
-              </div>
-            </AccordionContent>
-          </AccordionItem>
-        </Accordion>
-        <ActionButton className="w-full" disabled={!canSimplify || busy || connection !== 'connected' || isRunning} onClick={() => void simplify()}>
-          <SlidersHorizontalIcon aria-hidden="true" /> Optimize mesh
-        </ActionButton>
-      </div>}
-
-      {openInspector === 'generation' && <section className="grid gap-4 p-4 text-xs/relaxed" id="model-generation">
-          {generationProfiles.length > 0 &&
-            <Field>
-              <FieldLabel htmlFor="generation-model">Generation model</FieldLabel>
-              <NativeSelect className="w-full" id="generation-model" value={selectedGenerationProfile?.modelId ?? ''}
-                onChange={event => { setGenerationModelId(event.target.value); setPreferredViewMode('single'); }} disabled={busy || isRunning}>
-                {!selectedGenerationProfile && <NativeSelectOption value="" disabled>Select a model</NativeSelectOption>}
-                {generationModelGroups.map(group => {
-                  const profiles = generationProfiles.filter(profile => profile.cloud?.provider === group.provider);
-                  return profiles.length > 0 && <NativeSelectOptGroup key={group.label} label={group.label}>
-                    {profiles.map(profile => <NativeSelectOption key={profile.modelId} value={profile.modelId}>
-                      {profile.label}{!profile.ready ? ' (setup required)' : ''}
-                    </NativeSelectOption>)}
-                  </NativeSelectOptGroup>;
-                })}
-              </NativeSelect>
-            </Field>
-          }
-          {selectedGenerationProfile && <>
-            {cloudModel && <CloudNotice model={cloudModel} inputMode={inputMode} parameters={generationPayload} />}
-            {selectedGenerationProfile.output === 'geometry_glb' && <p className="text-muted-foreground">Output: geometry-only GLB (no textures).</p>}
-            {!selectedGenerationProfile.ready && <div className="grid gap-2">
-              <p role="status" className="text-muted-foreground">{selectedGenerationProfile.setupMessage ?? 'The local runtime needs setup.'}</p>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" onClick={() => openSettings('models')}>View model setup</Button>
-                {!hasCloudGeneration && !!runtime?.cloud_models?.length && <Button variant="outline" size="sm" onClick={() => openSettings('connections')}>Connect cloud provider</Button>}
-              </div>
-            </div>}
-            {selectedGenerationProfile.input_modes.length > 1 && <Field>
-              <FieldLabel htmlFor="generation-input-mode">Input type</FieldLabel>
-              <NativeSelect className="w-full" id="generation-input-mode" value={inputMode} disabled={busy || isRunning}
-                onChange={event => {
-                  const next = selectedGenerationProfile.input_modes.find(mode => mode === event.target.value);
-                  if (next) setPreferredInputMode(next);
-                }}>
-                {selectedGenerationProfile.input_modes.map(mode => <NativeSelectOption key={mode} value={mode}>{inputModeLabels[mode]}</NativeSelectOption>)}
-              </NativeSelect>
-            </Field>}
-            {inputMode === 'image' && selectedGenerationProfile.view_modes.length > 1 && <Field>
-              <FieldLabel htmlFor="generation-view-mode">View mode</FieldLabel>
-              <NativeSelect className="w-full" id="generation-view-mode" value={viewMode} disabled={busy || isRunning}
-                onChange={event => {
-                  const next = selectedGenerationProfile.view_modes.find(mode => mode === event.target.value);
-                  if (next) setPreferredViewMode(next);
-                }}>
-                {selectedGenerationProfile.view_modes.map(mode => <NativeSelectOption key={mode} value={mode}
-                  disabled={mode !== 'single' && !selectedGenerationProfile.multiviewReady}>{viewLabels[mode]}</NativeSelectOption>)}
-              </NativeSelect>
-              {!selectedGenerationProfile.multiviewReady && selectedGenerationProfile.multiviewInstallable && <>
-                <Button variant="outline" size="sm" className="self-start" onClick={() => openSettings('models', selectedGenerationProfile.id)}>Set up multiview</Button>
-              </>}
-            </Field>}
-            {inputMode === 'text' ? <Field>
-              <FieldLabel htmlFor="generation-prompt">Text prompt</FieldLabel>
-              <Textarea id="generation-prompt" value={generationPrompt} disabled={busy || isRunning}
-                aria-invalid={invalidPrompt} onChange={event => setGenerationPrompt(event.currentTarget.value)} />
-              {invalidPrompt && <p role="alert">Use at most {cloudModel ? `${cloudModel.prompt_max_chars} characters` : `${MAX_PROMPT_BYTES} UTF-8 bytes`} and no NUL characters.</p>}
-            </Field> : viewMode === 'single'
-              ? singleReferencePicker()
-              : <PosedReferences mode={viewMode} views={posedViews} maxViews={selectedGenerationProfile.max_views} load={loadPreview} disabled={busy || isRunning}
-                onPick={(files, index) => void importFiles(files, { mode: viewMode, maxViews: selectedGenerationProfile.max_views, index })}
-                onDropImage={attachInventoryReference}
-                onChange={views => setPosedDrafts(previous => ({ ...previous, [viewMode]: views }))} />}
-            {generationFields.length > 0 && <section className="grid gap-3" aria-label="Model settings">
-              <h3 className="font-medium">Model settings</h3>
-              <GenerationParameterFields key={generationDraftKey} parameters={generationFields} cloud={!!cloudModel}
-                mlx={selectedGenerationProfile.id === 'pixal3d-mlx'} draft={generationDraft} disabled={busy || isRunning}
-                onChange={patch => setGenerationDrafts(current => ({
-                  ...current,
-                  [generationDraftKey]: { ...current[generationDraftKey], ...patch },
-                }))} />
-            </section>}
-          </>}
-          {runtime && catalog && (!selectedGenerationProfile && !hasCloudGeneration || selectedGenerationProfile?.ready && !canGenerate) && <Empty className="border">
-            <EmptyHeader>
-              <EmptyTitle>No generation model is ready.</EmptyTitle>
-              <EmptyDescription>You can still open and edit existing GLBs.</EmptyDescription>
-            </EmptyHeader>
-            <EmptyContent className="flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={() => openSettings('models')}>Open model setup</Button>
-              {!!runtime?.cloud_models?.length && <Button variant="outline" onClick={() => openSettings('connections')}>Connect cloud provider</Button>}
-            </EmptyContent>
-          </Empty>}
-          {!selectedGenerationProfile && singleReferencePicker()}
-        </section>}
-
-      {meshTool && <section className="grid gap-4 p-4 text-xs/relaxed" aria-label={meshTool.title}>
-        <p className="text-muted-foreground">{meshTool.description}</p>
-        {isRetopology && !meshToolAvailable && quadriflowBackend && (
-          <p className="text-muted-foreground">{quadriflowBackend.message}</p>
-        )}
-        {isMeshToMesh ? runtime && <MeshToMeshSettings models={selectableMeshToMeshModels(runtime)} running={processingTool}
-          disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning}
-          onRun={parameters => void runMeshOperation('mesh.retopology_lato2', parameters)}
-          onSetup={() => openSettings('models')} /> : <div className="grid gap-2">
-          {meshParameters.map(field => <Field key={field.name}>
-            <FieldLabel htmlFor={`mesh-parameter-${field.name}`}>{field.label}</FieldLabel>
-            <Input id={`mesh-parameter-${field.name}`} type="number" min={field.min} max={field.max} step={field.step}
-              value={field.draft} aria-invalid={!field.valid} disabled={!editableMesh || busy || isRunning}
-              onChange={event => {
-                const draft = event.currentTarget.value;
-                setMeshParameterDrafts(current => ({ ...current, [field.name]: draft }));
-              }} />
-            {!field.valid && <FieldDescription>Enter {field.step === '1' ? 'a whole number' : 'a number'} from {field.min} to {field.max}.</FieldDescription>}
-          </Field>)}
-          {isVoxelRemesh && <Field>
-            <FieldLabel htmlFor="voxel-resolution">Voxel resolution</FieldLabel>
-            <Input id="voxel-resolution" type="number" min={MIN_VOXEL_RESOLUTION} max={MAX_VOXEL_RESOLUTION} step="1"
-              value={voxelResolution} aria-invalid={!validVoxelResolution} aria-describedby="voxel-resolution-hint"
-              onChange={event => setVoxelResolution(event.currentTarget.value)} disabled={!editableMesh || busy || isRunning} />
-            <FieldDescription id="voxel-resolution-hint">
-              {MIN_VOXEL_RESOLUTION}–{MAX_VOXEL_RESOLUTION}. Higher values can preserve more detail but may leave gaps unresolved.
-            </FieldDescription>
-          </Field>}
-          {isRetopology && <>
-            <Field orientation="horizontal">
-              <Checkbox id="use-quad-target" checked={quadTargetEnabled}
-                onCheckedChange={checked => setQuadTargetEnabled(checked === true)} disabled={!editableMesh || busy || isRunning} />
-              <FieldLabel htmlFor="use-quad-target">Set target quads</FieldLabel>
-              <HelpTip label="About the quad target">Leave off to let QuadriFlow choose the mesh density. A custom target is approximate.</HelpTip>
-            </Field>
-            {quadTargetEnabled && <Field>
-              <div className="flex items-center gap-1">
-                <FieldLabel htmlFor="quad-target">Target quads</FieldLabel>
-                <span id="quad-range" className="text-muted-foreground">4–50,000</span>
-              </div>
-              <Input id="quad-target" type="number" min="4" max="50000" step="1"
-                value={targetQuads} aria-invalid={!validQuadTarget} aria-describedby="quad-range"
-                onChange={event => setTargetQuads(event.currentTarget.value)} disabled={!editableMesh || busy || isRunning} />
-            </Field>}
-            {(checkingRetopology || retopologyCheck) && <div className="flex items-center gap-1 text-muted-foreground">
-              <span role="status" className="flex items-center gap-1">
-                {checkingRetopology ? <><Spinner aria-hidden="true" /> Checking input…</>
-                  : retopologyCheck?.appearance_projection_required ? 'Textured input passed' : 'Geometry-only input passed'}
-              </span>
-              {retopologyCheck && <HelpTip label="About the input check">
-                {retopologyCheck.input_triangles.toLocaleString()} triangles. The solver did not run.
-                {retopologyCheck.coincident_boundary_vertices_joined && ' Exact seams can be joined without changing the source.'}
-              </HelpTip>}
-            </div>}
-            <ActionButton variant="outline" className="w-full"
-              disabled={!canPrepareRetopology || !operations.some(operation => operation.id === 'mesh.cleanup' && operation.implemented)}
-              onClick={() => void runMeshOperation('mesh.cleanup', { for_retopology: true })}
-            >
-              Run Cleanup first
-            </ActionButton>
-            <ActionButton variant="outline" className="w-full" aria-describedby="retopology-voxel-hint"
-              disabled={!canPrepareRetopology || !operations.some(operation => operation.id === 'mesh.voxel_remesh' && operation.implemented)}
-              onClick={() => void runMeshOperation('mesh.voxel_remesh')}
-            >
-              Run Voxel Remesh
-            </ActionButton>
-            <p id="retopology-voxel-hint" className="text-muted-foreground">
-              Voxel Remesh rebuilds the surface as a geometry-only version at resolution {DEFAULT_VOXEL_RESOLUTION}.
-            </p>
-          </>}
-          <ActionButton
-            className="w-full"
-            disabled={!editableMesh || !meshToolAvailable || busy || connection !== 'connected' || isRunning
-              || (isRetopology && !retopologyCheck) || (isVoxelRemesh && !validVoxelResolution)
-              || meshParameters.some(field => !field.valid)}
-            onClick={() => void runMeshOperation(meshTool.id, isVoxelRemesh ? { resolution: requestedVoxelResolution }
-              : Object.fromEntries(meshParameters.map(field => [field.name, field.value])))}
-          >
-            Run {meshTool.title}
-          </ActionButton>
-        </div>}
-      </section>}
-
-      {openInspector === 'mesh.retopology' && runtime && <Disclosure className="mx-4 mb-4 border-y py-2 text-xs/relaxed" title="Retopology availability">
-        <div className="my-2 flex flex-wrap items-center justify-between gap-x-2">
-          <span>QuadriFlow backend</span>
-          <div className="flex items-center gap-1 text-muted-foreground">
-            <span>{quadriflowBackend?.status.replaceAll('_', ' ') ?? 'Connect engine'}</span>
-            <HelpTip label="About the QuadriFlow backend">
-              {quadriflowBackend ? <>{quadriflowBackend.message} {quadriflowBackend.next_step}</>
-                : 'Retopology needs an available QuadriFlow backend.'}
-            </HelpTip>
-          </div>
-        </div>
-        {!quadriflowBackend?.available && <Button onClick={() => void installQuadriflowBackend()} disabled={!quadriflowBackend?.install_available || installingBackend || connection !== 'connected'}>{installingBackend ? 'Installing…' : quadriflowBackend?.install_available ? 'Install QuadriFlow' : 'Install unavailable'}</Button>}
-      </Disclosure>}
+      {openInspector === 'generation' && <GenerationInspector form={form} load={loadPreview} disabled={busy || isRunning}
+        unavailable={runtime !== null && catalog !== null && !canGenerate} cloudAvailable={!!runtime?.cloud_models?.length}
+        onImport={(files, purpose) => void importFiles(files, purpose)} onDropImage={attachInventoryReference} openSettings={openSettings} />}
+      {openInspector !== 'generation' && <MeshToolInspector tool={openInspector} form={meshForm} asset={selectedAsset} mesh={mesh}
+        runtime={runtime} operations={operations} connected={connection === 'connected'} busy={busy} runningOperation={isRunning ? job.operation : null}
+        canSimplify={canSimplify} installingBackend={installingBackend}
+        onChooseModel={() => {
+          if (library.filters.kind !== 'mesh') library.applyFilters(EMPTY_ASSET_BROWSER_FILTERS);
+          sidebar.showPanel('inventory');
+        }}
+        onSimplify={() => void simplify()} onRun={(operation, parameters) => void runMeshOperation(operation, parameters)}
+        onInstallBackend={() => void installQuadriflowBackend()} openSettings={openSettings} />}
     </>;
   }
 
@@ -1656,7 +1061,7 @@ export function App() {
       {inspectorBody()}
     </ScrollArea>
     {openInspector === 'generation' && (showGenerateAction || generationResult?.result?.asset_id) && <SidebarFooter className="shrink-0 border-t px-4 py-3">
-      {showGenerateAction && <ActionButton disabled={!generationInput || !generationPayload || busy || justSubmitted || connection !== 'connected'}
+      {showGenerateAction && <ActionButton disabled={!form.request || busy || form.justSubmitted || connection !== 'connected'}
         onClick={() => void generate()}>Generate 3D</ActionButton>}
       {generationResult?.result?.asset_id && <Button variant="secondary" disabled={busy || isRunning} onClick={() => void openRecentJob(generationResult.id)}>View generated model</Button>}
     </SidebarFooter>}
@@ -1742,32 +1147,28 @@ export function App() {
                   onRetry={(target, trigger) => { retryTrigger.current = trigger; setRetryTarget(target); }}
                   onLoadOlder={before => api.jobs(JOB_PAGE_SIZE, { before })}
                   onViewResult={id => { if (sidebar.narrow) sidebar.setOpen(false); void openRecentJob(id); }} /> :
-              <Tabs value={assetFilters.kind} onValueChange={kind => {
-                if (kind === 'mesh' || kind === 'image') applyAssetBrowserFilters({ ...EMPTY_ASSET_BROWSER_FILTERS, kind });
+              <Tabs value={library.filters.kind} onValueChange={kind => {
+                if (kind === 'mesh' || kind === 'image') library.applyFilters({ ...EMPTY_ASSET_BROWSER_FILTERS, kind });
               }} className="@container min-w-0 text-xs" id="asset-library">
                 <TabsList aria-label="Asset types" className="mx-3 mt-2 grid w-auto grid-cols-2">
                   <TabsTrigger value="mesh">3D models</TabsTrigger>
                   <TabsTrigger value="image">Images</TabsTrigger>
                 </TabsList>
-                <TabsContent value={assetFilters.kind} className="focus-visible:outline-ring">
+                <TabsContent value={library.filters.kind} className="focus-visible:outline-ring">
                 <div className="grid min-w-0 gap-2 border-b px-3 py-3">
                   <div className="flex min-w-0 items-center gap-2">
                     <Button variant="outline" size="sm" className="min-w-0 flex-1 justify-center" disabled={busy || connection !== 'connected'}
-                      onClick={() => (assetFilters.kind === 'mesh' ? fileInputRef : inventoryInputRef).current?.click()}>
-                      {assetFilters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open GLB</> : <><PlusIcon aria-hidden="true" /> Import images</>}
+                      onClick={() => (library.filters.kind === 'mesh' ? fileInputRef : inventoryInputRef).current?.click()}>
+                      {library.filters.kind === 'mesh' ? <><CubeIcon aria-hidden="true" /> Open GLB</> : <><PlusIcon aria-hidden="true" /> Import images</>}
                     </Button>
-                    <LibraryManager api={api} selected={selectedAsset?.kind === assetFilters.kind ? selectedAsset : null}
+                    <LibraryManager api={api} selected={selectedAsset?.kind === library.filters.kind ? selectedAsset : null}
                       disabled={busy || isRunning || connection !== 'connected'} onChange={updateLibrary} />
                     <Button variant="ghost" size="icon-sm" aria-label="Refresh assets" title="Refresh assets"
-                      onClick={() => void refreshAssets()} disabled={connection !== 'connected'}><ArrowsClockwiseIcon aria-hidden="true" /></Button>
+                      onClick={() => void library.refresh()} disabled={connection !== 'connected'}><ArrowsClockwiseIcon aria-hidden="true" /></Button>
                   </div>
-                {showLibraryFilters && <InventorySearch filters={assetFilters} active={hasActiveAssetFilters}
-                  disabled={connection !== 'connected'} query={assetSearchInput} onApply={applyAssetBrowserFilters}
-                  onSearchInput={value => {
-                    assetBrowserInteractionRevision.current += 1;
-                    assetSearchInputRef.current = value;
-                    setAssetSearchInput(value);
-                  }} />}
+                {showLibraryFilters && <InventorySearch filters={library.filters} active={hasActiveAssetFilters}
+                  disabled={connection !== 'connected'} query={library.searchInput} onApply={library.applyFilters}
+                  onSearchInput={library.changeSearch} />}
                 <Disclosure className="min-w-0 text-muted-foreground" title="Find by ID">
                   <form className="mt-2 grid gap-2" onSubmit={event => { event.preventDefault(); void openStoredAsset(storedItemId.trim()); }}>
                     <Field>
@@ -1783,25 +1184,25 @@ export function App() {
                 </Disclosure>
                 </div>
                 <div className="grid min-w-0 gap-3 px-3 py-3">
-                {assetFilters.kind === 'mesh' && <PendingGenerationCards jobs={visiblePendingGenerationJobs} sources={referenceNames}
+                {library.filters.kind === 'mesh' && <PendingGenerationCards jobs={visiblePendingGenerationJobs} sources={referenceNames}
                   selectedId={selectedPendingJob?.id ?? null} onSelect={pending => selectPendingModel(pending)} />}
                 {matchingAssets.length > 0 && <p className="text-xs text-muted-foreground" aria-live="polite">
-                  {assetPageLoading ? 'Loading assets…' : `${matchingAssets.length} loaded ${hasActiveAssetFilters ? 'result' : 'asset'}${matchingAssets.length === 1 ? '' : 's'}`}
+                  {library.loading ? 'Loading assets…' : `${matchingAssets.length} loaded ${hasActiveAssetFilters ? 'result' : 'asset'}${matchingAssets.length === 1 ? '' : 's'}`}
                 </p>}
                 {matchingAssets.length === 0
-                  ? (assetFilters.kind !== 'mesh' || !visiblePendingGenerationJobs.length) && <Empty role="status"><EmptyHeader><EmptyDescription>
-                      {assetPageLoading ? 'Loading assets…' : hasActiveAssetFilters
-                        ? 'No matching assets' : assetFilters.kind === 'mesh' ? 'Opened GLBs and 3D results appear here' : 'Imported images appear here'}
+                  ? (library.filters.kind !== 'mesh' || !visiblePendingGenerationJobs.length) && <Empty role="status"><EmptyHeader><EmptyDescription>
+                      {library.loading ? 'Loading assets…' : hasActiveAssetFilters
+                        ? 'No matching assets' : library.filters.kind === 'mesh' ? 'Opened GLBs and 3D results appear here' : 'Imported images appear here'}
                     </EmptyDescription></EmptyHeader></Empty>
                   : <div className={ASSET_GALLERY_GRID}>{matchingAssets.map(renderAssetCard)}</div>}
                 {pinnedAssets.length > 0 && <section className="grid grid-cols-1 gap-2 border-t pt-3" aria-label="Current selection and comparison">
                   <h3 className="text-xs text-muted-foreground">Current selection</h3>
                   <div className={ASSET_GALLERY_GRID}>{pinnedAssets.map(renderAssetCard)}</div>
                 </section>}
-                {assetNextCursor && (
+                {library.nextCursor && (
                   <div className="flex justify-center">
-                    <Button type="button" variant="outline" size="sm" onClick={() => void refreshAssets(true)} disabled={assetPageLoading || connection !== 'connected'}>
-                      {assetPageLoading ? 'Loading…' : 'Load more assets'}
+                    <Button type="button" variant="outline" size="sm" onClick={() => void library.refresh(true)} disabled={library.loading || connection !== 'connected'}>
+                      {library.loading ? 'Loading…' : 'Load more assets'}
                     </Button>
                   </div>
                 )}
@@ -1825,7 +1226,7 @@ export function App() {
                   <h2 className="font-heading text-xl font-medium @min-[42rem]:text-3xl">Start with a model or an image</h2>
                   <div className="flex flex-wrap gap-2">
                     <Button onClick={() => {
-                      if (assetFilters.kind !== 'mesh') applyAssetBrowserFilters(EMPTY_ASSET_BROWSER_FILTERS);
+                      if (library.filters.kind !== 'mesh') library.applyFilters(EMPTY_ASSET_BROWSER_FILTERS);
                       sidebar.showPanel('inventory');
                     }}><CubeIcon data-icon="inline-start" aria-hidden="true" /> Browse inventory</Button>
                     <Button variant="outline" onClick={() => setInspector('generation')}><ImageSquareIcon data-icon="inline-start" aria-hidden="true" /> Create from image</Button>
@@ -1853,8 +1254,7 @@ export function App() {
                   )}
                 </div>
                 {selectedAsset.kind === 'image' && <Button variant="secondary" size="sm" disabled={busy || isRunning} onClick={() => {
-                  setGenerationSource(selectedAsset);
-                  setPreferredViewMode('single');
+                  form.useAsReference(selectedAsset);
                   setInspector('generation');
                 }}><ImageSquareIcon data-icon="inline-start" aria-hidden="true" /> Use as reference</Button>}
                 </div>
@@ -1875,7 +1275,7 @@ export function App() {
                   <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-t bg-card px-3 py-2 text-xs tabular-nums">
                     <div className="flex items-center gap-2 text-muted-foreground"><Badge variant="outline">{isFbx ? 'FBX' : selectedAsset.kind === 'mesh' ? 'GLB' : selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPG'}</Badge><div><span>{formatSize(selectedAsset.byte_size)}{!isFbx && ` · ${selectedAsset.kind === 'mesh' ? `${Number(selectedAsset.metadata.mesh_count ?? 0)} mesh${Number(selectedAsset.metadata.mesh_count ?? 0) === 1 ? '' : 'es'}` : 'Reference image'}`}</span></div></div>
                     <Separator orientation="vertical" className="ml-auto hidden h-4 sm:block" />
-                    {hasSelectedMesh && <><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Triangles</span><strong>{triangleCount.toLocaleString()}</strong></div><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Materials</span><strong>{Number(selectedAsset.metadata.material_count ?? 0)}</strong></div></>}
+                    {mesh.isMesh && <><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Triangles</span><strong>{Number(selectedAsset.metadata.triangles ?? 0).toLocaleString()}</strong></div><div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Materials</span><strong>{Number(selectedAsset.metadata.material_count ?? 0)}</strong></div></>}
                     {selectedAsset.kind === 'image' && <div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium"><span>Input</span><strong>{selectedAsset.mime_type === 'image/png' ? 'PNG' : 'JPEG'}</strong></div>}
                     <div className="grid gap-1 [&>span]:text-muted-foreground [&>strong]:font-medium">
                       <span>{selectedAsset.model_version ? `Version ${selectedAsset.model_version}` : 'Version'}</span><strong>{selectedAsset.model
@@ -1884,48 +1284,7 @@ export function App() {
                     </div>
                   </div>
                 )}
-              {reportCard && (
-                <Disclosure className="min-w-0 shrink-0 border-t bg-card p-3 text-xs" label={`${reportCard.title} result`} title="Operation report">
-                  <ScrollArea type="auto" viewportProps={{ tabIndex: 0, role: 'region', 'aria-label': 'Report details', className: 'max-h-48 overscroll-contain pr-2 [&>div]:block!' }}>
-                  <div className="mt-3 font-medium"><strong>{reportCard.title} complete</strong></div>
-                  {!reportCard.reportAvailable && <p className="mt-2 text-muted-foreground">The operation completed, but its report payload is missing or unreadable.</p>}
-                  <ItemGroup className="mt-3 grid grid-cols-2 sm:grid-cols-3" aria-label="Operation metrics">
-                    {reportCard.metrics.map((metric) => (
-                      <Item key={metric.label} role="listitem" variant="outline" size="xs" className="min-w-0">
-                        <ItemContent className="min-w-0 wrap-anywhere">
-                          <ItemDescription className="line-clamp-none">{metric.label}</ItemDescription>
-                          <ItemTitle className="line-clamp-none max-w-full">{metric.value}</ItemTitle>
-                        </ItemContent>
-                      </Item>
-                    ))}
-                  </ItemGroup>
-                  {reportCard.lists.map((list) => (
-                    <div className="mt-3 grid gap-1 border-t pt-2 text-muted-foreground [&>ul]:ml-4 [&>ul]:list-disc" key={list.label}>
-                      <strong>{list.label}</strong>
-                      {list.state === 'unavailable' && <p>Not reported.</p>}
-                      {list.state === 'empty' && <p>None reported.</p>}
-                      {list.state === 'partial' && <p>Some entries were invalid or omitted.</p>}
-                      {list.values.length > 0 && <ul>{list.values.map((value, index) => <li key={`${index}-${value}`}>{value}</li>)}</ul>}
-                      {list.omittedCount > 0 && <p>{list.omittedCount.toLocaleString()} additional entries are not shown.</p>}
-                    </div>
-                  ))}
-                  <section className="mt-3 grid gap-1 border-t pt-2 text-muted-foreground [&>ul]:ml-4 [&>ul]:list-disc" aria-label="Warnings">
-                    <strong>Warnings</strong>
-                    {reportCard.warningsState === 'unavailable' && <p>{reportCard.warningsMessage}</p>}
-                    {reportCard.warningsState === 'empty' && <p>No warnings reported.</p>}
-                    {reportCard.warningFormatIssue && <p>Some warning data was missing or invalid; all readable warning text is listed below.</p>}
-                    {reportCard.warnings.length > 0 && <ul>{reportCard.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}
-                  </section>
-                  <Disclosure className="mt-3" title="Asset and job IDs">
-                    <dl className="mt-2 grid gap-1 break-all text-muted-foreground [&>div]:grid [&>div]:grid-cols-[3rem_minmax(0,1fr)]">
-                      <div><dt>Job</dt><dd><code>{reportCard.jobId}</code></dd></div>
-                      <div><dt>Input</dt><dd><code>{reportCard.inputAssetId ?? 'Not reported'}</code></dd></div>
-                      <div><dt>Result</dt><dd><code>{reportCard.resultAssetId ?? 'Not reported'}</code></dd></div>
-                    </dl>
-                  </Disclosure>
-                  </ScrollArea>
-                </Disclosure>
-              )}
+              {reportCard && <OperationReport report={reportCard} />}
                 {selectedAsset.kind === 'mesh' && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t bg-card px-3 py-2" role="group" aria-label="File actions">
                   {selectedAsset.model && <div className="mr-auto">
                     <ModelVersionHistory key={selectedAsset.model.id} api={api} model={selectedAsset.model} viewingId={selectedAsset.id} readOnly={Boolean(selectedAsset.trashed)}
@@ -1933,7 +1292,7 @@ export function App() {
                       operationLabel={studioOperationLabel} onView={showModelVersion} />
                   </div>}
                   {quadArtifact && <Button variant="secondary" size="sm" title="Editable quad topology without textures or UVs" disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(quadArtifact)}>Quad OBJ</Button>}
-                  {hasSelectedMesh && <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />}
+                  {mesh.isMesh && <BlenderExport api={api} asset={selectedAsset} disabled={comparisonLoadingSide !== null || connection !== 'connected'} />}
                   <AssetFormatExport key={selectedAsset.id} original={isFbx ? 'fbx' : 'glb'} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onExport={format => void convertAsset(format)} />
                   <Button variant={exportIsPrimary && !cloudExport ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary && !cloudExport || undefined} aria-label={`Export selected ${isFbx ? 'FBX' : 'GLB'}`} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult()}><DownloadSimpleIcon aria-hidden="true" /> Export {isFbx ? 'FBX' : 'GLB'}</Button>
                   {cloudExport && <Button variant={exportIsPrimary ? 'default' : 'secondary'} size="sm" data-review-action={exportIsPrimary || undefined} disabled={downloading || comparisonLoadingSide !== null || connection !== 'connected'} onClick={() => void downloadResult(cloudExport)}><DownloadSimpleIcon aria-hidden="true" /> Export {cloudExportLabel}{cloudExport.mime_type === 'application/zip' && ' (ZIP)'}</Button>}
@@ -1966,89 +1325,10 @@ export function App() {
           if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus();
           else focusPanelHeading();
         }} />}
-      <AlertDialog open={stopTarget !== null} onOpenChange={open => { if (!open && !stoppingJob) setStopTarget(null); }}>
-        <AlertDialogContent onEscapeKeyDown={event => { if (stoppingJob) event.preventDefault(); }}
-          onCloseAutoFocus={event => {
-            event.preventDefault();
-            const trigger = stopTrigger.current;
-            if (trigger?.isConnected && !trigger.disabled && trigger.getClientRects().length) trigger.focus();
-            else focusPanelHeading();
-          }}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{stopTarget?.state === 'queued' ? 'Remove this queued job?' : 'Stop this job?'}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {stopTarget?.state === 'queued' ? 'Removes the job before it starts.'
-                : stopTarget?.operation.startsWith('runtime.') ? 'Downloaded files are kept for a retry.'
-                  : stopTarget?.parameters?.provider ? 'Stops waiting in MeshHarbor. The provider may still finish and charge for the task.'
-                    : isGenerationOperation(stopTarget?.operation ?? '') ? 'Stops the worker without saving a result.'
-                    : 'Stops at the next safe checkpoint without saving a result.'}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={stoppingJob}>Keep job</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={stoppingJob} onClick={event => {
-              event.preventDefault();
-              void stopJob();
-            }}>{stoppingJob ? 'Requesting stop…' : stopTarget?.state === 'queued' ? 'Remove from queue' : 'Stop job'}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={retryTarget !== null} onOpenChange={open => { if (!open && !busy) setRetryTarget(null); }}>
-        <AlertDialogContent onCloseAutoFocus={event => {
-          event.preventDefault();
-          const trigger = retryTrigger.current;
-          if (trigger?.isConnected && !trigger.disabled) trigger.focus();
-          else focusPanelHeading();
-        }}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{retryTarget?.parameters?.provider ? 'Retry this download?' : 'Retry this job?'}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {retryTarget?.parameters?.provider
-                ? 'Check the existing provider task and download missing files only. This does not submit a new generation or conversion.'
-                : 'With the same input and settings, this starts a new attempt and keeps the previous record.'}
-              {retryTarget?.operation.startsWith('runtime.') && ' The attempt may download large files and reuses available cached data.'}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction disabled={busy || isRunning || connection !== 'connected'} onClick={event => {
-              event.preventDefault();
-              void retryJob();
-            }}>{busy ? 'Starting…' : retryTarget?.parameters?.provider ? 'Retry download' : 'Retry job'}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <StopJobDialog target={stopTarget} stopping={stoppingJob} trigger={stopTrigger} focusFallback={focusPanelHeading}
+        onClose={() => setStopTarget(null)} onConfirm={() => void stopJob()} />
+      <RetryJobDialog target={retryTarget} busy={busy} disabled={isRunning || connection !== 'connected'} trigger={retryTrigger}
+        focusFallback={focusPanelHeading} onClose={() => setRetryTarget(null)} onConfirm={() => void retryJob()} />
     </EngineConnections>
   );
-}
-
-function savedReference(id: string | null): ReferenceImage | null {
-  return id === null ? null : { id, saved: true };
-}
-
-function mapViews<View, Next>(
-  drafts: Partial<Record<PosedViewMode, View[]>>, change: (view: View) => Next,
-): Partial<Record<PosedViewMode, Next[]>> {
-  return Object.fromEntries(Object.entries(drafts).map(([mode, views]) => [mode, views.map(change)]));
-}
-
-function studioOperationLabel(operation: string): string {
-  switch (operation) {
-    case 'mesh.simplify': return 'Optimize mesh';
-    case 'mesh.separate_parts': return 'Connected parts (retired)';
-    case 'model.generate':
-    case 'image.generate': return 'Generate model';
-    case 'uv.unwrap': return 'Unwrap UVs';
-    case 'runtime.environment.setup': return 'Set up environment';
-    case 'runtime.pixal3d.setup': return 'Set up MLX';
-    case 'runtime.pixal3d.install_models': return 'Download MLX models';
-    case 'runtime.pixal3d.cuda_setup': return 'Set up CUDA';
-    case 'runtime.pixal3d.cuda_install_models': return 'Download CUDA models';
-    case 'runtime.pixal3d.cuda_install_multiview': return 'Install multiview weights';
-    case 'runtime.pixal3d.convert_naf': return 'Convert NAF checkpoint';
-    case 'runtime.models.install': return 'Install model';
-    case 'runtime.geosam2.install_backend': return 'Install GeoSAM2 backend';
-    case 'runtime.geosam2.download_weights': return 'Download GeoSAM2 weights';
-    default: return meshOperationOptions.find(tool => tool.id === operation)?.title ?? operation;
-  }
 }

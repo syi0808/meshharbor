@@ -97,3 +97,17 @@ test('rejects originless writes, cross-origin preflight and POST, and untrusted 
     assert.equal(responseHeaders.get('x-frame-options'), 'DENY');
   }
 });
+
+test('leaves the API token and submission key on proxied requests', () => {
+  const headers = {
+    host: '127.0.0.1:5173',
+    origin: DASHBOARD_ORIGIN,
+    'x-meshharbor-dashboard': DASHBOARD_MARKER,
+    authorization: 'Bearer local-token',
+    'idempotency-key': 'one-submission',
+  };
+  const { nextCalled } = invoke({ method: 'POST', url: '/api/v1/generation', headers });
+  assert.equal(nextCalled, true);
+  assert.equal(headers.authorization, 'Bearer local-token');
+  assert.equal(headers['idempotency-key'], 'one-submission');
+});
