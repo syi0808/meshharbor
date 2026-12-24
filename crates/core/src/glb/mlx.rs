@@ -1,7 +1,13 @@
 //! The pinned MLX normal correction appends replacement streams to a copy
 //! of the original BIN. Repack only that known static layout, never imports.
-use super::*;
+use super::{
+    GlbFile,
+    access::*,
+    array,
+    indices::{self, append_index_accessor, read_primitive_indices},
+};
 use crate::CoreResult;
+use serde_json::{Value, json};
 
 /// Unknown layouts, extensions and shared views pass through unmodified.
 /// Generation still validates the final bytes before committing them.
@@ -62,11 +68,11 @@ fn repack(glb: &mut GlbFile) -> CoreResult<bool> {
     let views = array(doc, "bufferViews");
     let mut end = 0;
     for (i, view) in views.iter().enumerate() {
-        let (start, len) = buffer_view_range(doc, i, binary.len())?;
-        if start < end || view.get("byteStride").is_some() {
+        let range = buffer_view_range(doc, i, binary.len())?;
+        if range.start < end || view.get("byteStride").is_some() {
             return Ok(false);
         }
-        end = start + len;
+        end = range.end;
     }
     if doc["buffers"][0]["byteLength"] != end
         || doc["images"][0]["bufferView"] != 2
@@ -84,10 +90,10 @@ fn repack(glb: &mut GlbFile) -> CoreResult<bool> {
     let mut kept = Vec::new();
     for index in [2, 3, 6, 7, 8] {
         let mut view = views[index].clone();
-        let (start, len) = buffer_view_range(doc, index, binary.len())?;
-        pad_vec(&mut packed, 0);
+        let range = buffer_view_range(doc, index, binary.len())?;
+        packed.resize(packed.len().next_multiple_of(4), 0);
         view["byteOffset"] = json!(packed.len());
-        packed.extend_from_slice(&binary[start..start + len]);
+        packed.extend_from_slice(&binary[range]);
         kept.push(view);
     }
     doc["bufferViews"] = Value::Array(kept);
@@ -109,6 +115,7 @@ fn repack(glb: &mut GlbFile) -> CoreResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glb::{generated::validate_generated_glb, images::test_png_with_dimensions};
 
     fn fixture() -> GlbFile {
         let mut doc = json!({
@@ -126,7 +133,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            pad_vec(&mut binary, 0);
+            binary.resize(binary.len().next_multiple_of(4), 0);
             let payload = match *kind {
                 "SCALAR" => [0, 1, 2].map(u32::to_le_bytes).concat(),
                 "PNG" => test_png_with_dimensions(1, 1),

@@ -1,5 +1,11 @@
 //! Read and rewrite triangle indices without disturbing shared buffer data.
-use super::*;
+use super::{GlbFile, access::read_accessor, array};
+use crate::CoreError;
+use meshharbor_atlas_baker::glb::{
+    UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT, append_indices, index_size,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub(super) fn read_primitive_indices(
     document: &Value,
@@ -19,104 +25,19 @@ pub(super) fn read_primitive_indices(
         .ok_or_else(|| {
             CoreError::InvalidInput("Primitive references a missing index accessor.".into())
         })?;
-    if accessor.get("type").and_then(Value::as_str) != Some("SCALAR")
-        || accessor.get("sparse").is_some()
-    {
-        return Err(CoreError::OperationUnavailable(
-            "Index accessor must be a non-sparse SCALAR.".into(),
-        ));
-    }
-    let view_index = accessor
-        .get("bufferView")
-        .and_then(Value::as_u64)
+    let indices = read_accessor(document, binary, accessor, "SCALAR", "Index")?
+        .indices()
         .ok_or_else(|| {
-            CoreError::OperationUnavailable("Index accessor has no bufferView.".into())
-        })? as usize;
-    let view = array(document, "bufferViews")
-        .get(view_index)
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index accessor references a missing bufferView.".into())
-        })?;
-    if view.get("buffer").and_then(Value::as_u64).unwrap_or(0) != 0 {
-        return Err(CoreError::OperationUnavailable(
-            "Index accessor references a non-GLB buffer.".into(),
-        ));
-    }
-    let component_type = accessor
-        .get("componentType")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index accessor componentType is missing.".into())
-        })?;
-    let element_size = match component_type {
-        5121 => 1usize,
-        5123 => 2,
-        5125 => 4,
-        _ => {
-            return Err(CoreError::OperationUnavailable(
+            CoreError::OperationUnavailable(
                 "Index components must be unsigned byte, unsigned short, or unsigned int.".into(),
-            ));
-        }
-    };
-    let count = accessor
-        .get("count")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CoreError::InvalidInput("Index accessor count is missing.".into()))?
-        as usize;
-    if count == 0 || !count.is_multiple_of(3) {
+            )
+        })?;
+    if indices.is_empty() || !indices.len().is_multiple_of(3) {
         return Err(CoreError::InvalidInput(
             "Triangle index count must be nonzero and divisible by three.".into(),
         ));
     }
-    let view_offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let view_length = view
-        .get("byteLength")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CoreError::InvalidInput("Index bufferView byteLength is missing.".into()))?
-        as usize;
-    let view_end = view_offset
-        .checked_add(view_length)
-        .filter(|end| *end <= binary.len())
-        .ok_or_else(|| {
-            CoreError::InvalidInput("Index bufferView exceeds the GLB binary chunk.".into())
-        })?;
-    let accessor_offset = accessor
-        .get("byteOffset")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let stride = view
-        .get("byteStride")
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .unwrap_or(element_size);
-    if stride < element_size || !stride.is_multiple_of(element_size) {
-        return Err(CoreError::InvalidInput(
-            "Index byteStride is invalid.".into(),
-        ));
-    }
-    let start = view_offset
-        .checked_add(accessor_offset)
-        .ok_or_else(|| CoreError::InvalidInput("Index offset overflowed.".into()))?;
-    // Bound allocation by the validated view, not an untrusted count.
-    let required = (count - 1)
-        .checked_mul(stride)
-        .and_then(|offset| offset.checked_add(element_size));
-    if required.is_none_or(|length| length > view_end.saturating_sub(start)) {
-        return Err(CoreError::InvalidInput(
-            "Index accessor exceeds the GLB binary chunk.".into(),
-        ));
-    }
-    let mut result = Vec::with_capacity(count);
-    for slice in binary[start..view_end].chunks(stride).take(count) {
-        let slice = &slice[..element_size];
-        result.push(match component_type {
-            5121 => slice[0] as u32,
-            5123 => u16::from_le_bytes([slice[0], slice[1]]) as u32,
-            5125 => u32::from_le_bytes(slice.try_into().expect("4-byte index")),
-            _ => unreachable!(),
-        });
-    }
-    Ok(result)
+    Ok(indices)
 }
 
 struct IndexEncoding {
@@ -133,11 +54,11 @@ impl IndexEncoding {
         let maximum = indices.iter().max().copied().unwrap_or(0);
         // glTF reserves the largest value of each index type for primitive restart.
         let (component_type, element_size) = if maximum < u8::MAX as u32 {
-            (5121u32, 1usize)
+            (UNSIGNED_BYTE, 1)
         } else if maximum < u16::MAX as u32 {
-            (5123u32, 2usize)
+            (UNSIGNED_SHORT, 2)
         } else if maximum < u32::MAX {
-            (5125u32, 4usize)
+            (UNSIGNED_INT, 4)
         } else {
             return Err(CoreError::InvalidInput(
                 "Index exceeds the glTF vertex range.".into(),
@@ -168,30 +89,12 @@ pub(super) fn append_index_accessor(
     binary: &mut Vec<u8>,
     indices: &[u32],
 ) -> Result<usize, CoreError> {
-    while !binary.len().is_multiple_of(4) {
-        binary.push(0);
-    }
-    let byte_offset = binary.len();
     let encoding = IndexEncoding::new(indices)?;
-    let byte_length = encoding.byte_length;
-    let end = byte_offset
-        .checked_add(byte_length)
-        .ok_or_else(|| CoreError::InvalidInput("Index buffer length overflowed.".into()))?;
-    binary.resize(end, 0);
-    encoding.write(&mut binary[byte_offset..], indices);
-    let views = document
-        .get_mut("bufferViews")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::InvalidInput("GLB bufferViews are missing.".into()))?;
-    let view_index = views.len();
-    views.push(json!({ "buffer": 0, "byteOffset": byte_offset, "byteLength": byte_length, "target": 34963 }));
-    let accessors = document
-        .get_mut("accessors")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| CoreError::InvalidInput("GLB accessors are missing.".into()))?;
-    let accessor_index = accessors.len();
-    accessors.push(json!({ "bufferView": view_index, "byteOffset": 0, "componentType": encoding.component_type, "count": indices.len(), "type": "SCALAR", "min": [encoding.minimum], "max": [encoding.maximum] }));
-    Ok(accessor_index)
+    let index = append_indices(document, binary, indices, encoding.component_type)?;
+    let accessor = &mut document["accessors"][index];
+    accessor["min"] = json!([encoding.minimum]);
+    accessor["max"] = json!([encoding.maximum]);
+    Ok(index)
 }
 
 // Static edits reject animations, skins and morph targets. Do not infer
@@ -263,12 +166,7 @@ fn exclusive_indices(document: &Value) -> HashSet<usize> {
         .filter_map(|(id, accessor)| {
             let view_id = accessor["bufferView"].as_u64()? as usize;
             let view = views.get(view_id)?;
-            let size = match accessor["componentType"].as_u64()? {
-                5121 => 1,
-                5123 => 2,
-                5125 => 4,
-                _ => return None,
-            };
+            let size = index_size(accessor["componentType"].as_u64()?)? as u64;
             (accessor_uses[id] == 1
                 && view_uses[view_id] == 1
                 && accessor["byteOffset"].as_u64().unwrap_or(0) == 0
@@ -280,79 +178,77 @@ fn exclusive_indices(document: &Value) -> HashSet<usize> {
         .collect()
 }
 
-impl GlbFile {
-    /// Only called after reading and validating every updated primitive.
-    pub(super) fn rewrite_indices(
-        &mut self,
-        updates: Vec<(usize, usize, Vec<u32>)>,
-    ) -> Result<(), CoreError> {
-        let document = &mut self.document;
-        let binary = self.binary.as_mut().expect("validated embedded buffer");
-        let exclusive = if self.other_chunks.is_empty() {
-            exclusive_indices(document)
-        } else {
-            HashSet::new()
-        };
-        let mut holes = Vec::new();
-        for (mesh, primitive, indices) in updates {
-            let id = document["meshes"][mesh]["primitives"][primitive]["indices"]
-                .as_u64()
-                .expect("validated index accessor") as usize;
-            if exclusive.contains(&id) {
-                let encoding = IndexEncoding::new(&indices)?;
-                let view_id = document["accessors"][id]["bufferView"].as_u64().unwrap() as usize;
-                let view = &mut document["bufferViews"][view_id];
-                let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
-                let old_len = view["byteLength"].as_u64().unwrap() as usize;
-                if encoding.byte_length <= old_len {
-                    let end = start + encoding.byte_length;
-                    encoding.write(&mut binary[start..end], &indices);
-                    view["byteLength"] = json!(encoding.byte_length);
-                    let accessor = &mut document["accessors"][id];
-                    accessor["componentType"] = json!(encoding.component_type);
-                    accessor["count"] = json!(indices.len());
-                    if accessor.get("min").is_some() {
-                        accessor["min"] = json!([encoding.minimum]);
-                    }
-                    if accessor.get("max").is_some() {
-                        accessor["max"] = json!([encoding.maximum]);
-                    }
-                    // Shifting by whole words preserves alignment even if the
-                    // next bytes belong to an image or interleaved attributes.
-                    let spare = old_len - encoding.byte_length;
-                    binary[end..end + spare % 4].fill(0);
-                    if spare >= 4 {
-                        holes.push((end + spare % 4, start + old_len));
-                    }
-                    continue;
+/// Only called after reading and validating every updated primitive.
+pub(super) fn rewrite_indices(
+    glb: &mut GlbFile,
+    updates: Vec<(usize, usize, Vec<u32>)>,
+) -> Result<(), CoreError> {
+    let document = &mut glb.document;
+    let binary = glb.binary.as_mut().expect("validated embedded buffer");
+    let exclusive = if glb.other_chunks.is_empty() {
+        exclusive_indices(document)
+    } else {
+        HashSet::new()
+    };
+    let mut holes = Vec::new();
+    for (mesh, primitive, indices) in updates {
+        let id = document["meshes"][mesh]["primitives"][primitive]["indices"]
+            .as_u64()
+            .expect("validated index accessor") as usize;
+        if exclusive.contains(&id) {
+            let encoding = IndexEncoding::new(&indices)?;
+            let view_id = document["accessors"][id]["bufferView"].as_u64().unwrap() as usize;
+            let view = &mut document["bufferViews"][view_id];
+            let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let old_len = view["byteLength"].as_u64().unwrap() as usize;
+            if encoding.byte_length <= old_len {
+                let end = start + encoding.byte_length;
+                encoding.write(&mut binary[start..end], &indices);
+                view["byteLength"] = json!(encoding.byte_length);
+                let accessor = &mut document["accessors"][id];
+                accessor["componentType"] = json!(encoding.component_type);
+                accessor["count"] = json!(indices.len());
+                if accessor.get("min").is_some() {
+                    accessor["min"] = json!([encoding.minimum]);
                 }
-            }
-            let replacement = append_index_accessor(document, binary, &indices)?;
-            document["meshes"][mesh]["primitives"][primitive]["indices"] = json!(replacement);
-        }
-
-        if !holes.is_empty() {
-            holes.sort_unstable();
-            let mut source = 0;
-            let mut removed = 0;
-            let mut shifts = vec![(0, 0)];
-            for (start, end) in holes {
-                binary.copy_within(source..start, source - removed);
-                removed += end - start;
-                shifts.push((end, removed));
-                source = end;
-            }
-            binary.copy_within(source.., source - removed);
-            binary.truncate(binary.len() - removed);
-            for view in document["bufferViews"].as_array_mut().unwrap() {
-                let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
-                let shift = shifts[shifts.partition_point(|&(end, _)| end <= offset) - 1].1;
-                if shift != 0 {
-                    view["byteOffset"] = json!(offset - shift);
+                if accessor.get("max").is_some() {
+                    accessor["max"] = json!([encoding.maximum]);
                 }
+                // Shifting by whole words preserves alignment even if the
+                // next bytes belong to an image or interleaved attributes.
+                let spare = old_len - encoding.byte_length;
+                binary[end..end + spare % 4].fill(0);
+                if spare >= 4 {
+                    holes.push((end + spare % 4, start + old_len));
+                }
+                continue;
             }
         }
-        document["buffers"][0]["byteLength"] = json!(binary.len());
-        Ok(())
+        let replacement = append_index_accessor(document, binary, &indices)?;
+        document["meshes"][mesh]["primitives"][primitive]["indices"] = json!(replacement);
     }
+
+    if !holes.is_empty() {
+        holes.sort_unstable();
+        let mut source = 0;
+        let mut removed = 0;
+        let mut shifts = vec![(0, 0)];
+        for (start, end) in holes {
+            binary.copy_within(source..start, source - removed);
+            removed += end - start;
+            shifts.push((end, removed));
+            source = end;
+        }
+        binary.copy_within(source.., source - removed);
+        binary.truncate(binary.len() - removed);
+        for view in document["bufferViews"].as_array_mut().unwrap() {
+            let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let shift = shifts[shifts.partition_point(|&(end, _)| end <= offset) - 1].1;
+            if shift != 0 {
+                view["byteOffset"] = json!(offset - shift);
+            }
+        }
+    }
+    document["buffers"][0]["byteLength"] = json!(binary.len());
+    Ok(())
 }

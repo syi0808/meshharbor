@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-use super::{GlbFile, MAX_ASSET_BYTES, array, validate_asset_size};
+use super::{GlbFile, MAX_ASSET_BYTES, access::has_external_resources, array, validate_asset_size};
 use crate::CoreError;
 
 const COMPRESSION: [&str; 2] = ["KHR_meshopt_compression", "EXT_meshopt_compression"];
@@ -9,7 +9,7 @@ const COMPRESSION: [&str; 2] = ["KHR_meshopt_compression", "EXT_meshopt_compress
 pub fn prepare_blender_glb(bytes: Vec<u8>) -> Result<Vec<u8>, CoreError> {
     validate_asset_size(bytes.len())?;
     let mut glb = GlbFile::parse(&bytes)?;
-    if glb.has_external_resources() {
+    if has_external_resources(&glb.document) {
         return Err(CoreError::OperationUnavailable(
             "Blender transfers require embedded buffers and textures; external GLB references are not supported.".into(),
         ));

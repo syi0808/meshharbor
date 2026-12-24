@@ -6,13 +6,16 @@
 //! rebakes its embedded base-color and metallic/roughness maps from the same
 //! mesh's existing `TEXCOORD_0`.
 
+pub mod glb;
+
+use glb::{
+    ARRAY_BUFFER, Accessor, AccessorError, GlbError, GlbFile, MissingArray, UNSIGNED_INT,
+    UNSIGNED_SHORT, append_indices, append_positions, append_vectors, append_view, bounds,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeSet, error::Error, fmt};
 
-const GLB_MAGIC: &[u8; 4] = b"glTF";
-const JSON_CHUNK: u32 = 0x4e4f_534a;
-const BIN_CHUNK: u32 = 0x004e_4942;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_VERTICES: usize = 5_000_000;
 const MAX_INDICES: usize = 15_000_000;
@@ -142,42 +145,16 @@ pub fn bake_glb(
     let snapshot = validate_supported(&glb.document)?;
     let (mr_texture, mr_image) = snapshot.required_mr()?;
 
-    let position_data = read_accessor(&glb.document, &glb.binary, snapshot.position_accessor)?;
-    require_accessor(
-        &position_data,
-        "POSITION",
-        5126,
-        "VEC3",
-        snapshot.source_vertices,
-    )?;
-    let positions = decode_vec3(&position_data.bytes)?;
-
-    let uv_data = read_accessor(&glb.document, &glb.binary, snapshot.uv_accessor)?;
-    require_accessor(
-        &uv_data,
-        "TEXCOORD_0",
-        5126,
-        "VEC2",
-        snapshot.source_vertices,
-    )?;
-    let source_uv = decode_vec2(&uv_data.bytes)?;
-
-    let normals = if let Some(normal_accessor) = snapshot.normal_accessor {
-        let normal_data = read_accessor(&glb.document, &glb.binary, normal_accessor)?;
-        require_accessor(
-            &normal_data,
-            "NORMAL",
-            5126,
-            "VEC3",
-            snapshot.source_vertices,
-        )?;
-        Some(decode_vec3(&normal_data.bytes)?)
-    } else {
-        None
-    };
+    let vertices = snapshot.source_vertices;
+    let positions = glb.floats::<3>(snapshot.position_accessor, "POSITION", vertices)?;
+    let source_uv = glb.floats::<2>(snapshot.uv_accessor, "TEXCOORD_0", vertices)?;
+    let normals = snapshot
+        .normal_accessor
+        .map(|accessor| glb.floats::<3>(accessor, "NORMAL", vertices))
+        .transpose()?;
 
     let mut indices = if let Some(index_accessor) = snapshot.index_accessor {
-        read_indices(&glb.document, &glb.binary, index_accessor)?
+        glb.indices(index_accessor)?
     } else {
         (0..u32::try_from(snapshot.source_vertices).map_err(|_| invalid("too many vertices"))?)
             .collect()
@@ -197,16 +174,16 @@ pub fn bake_glb(
     let source_triangles = indices.len() / 3;
     let chart_positions = prepare_chart_mesh(&positions, &mut indices)?;
     let zero_area_triangles_removed = source_triangles - indices.len() / 3;
-    let base_png = read_png_image(&glb.document, &glb.binary, snapshot.base_image)?;
-    let mr_png = read_png_image(&glb.document, &glb.binary, mr_image)?;
+    let base_png = glb.png(snapshot.base_image)?;
+    let mr_png = glb.png(mr_image)?;
     let native = meshharbor_xatlas_sys::unwrap_and_bake(
         meshharbor_xatlas_sys::AtlasInput {
             positions: &chart_positions,
             normals: normals.as_deref(),
             original_uv: &source_uv,
             indices: &indices,
-            base_png: &base_png,
-            mr_png: &mr_png,
+            base_png,
+            mr_png,
         },
         meshharbor_xatlas_sys::AtlasSettings {
             resolution: options.resolution,
@@ -252,104 +229,70 @@ pub fn bake_glb(
 
     // Rewrite every vertex stream, not just POSITION/NORMAL/UV, so custom,
     // color, joint, weight, and secondary UV data remain aligned after seams split.
+    let source_accessors = array(&glb.document, "accessors")?.len();
     let mut replaced_attributes = Map::new();
     for (semantic, accessor_value) in &attributes {
         let accessor_index = as_index(accessor_value, "attribute accessor")?;
-        let (new_view, new_accessor) = if semantic == "TEXCOORD_0" {
-            let mut raw = Vec::with_capacity(native.uv.len() * 8);
-            for pair in &native.uv {
-                raw.extend_from_slice(&pair[0].to_le_bytes());
-                raw.extend_from_slice(&pair[1].to_le_bytes());
-            }
-            let view = append_view(&mut glb.document, &mut glb.binary, &raw, Some(34962))?;
-            let accessor =
-                append_new_accessor(&mut glb.document, view, native.uv.len(), 5126, "VEC2", None)?;
-            (view, accessor)
+        // Streams appended below must not satisfy a dangling source reference.
+        if accessor_index >= source_accessors {
+            return Err(invalid("accessor index is out of range"));
+        }
+        let new_accessor = if semantic == "TEXCOORD_0" {
+            append_vectors(&mut glb.document, &mut glb.binary, &native.uv)?
         } else {
-            let data = read_accessor(&glb.document, &glb.binary, accessor_index)?;
-            if data.count != snapshot.source_vertices {
+            let elements = glb.accessor(accessor_index)?.elements;
+            if elements.count() != snapshot.source_vertices {
                 return Err(AtlasBakeError::Unsupported(format!(
                     "attribute {semantic} has {} entries but POSITION has {}",
-                    data.count, snapshot.source_vertices
-                )));
-            }
-            if !matches!(data.type_name.as_str(), "SCALAR" | "VEC2" | "VEC3" | "VEC4") {
-                return Err(AtlasBakeError::Unsupported(format!(
-                    "attribute {semantic} uses unsupported accessor type {}",
-                    data.type_name
+                    elements.count(),
+                    snapshot.source_vertices
                 )));
             }
             // glTF requires every vertex attribute element to start on 4 bytes.
-            let stride = data.element_size.next_multiple_of(4);
+            let stride = elements.width().next_multiple_of(4);
             let mut remapped = Vec::with_capacity(native.xref.len() * stride);
             for source in &native.xref {
-                let start = (*source as usize)
-                    .checked_mul(data.element_size)
-                    .ok_or_else(|| invalid("attribute offset overflow"))?;
-                let end = start
-                    .checked_add(data.element_size)
-                    .filter(|end| *end <= data.bytes.len())
+                let element = elements
+                    .get(*source as usize)
                     .ok_or_else(|| invalid(format!("attribute {semantic} is truncated")))?;
-                remapped.extend_from_slice(&data.bytes[start..end]);
+                remapped.extend_from_slice(element);
                 remapped.resize(remapped.len().next_multiple_of(4), 0);
             }
-            let view = append_view(&mut glb.document, &mut glb.binary, &remapped, Some(34962))?;
-            if stride != data.element_size {
+            let is_padded = stride != elements.width();
+            let view = append_view(
+                &mut glb.document,
+                &mut glb.binary,
+                &remapped,
+                Some(ARRAY_BUFFER),
+            )?;
+            if is_padded {
                 glb.document["bufferViews"][view]["byteStride"] = json!(stride);
             }
             let accessor =
                 append_accessor_like(&mut glb.document, accessor_index, view, native.xref.len())?;
             if semantic == "POSITION" {
                 let (minimum, maximum) =
-                    position_bounds(native.xref.iter().map(|index| positions[*index as usize]));
+                    bounds(native.xref.iter().map(|index| positions[*index as usize]));
                 glb.document["accessors"][accessor]["min"] = json!(minimum);
                 glb.document["accessors"][accessor]["max"] = json!(maximum);
             }
-            (view, accessor)
+            accessor
         };
-        let _ = new_view;
         replaced_attributes.insert(semantic.clone(), json!(new_accessor));
     }
     glb.document["meshes"][0]["primitives"][0]["attributes"] = Value::Object(replaced_attributes);
 
     // Index 65535 is reserved for primitive restart in a glTF u16 stream.
-    let index_component_type = if native.xref.len() <= u16::MAX as usize {
-        5123
+    let index_type = if native.xref.len() <= usize::from(u16::MAX) {
+        UNSIGNED_SHORT
     } else {
-        5125
+        UNSIGNED_INT
     };
-    let mut index_bytes =
-        Vec::with_capacity(native.indices.len() * if index_component_type == 5123 { 2 } else { 4 });
-    if index_component_type == 5123 {
-        for index in &native.indices {
-            index_bytes.extend_from_slice(
-                &u16::try_from(*index)
-                    .map_err(|_| {
-                        AtlasBakeError::Native(
-                            "xatlas index exceeded the 16-bit vertex range".into(),
-                        )
-                    })?
-                    .to_le_bytes(),
-            );
-        }
-    } else {
-        for index in &native.indices {
-            index_bytes.extend_from_slice(&index.to_le_bytes());
-        }
-    }
-    let index_view = append_view(
+    let new_indices = append_indices(
         &mut glb.document,
         &mut glb.binary,
-        &index_bytes,
-        Some(34963),
-    )?;
-    let new_indices = append_new_accessor(
-        &mut glb.document,
-        index_view,
-        native.indices.len(),
-        index_component_type,
-        "SCALAR",
-        None,
+        &native.indices,
+        index_type,
     )?;
     glb.document["meshes"][0]["primitives"][0]["indices"] = json!(new_indices);
 
@@ -518,8 +461,8 @@ fn compact_views(views: &[Value], binary: &[u8]) -> Option<(Vec<Value>, Vec<u8>)
     let views = views
         .iter()
         .map(|view| {
-            let offset = optional_usize(view.get("byteOffset"), 0, "byteOffset").ok()?;
-            let length = as_usize(view.get("byteLength"), "byteLength").ok()?;
+            let offset = view.get("byteOffset").map_or(Some(0), Value::as_u64)? as usize;
+            let length = view.get("byteLength")?.as_u64()? as usize;
             let bytes = binary.get(offset..offset.checked_add(length)?)?;
             // Keep the alignment that accessors in the view rely on.
             while output.len() % 4 != offset % 4 {
@@ -554,18 +497,6 @@ fn shift_index(value: Option<&mut Value>, removed: &BTreeSet<usize>) {
     {
         *value = json!(index - removed.range(..index as usize).count() as u64);
     }
-}
-
-fn position_bounds(positions: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], [f32; 3]) {
-    positions.fold(
-        ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
-        |(minimum, maximum), position| {
-            (
-                std::array::from_fn(|axis| minimum[axis].min(position[axis])),
-                std::array::from_fn(|axis| maximum[axis].max(position[axis])),
-            )
-        },
-    )
 }
 
 fn prepare_chart_mesh(
@@ -666,7 +597,6 @@ fn extract_projection_source(
         ));
     }
     validate_projection_material(&glb.document, snapshot.material)?;
-    let binary = glb.binary.as_slice();
     if allow_base_only {
         let pbr = &glb.document["materials"][snapshot.material]["pbrMetallicRoughness"];
         factor_scalar(pbr.get("metallicFactor"), 1.0, "metallicFactor")?;
@@ -684,7 +614,7 @@ fn extract_projection_source(
         }
         for image in std::iter::once(snapshot.base_image).chain(snapshot.mr.map(|(_, image)| image))
         {
-            let png = read_png_image(&glb.document, binary, image)?;
+            let png = glb.png(image)?;
             if png.get(8..16) != Some(&b"\0\0\0\rIHDR"[..])
                 || png.get(16..24).is_none_or(|size| {
                     size.chunks_exact(4).any(|axis| {
@@ -698,33 +628,16 @@ fn extract_projection_source(
             }
         }
         if let Some(normal) = snapshot.normal_accessor {
-            let data = read_accessor(&glb.document, binary, normal)?;
-            require_accessor(&data, "NORMAL", 5126, "VEC3", snapshot.source_vertices)?;
-            decode_vec3(&data.bytes)?;
+            glb.floats::<3>(normal, "NORMAL", snapshot.source_vertices)?;
         }
     }
-    let position_data = read_accessor(&glb.document, binary, snapshot.position_accessor)?;
-    require_accessor(
-        &position_data,
-        "POSITION",
-        5126,
-        "VEC3",
-        snapshot.source_vertices,
-    )?;
-    let positions = decode_vec3(&position_data.bytes)?;
-    let uv_data = read_accessor(&glb.document, binary, snapshot.uv_accessor)?;
-    require_accessor(
-        &uv_data,
-        "TEXCOORD_0",
-        5126,
-        "VEC2",
-        snapshot.source_vertices,
-    )?;
-    let uv = decode_vec2(&uv_data.bytes)?;
+    let vertices = snapshot.source_vertices;
+    let positions = glb.floats(snapshot.position_accessor, "POSITION", vertices)?;
+    let uv = glb.floats(snapshot.uv_accessor, "TEXCOORD_0", vertices)?;
     let index_accessor = snapshot.index_accessor.ok_or_else(|| {
         unsupported("texture projection requires an indexed triangle source mesh")
     })?;
-    let indices = read_indices(&glb.document, binary, index_accessor)?;
+    let indices = glb.indices(index_accessor)?;
     if positions.is_empty()
         || positions.len() > 100_000
         || indices.is_empty()
@@ -823,11 +736,8 @@ fn bake_with_projection(
     let (source, _) = extract_projection_source(source_glb, normal_rays)?;
     let glb = Glb::parse(source_glb)?;
     let snapshot = validate_supported_profile(&glb.document, normal_rays)?;
-    let base_png = read_png_image(&glb.document, &glb.binary, snapshot.base_image)?;
-    let mr_png = snapshot
-        .mr
-        .map(|(_, image)| read_png_image(&glb.document, &glb.binary, image))
-        .transpose()?;
+    let base_png = glb.png(snapshot.base_image)?;
+    let mr_png = snapshot.mr.map(|(_, image)| glb.png(image)).transpose()?;
     let material = &glb.document["materials"][snapshot.material];
     let pbr = &material["pbrMetallicRoughness"];
     let base_color_factor = factor_vec4(pbr.get("baseColorFactor"), [1.0; 4], "baseColorFactor")?;
@@ -863,8 +773,8 @@ fn bake_with_projection(
             normals: Some(target_normals),
             original_uv: &[],
             indices: target_indices,
-            base_png: &base_png,
-            mr_png: mr_png.as_deref().unwrap_or_default(),
+            base_png,
+            mr_png: mr_png.unwrap_or_default(),
         },
         meshharbor_xatlas_sys::AtlasSettings {
             resolution: options.resolution,
@@ -1088,55 +998,11 @@ pub fn encode_projected_mesh_glb(bake: &ProjectedMeshBake) -> Result<Vec<u8>, At
         }]
     });
     let mut binary = Vec::new();
-    let mut position_bytes = Vec::with_capacity(vertex_count * 12);
-    let mut normal_bytes = Vec::with_capacity(vertex_count * 12);
-    let mut uv_bytes = Vec::with_capacity(vertex_count * 8);
-    let (minimum, maximum) = position_bounds(bake.positions.iter().copied());
-    for (position, normal, uv) in bake
-        .positions
-        .iter()
-        .zip(&bake.normals)
-        .zip(&bake.uv)
-        .map(|((p, n), uv)| (p, n, uv))
-    {
-        for axis in 0..3 {
-            position_bytes.extend_from_slice(&position[axis].to_le_bytes());
-            normal_bytes.extend_from_slice(&normal[axis].to_le_bytes());
-        }
-        for component in uv {
-            uv_bytes.extend_from_slice(&component.to_le_bytes());
-        }
-    }
-    let position_view = append_view(&mut document, &mut binary, &position_bytes, Some(34962))?;
-    let normal_view = append_view(&mut document, &mut binary, &normal_bytes, Some(34962))?;
-    let uv_view = append_view(&mut document, &mut binary, &uv_bytes, Some(34962))?;
-    let index_bytes: Vec<u8> = bake
-        .indices
-        .iter()
-        .flat_map(|index| index.to_le_bytes())
-        .collect();
-    let index_view = append_view(&mut document, &mut binary, &index_bytes, Some(34963))?;
+    append_positions(&mut document, &mut binary, &bake.positions)?;
+    append_vectors(&mut document, &mut binary, &bake.normals)?;
+    append_vectors(&mut document, &mut binary, &bake.uv)?;
+    append_indices(&mut document, &mut binary, &bake.indices, UNSIGNED_INT)?;
     let base_view = append_view(&mut document, &mut binary, &bake.base_color_png, None)?;
-    let position_accessor = append_new_accessor(
-        &mut document,
-        position_view,
-        vertex_count,
-        5126,
-        "VEC3",
-        None,
-    )?;
-    document["accessors"][position_accessor]["min"] = json!(minimum);
-    document["accessors"][position_accessor]["max"] = json!(maximum);
-    append_new_accessor(&mut document, normal_view, vertex_count, 5126, "VEC3", None)?;
-    append_new_accessor(&mut document, uv_view, vertex_count, 5126, "VEC2", None)?;
-    append_new_accessor(
-        &mut document,
-        index_view,
-        bake.indices.len(),
-        5125,
-        "SCALAR",
-        None,
-    )?;
     if has_mr {
         let mr_view = append_view(
             &mut document,
@@ -1177,57 +1043,12 @@ pub fn encode_projected_mesh_glb(bake: &ProjectedMeshBake) -> Result<Vec<u8>, At
 }
 
 fn validate_projection_scene(document: &Value) -> Result<(), AtlasBakeError> {
-    const MAX_SCENE_NODES: usize = 32;
-
-    let reject = || {
-        unsupported(
-            "projection requires one static mesh leaf in one scene; any parent nodes must form a single untransformed chain",
-        )
-    };
-    let nodes = array(document, "nodes")?;
-    let scenes = array(document, "scenes")?;
-    if !(1..=MAX_SCENE_NODES).contains(&nodes.len())
-        || scenes.len() != 1
-        || document
-            .get("scene")
-            .is_some_and(|scene| scene.as_u64() != Some(0))
-        || document
-            .get("cameras")
-            .is_some_and(|cameras| cameras.as_array().is_none_or(|cameras| !cameras.is_empty()))
-    {
-        return Err(reject());
+    if glb::is_untransformed_mesh_chain(document) {
+        return Ok(());
     }
-    let [root] = array(&scenes[0], "nodes")? else {
-        return Err(reject());
-    };
-    let mut index = as_index(root, "projection scene root")?;
-    let mut visited = [false; MAX_SCENE_NODES];
-    for depth in 1..=nodes.len() {
-        let node = nodes
-            .get(index)
-            .and_then(Value::as_object)
-            .ok_or_else(reject)?;
-        if visited[index]
-            || node
-                .keys()
-                .any(|key| !matches!(key.as_str(), "name" | "extras" | "mesh" | "children"))
-        {
-            return Err(reject());
-        }
-        visited[index] = true;
-        let children = match node.get("children") {
-            None => &[][..],
-            Some(value) => value.as_array().ok_or_else(reject)?.as_slice(),
-        };
-        match (node.get("mesh"), children) {
-            (Some(mesh), []) if mesh.as_u64() == Some(0) && depth == nodes.len() => {
-                return Ok(());
-            }
-            (None, [child]) => index = as_index(child, "projection child")?,
-            _ => return Err(reject()),
-        }
-    }
-    Err(reject())
+    Err(unsupported(
+        "projection requires one static mesh leaf in one scene; any parent nodes must form a single untransformed chain",
+    ))
 }
 
 fn validate_projection_material(
@@ -1643,291 +1464,6 @@ fn check_sampler(document: &Value, texture: &Value) -> Result<(), AtlasBakeError
     Ok(())
 }
 
-fn read_png_image(
-    document: &Value,
-    bin: &[u8],
-    image_index: usize,
-) -> Result<Vec<u8>, AtlasBakeError> {
-    let image = array(document, "images")?
-        .get(image_index)
-        .ok_or_else(|| invalid("image index is out of range"))?;
-    let view_index = as_index(
-        image
-            .get("bufferView")
-            .ok_or_else(|| invalid("embedded PNG bufferView is missing"))?,
-        "image bufferView",
-    )?;
-    let (start, length, buffer) = view_range(document, bin, view_index)?;
-    if buffer != 0 {
-        return Err(unsupported(
-            "embedded images must reference the first GLB buffer",
-        ));
-    }
-    let data = bin
-        .get(start..start + length)
-        .ok_or_else(|| invalid("embedded PNG exceeds the GLB binary chunk"))?;
-    if !data.starts_with(PNG_MAGIC) {
-        return Err(invalid("image claims to be PNG but has no PNG signature"));
-    }
-    if data.len() > MAX_PNG_BYTES {
-        return Err(unsupported("embedded PNG exceeds the 128 MiB safety limit"));
-    }
-    Ok(data.to_vec())
-}
-
-#[derive(Debug)]
-struct AccessorData {
-    count: usize,
-    element_size: usize,
-    component_type: u64,
-    type_name: String,
-    normalized: bool,
-    bytes: Vec<u8>,
-}
-
-fn read_accessor(
-    document: &Value,
-    bin: &[u8],
-    accessor_index: usize,
-) -> Result<AccessorData, AtlasBakeError> {
-    let accessor = array(document, "accessors")?
-        .get(accessor_index)
-        .ok_or_else(|| invalid("accessor index is out of range"))?;
-    if accessor.get("sparse").is_some() {
-        return Err(unsupported(
-            "sparse accessors are not supported by atlas baking",
-        ));
-    }
-    let view_index = as_index(
-        accessor
-            .get("bufferView")
-            .ok_or_else(|| unsupported("accessors without a bufferView are not supported"))?,
-        "accessor bufferView",
-    )?;
-    let (view_start, view_length, buffer) = view_range(document, bin, view_index)?;
-    if buffer != 0 {
-        return Err(unsupported(
-            "all mesh accessors must use the first GLB buffer",
-        ));
-    }
-    let views = array(document, "bufferViews")?;
-    let view = &views[view_index];
-    let component_type = accessor
-        .get("componentType")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("accessor componentType is invalid"))?;
-    let component_size = match component_type {
-        5120 | 5121 => 1,
-        5122 | 5123 => 2,
-        5125 | 5126 => 4,
-        _ => return Err(unsupported("accessor component type is unsupported")),
-    };
-    let type_name = accessor
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("accessor type is missing"))?
-        .to_owned();
-    let component_count = match type_name.as_str() {
-        "SCALAR" => 1,
-        "VEC2" => 2,
-        "VEC3" => 3,
-        "VEC4" => 4,
-        _ => {
-            return Err(unsupported(
-                "only scalar and vector accessors are supported",
-            ));
-        }
-    };
-    let element_size = component_size * component_count;
-    let count = as_usize(accessor.get("count"), "accessor count")?;
-    if count > MAX_INDICES {
-        return Err(unsupported("accessor exceeds the 15M-element safety limit"));
-    }
-    let accessor_offset = optional_usize(accessor.get("byteOffset"), 0, "accessor byteOffset")?;
-    let stride = if let Some(stride) = view.get("byteStride") {
-        as_usize(Some(stride), "bufferView byteStride")?
-    } else {
-        element_size
-    };
-    if stride < element_size || stride % component_size != 0 {
-        return Err(invalid("accessor stride is invalid"));
-    }
-    let end_in_view = if count == 0 {
-        accessor_offset
-    } else {
-        accessor_offset
-            .checked_add(
-                (count - 1)
-                    .checked_mul(stride)
-                    .ok_or_else(|| invalid("accessor size overflow"))?,
-            )
-            .and_then(|value| value.checked_add(element_size))
-            .ok_or_else(|| invalid("accessor size overflow"))?
-    };
-    if end_in_view > view_length {
-        return Err(invalid("accessor exceeds its bufferView"));
-    }
-    let mut tight = Vec::with_capacity(
-        count
-            .checked_mul(element_size)
-            .ok_or_else(|| invalid("accessor size overflow"))?,
-    );
-    for item in 0..count {
-        let start = view_start + accessor_offset + item * stride;
-        tight.extend_from_slice(&bin[start..start + element_size]);
-    }
-    let normalized = accessor
-        .get("normalized")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(AccessorData {
-        count,
-        element_size,
-        component_type,
-        type_name,
-        normalized,
-        bytes: tight,
-    })
-}
-
-fn view_range(
-    document: &Value,
-    bin: &[u8],
-    view_index: usize,
-) -> Result<(usize, usize, usize), AtlasBakeError> {
-    let view = array(document, "bufferViews")?
-        .get(view_index)
-        .ok_or_else(|| invalid("bufferView index is out of range"))?;
-    let buffer = as_index(
-        view.get("buffer")
-            .ok_or_else(|| invalid("bufferView buffer index is missing"))?,
-        "bufferView buffer",
-    )?;
-    let offset = optional_usize(view.get("byteOffset"), 0, "bufferView byteOffset")?;
-    let length = as_usize(view.get("byteLength"), "bufferView byteLength")?;
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| invalid("bufferView range overflow"))?;
-    let buffers = array(document, "buffers")?;
-    let buffer_length = buffers
-        .get(buffer)
-        .ok_or_else(|| invalid("bufferView references a missing buffer"))?;
-    let buffer_length = as_usize(buffer_length.get("byteLength"), "buffer byteLength")?;
-    if end > buffer_length || end > bin.len() {
-        return Err(invalid("bufferView exceeds its declared GLB buffer"));
-    }
-    Ok((offset, length, buffer))
-}
-
-fn read_indices(
-    document: &Value,
-    bin: &[u8],
-    accessor_index: usize,
-) -> Result<Vec<u32>, AtlasBakeError> {
-    let data = read_accessor(document, bin, accessor_index)?;
-    if data.type_name != "SCALAR"
-        || data.normalized
-        || !matches!(data.component_type, 5121 | 5123 | 5125)
-    {
-        return Err(unsupported(
-            "indices must be unsigned 8-, 16-, or 32-bit scalars",
-        ));
-    }
-    let mut result = Vec::with_capacity(data.count);
-    match data.component_type {
-        5121 => result.extend(data.bytes.iter().map(|value| u32::from(*value))),
-        5123 => result.extend(
-            data.bytes
-                .chunks_exact(2)
-                .map(|bytes| u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
-        ),
-        5125 => result.extend(
-            data.bytes
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-        ),
-        _ => unreachable!(),
-    }
-    Ok(result)
-}
-
-fn require_accessor(
-    data: &AccessorData,
-    semantic: &str,
-    component_type: u64,
-    type_name: &str,
-    count: usize,
-) -> Result<(), AtlasBakeError> {
-    if data.component_type != component_type
-        || data.type_name != type_name
-        || data.count != count
-        || data.normalized
-    {
-        return Err(unsupported(format!(
-            "{semantic} must be a {type_name} float accessor with {count} entries"
-        )));
-    }
-    Ok(())
-}
-
-fn decode_vec2(bytes: &[u8]) -> Result<Vec<[f32; 2]>, AtlasBakeError> {
-    let mut values = Vec::with_capacity(bytes.len() / 8);
-    for pair in bytes.chunks_exact(8) {
-        let value = [
-            f32::from_le_bytes(pair[0..4].try_into().unwrap()),
-            f32::from_le_bytes(pair[4..8].try_into().unwrap()),
-        ];
-        if value.iter().any(|component| !component.is_finite()) {
-            return Err(invalid("UV contains a non-finite number"));
-        }
-        values.push(value);
-    }
-    Ok(values)
-}
-
-fn decode_vec3(bytes: &[u8]) -> Result<Vec<[f32; 3]>, AtlasBakeError> {
-    let mut values = Vec::with_capacity(bytes.len() / 12);
-    for triple in bytes.chunks_exact(12) {
-        let value = [
-            f32::from_le_bytes(triple[0..4].try_into().unwrap()),
-            f32::from_le_bytes(triple[4..8].try_into().unwrap()),
-            f32::from_le_bytes(triple[8..12].try_into().unwrap()),
-        ];
-        if value.iter().any(|component| !component.is_finite()) {
-            return Err(invalid("POSITION or NORMAL contains a non-finite number"));
-        }
-        values.push(value);
-    }
-    Ok(values)
-}
-
-fn append_view(
-    document: &mut Value,
-    bin: &mut Vec<u8>,
-    bytes: &[u8],
-    target: Option<u64>,
-) -> Result<usize, AtlasBakeError> {
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
-    }
-    let offset = bin.len();
-    bin.extend_from_slice(bytes);
-    let mut view = Map::new();
-    view.insert("buffer".into(), json!(0));
-    view.insert("byteOffset".into(), json!(offset));
-    view.insert("byteLength".into(), json!(bytes.len()));
-    if let Some(target) = target {
-        view.insert("target".into(), json!(target));
-    }
-    let views = document
-        .get_mut("bufferViews")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid("bufferViews must be an array"))?;
-    let index = views.len();
-    views.push(Value::Object(view));
-    Ok(index)
-}
-
 fn append_accessor_like(
     document: &mut Value,
     original: usize,
@@ -1937,39 +1473,15 @@ fn append_accessor_like(
     let mut accessor = array(document, "accessors")?
         .get(original)
         .ok_or_else(|| invalid("source accessor index is out of range"))?
-        .as_object()
-        .ok_or_else(|| invalid("accessor must be an object"))?
         .clone();
-    accessor.insert("bufferView".into(), json!(view));
-    accessor.insert("byteOffset".into(), json!(0));
-    accessor.insert("count".into(), json!(count));
-    accessor.remove("min");
-    accessor.remove("max");
-    let accessors = document
-        .get_mut("accessors")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid("accessors must be an array"))?;
-    let index = accessors.len();
-    accessors.push(Value::Object(accessor));
-    Ok(index)
-}
-
-fn append_new_accessor(
-    document: &mut Value,
-    view: usize,
-    count: usize,
-    component_type: u64,
-    type_name: &str,
-    _bounds: Option<(Vec<f64>, Vec<f64>)>,
-) -> Result<usize, AtlasBakeError> {
-    let accessor = json!({ "bufferView": view, "byteOffset": 0, "componentType": component_type, "count": count, "type": type_name });
-    let accessors = document
-        .get_mut("accessors")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid("accessors must be an array"))?;
-    let index = accessors.len();
-    accessors.push(accessor);
-    Ok(index)
+    accessor["bufferView"] = json!(view);
+    accessor["byteOffset"] = json!(0);
+    accessor["count"] = json!(count);
+    if let Some(fields) = accessor.as_object_mut() {
+        fields.remove("min");
+        fields.remove("max");
+    }
+    Ok(glb::push(document, "accessors", accessor)?)
 }
 
 fn append_atlas_texture(
@@ -1988,12 +1500,7 @@ fn append_atlas_texture(
     new_image.remove("uri");
     new_image.insert("bufferView".into(), json!(view_index));
     new_image.insert("mimeType".into(), json!("image/png"));
-    let images = document
-        .get_mut("images")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid("images must be an array"))?;
-    let new_image_index = images.len();
-    images.push(Value::Object(new_image));
+    let new_image_index = glb::push(document, "images", Value::Object(new_image))?;
 
     let texture = array(document, "textures")?
         .get(texture_index)
@@ -2003,13 +1510,7 @@ fn append_atlas_texture(
         .clone();
     let mut new_texture = texture;
     new_texture.insert("source".into(), json!(new_image_index));
-    let textures = document
-        .get_mut("textures")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid("textures must be an array"))?;
-    let new_texture_index = textures.len();
-    textures.push(Value::Object(new_texture));
-    Ok(new_texture_index)
+    Ok(glb::push(document, "textures", Value::Object(new_texture))?)
 }
 
 fn array<'a>(document: &'a Value, name: &str) -> Result<&'a [Value], AtlasBakeError> {
@@ -2031,16 +1532,6 @@ fn as_usize(value: Option<&Value>, name: &str) -> Result<usize, AtlasBakeError> 
         .ok_or_else(|| invalid(format!("{name} must be an unsigned integer")))?;
     usize::try_from(number).map_err(|_| invalid(format!("{name} is too large")))
 }
-fn optional_usize(
-    value: Option<&Value>,
-    default: usize,
-    name: &str,
-) -> Result<usize, AtlasBakeError> {
-    match value {
-        Some(value) => as_usize(Some(value), name),
-        None => Ok(default),
-    }
-}
 fn invalid(message: impl Into<String>) -> AtlasBakeError {
     AtlasBakeError::InvalidInput(message.into())
 }
@@ -2048,6 +1539,43 @@ fn unsupported(message: impl Into<String>) -> AtlasBakeError {
     AtlasBakeError::Unsupported(message.into())
 }
 
+impl From<MissingArray> for AtlasBakeError {
+    fn from(MissingArray(list): MissingArray) -> Self {
+        invalid(format!("{list} must be an array"))
+    }
+}
+
+impl From<AccessorError> for AtlasBakeError {
+    fn from(error: AccessorError) -> Self {
+        match error {
+            AccessorError::Sparse => {
+                unsupported("sparse accessors are not supported by atlas baking")
+            }
+            AccessorError::Type => unsupported("only scalar and vector accessors are supported"),
+            AccessorError::ComponentType => invalid("accessor componentType is invalid"),
+            AccessorError::UnsupportedComponent(_) => {
+                unsupported("accessor component type is unsupported")
+            }
+            AccessorError::NoBufferView => {
+                unsupported("accessors without a bufferView are not supported")
+            }
+            AccessorError::MissingBufferView => invalid("bufferView index is out of range"),
+            AccessorError::ForeignBuffer => {
+                unsupported("all mesh data must use the first GLB buffer")
+            }
+            AccessorError::Count => invalid("accessor count must be an unsigned integer"),
+            AccessorError::Offset => invalid("byteOffset must be an unsigned integer"),
+            AccessorError::Stride => invalid("accessor stride is invalid"),
+            AccessorError::ByteLength => {
+                invalid("bufferView byteLength must be an unsigned integer")
+            }
+            AccessorError::ViewRange => invalid("bufferView exceeds its declared GLB buffer"),
+            AccessorError::Range => invalid("accessor exceeds its bufferView"),
+        }
+    }
+}
+
+/// A GLB whose single buffer is embedded and has its declared length.
 #[derive(Debug)]
 struct Glb {
     document: Value,
@@ -2057,68 +1585,29 @@ struct Glb {
 
 impl Glb {
     fn parse(bytes: &[u8]) -> Result<Self, AtlasBakeError> {
-        if bytes.len() < 20 || bytes.get(..4) != Some(GLB_MAGIC.as_slice()) {
-            return Err(invalid("GLB header is missing or truncated"));
-        }
-        let version = read_u32(bytes, 4)?;
-        let declared_length = usize::try_from(read_u32(bytes, 8)?)
-            .map_err(|_| invalid("GLB length is not representable"))?;
-        if version != 2 || declared_length != bytes.len() {
-            return Err(unsupported(
-                "only complete glTF binary version 2 files are supported",
-            ));
-        }
-        let mut cursor = 12usize;
-        let mut document = None;
-        let mut binary = None;
-        let mut other_chunks = Vec::new();
-        let mut chunk_index = 0usize;
-        while cursor < bytes.len() {
-            let header_end = cursor
-                .checked_add(8)
-                .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| invalid("GLB chunk header is truncated"))?;
-            let length = usize::try_from(read_u32(bytes, cursor)?)
-                .map_err(|_| invalid("GLB chunk length is invalid"))?;
-            let kind = read_u32(bytes, cursor + 4)?;
-            if !length.is_multiple_of(4) {
-                return Err(invalid("GLB chunk length must be 4-byte aligned"));
+        let GlbFile {
+            document,
+            binary,
+            other_chunks,
+        } = GlbFile::parse(bytes).map_err(|error| match error {
+            GlbError::Malformed(message) => invalid(message),
+            GlbError::Version => {
+                unsupported("only complete glTF binary version 2 files are supported")
             }
-            let start = header_end;
-            let end = start
-                .checked_add(length)
-                .filter(|end| *end <= bytes.len())
-                .ok_or_else(|| invalid("GLB chunk exceeds file bounds"))?;
-            if chunk_index == 0 && kind != JSON_CHUNK {
-                return Err(invalid("GLB must begin with a JSON chunk"));
-            }
-            match kind {
-                JSON_CHUNK if document.is_none() && chunk_index == 0 => {
-                    document = Some(
-                        serde_json::from_slice(&bytes[start..end])
-                            .map_err(|_| invalid("GLB JSON chunk is invalid"))?,
-                    );
-                }
-                JSON_CHUNK => return Err(invalid("GLB contains more than one JSON chunk")),
-                BIN_CHUNK if binary.is_none() => binary = Some(bytes[start..end].to_vec()),
-                BIN_CHUNK => return Err(invalid("GLB contains more than one BIN chunk")),
-                unknown => other_chunks.push((unknown, bytes[start..end].to_vec())),
-            }
-            cursor = end;
-            chunk_index += 1;
-        }
-        let document = document.ok_or_else(|| invalid("GLB JSON chunk is missing"))?;
-        let binary = binary.ok_or_else(|| unsupported("GLB has no embedded BIN chunk"))?;
-        let buffers = array(&document, "buffers")?;
-        if buffers.len() != 1 {
+            GlbError::Json(_) => invalid("GLB JSON chunk is invalid"),
+            GlbError::TooLarge => invalid("GLB exceeds the 4 GiB format limit"),
+        })?;
+        let mut binary = binary.ok_or_else(|| unsupported("GLB has no embedded BIN chunk"))?;
+        let [buffer] = array(&document, "buffers")? else {
             return Err(unsupported("exactly one embedded buffer is required"));
-        }
-        let declared_bin_length = as_usize(buffers[0].get("byteLength"), "buffer byteLength")?;
-        if declared_bin_length > binary.len() || binary.len() - declared_bin_length > 3 {
+        };
+        let declared = as_usize(buffer.get("byteLength"), "buffer byteLength")?;
+        if declared > binary.len() || binary.len() - declared > 3 {
             return Err(invalid(
                 "GLB BIN chunk length does not match its buffer declaration",
             ));
         }
+        binary.truncate(declared);
         Ok(Self {
             document,
             binary,
@@ -2127,52 +1616,75 @@ impl Glb {
     }
 
     fn write(&self) -> Result<Vec<u8>, AtlasBakeError> {
-        let mut chunks = Vec::<(u32, Vec<u8>)>::new();
-        let mut json_bytes = serde_json::to_vec(&self.document)
-            .map_err(|error| AtlasBakeError::Output(error.to_string()))?;
-        while !json_bytes.len().is_multiple_of(4) {
-            json_bytes.push(b' ');
-        }
-        chunks.push((JSON_CHUNK, json_bytes));
-        let mut binary = self.binary.clone();
-        while !binary.len().is_multiple_of(4) {
-            binary.push(0);
-        }
-        chunks.push((BIN_CHUNK, binary));
-        chunks.extend(self.other_chunks.iter().cloned());
-        let total = chunks
-            .iter()
-            .try_fold(12usize, |size, (_, chunk)| {
-                size.checked_add(8)?.checked_add(chunk.len())
+        glb::write_glb(&self.document, Some(&self.binary), &self.other_chunks).map_err(|error| {
+            AtlasBakeError::Output(match error {
+                GlbError::Json(error) => error.to_string(),
+                _ => "GLB exceeds the 4 GiB format limit".into(),
             })
-            .ok_or_else(|| AtlasBakeError::Output("GLB size overflow".into()))?;
-        let total_u32 = u32::try_from(total)
-            .map_err(|_| AtlasBakeError::Output("GLB exceeds the 4 GiB format limit".into()))?;
-        let mut output = Vec::with_capacity(total);
-        output.extend_from_slice(GLB_MAGIC);
-        output.extend_from_slice(&2u32.to_le_bytes());
-        output.extend_from_slice(&total_u32.to_le_bytes());
-        for (kind, chunk) in chunks {
-            let length = u32::try_from(chunk.len()).map_err(|_| {
-                AtlasBakeError::Output("GLB chunk exceeds the 4 GiB format limit".into())
-            })?;
-            output.extend_from_slice(&length.to_le_bytes());
-            output.extend_from_slice(&kind.to_le_bytes());
-            output.extend_from_slice(&chunk);
-        }
-        Ok(output)
+        })
     }
-}
 
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, AtlasBakeError> {
-    let end = offset
-        .checked_add(4)
-        .filter(|end| *end <= bytes.len())
-        .ok_or_else(|| invalid("GLB integer is truncated"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| invalid("GLB integer is truncated"))?;
-    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    fn accessor(&self, index: usize) -> Result<Accessor<'_>, AtlasBakeError> {
+        let accessor = array(&self.document, "accessors")?
+            .get(index)
+            .ok_or_else(|| invalid("accessor index is out of range"))?;
+        let accessor = Accessor::read(&self.document, &self.binary, accessor)?;
+        if accessor.elements.count() > MAX_INDICES {
+            return Err(unsupported("accessor exceeds the 15M-element safety limit"));
+        }
+        Ok(accessor)
+    }
+
+    fn floats<const N: usize>(
+        &self,
+        index: usize,
+        semantic: &str,
+        count: usize,
+    ) -> Result<Vec<[f32; N]>, AtlasBakeError> {
+        let accessor = self.accessor(index)?;
+        if accessor.component_type != glb::FLOAT
+            || accessor.components != N
+            || accessor.elements.count() != count
+            || accessor.normalized
+        {
+            return Err(unsupported(format!(
+                "{semantic} must be a VEC{N} float accessor with {count} entries"
+            )));
+        }
+        let values = accessor.floats().unwrap_or_default();
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(invalid(format!("{semantic} contains a non-finite number")));
+        }
+        Ok(values.as_chunks().0.to_vec())
+    }
+
+    fn indices(&self, index: usize) -> Result<Vec<u32>, AtlasBakeError> {
+        let accessor = self.accessor(index)?;
+        accessor
+            .indices()
+            .filter(|_| !accessor.normalized)
+            .ok_or_else(|| unsupported("indices must be unsigned 8-, 16-, or 32-bit scalars"))
+    }
+
+    fn png(&self, image: usize) -> Result<&[u8], AtlasBakeError> {
+        let image = array(&self.document, "images")?
+            .get(image)
+            .ok_or_else(|| invalid("image index is out of range"))?;
+        let view = as_index(
+            image
+                .get("bufferView")
+                .ok_or_else(|| invalid("embedded PNG bufferView is missing"))?,
+            "image bufferView",
+        )?;
+        let data = &self.binary[glb::view_range(&self.document, view, self.binary.len())?];
+        if !data.starts_with(PNG_MAGIC) {
+            return Err(invalid("image claims to be PNG but has no PNG signature"));
+        }
+        if data.len() > MAX_PNG_BYTES {
+            return Err(unsupported("embedded PNG exceeds the 128 MiB safety limit"));
+        }
+        Ok(data)
+    }
 }
 
 #[cfg(test)]

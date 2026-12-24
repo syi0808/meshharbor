@@ -13,14 +13,18 @@ use std::{
 
 use meshharbor_atlas_baker::{
     AtlasBakeOptions, ProjectedMeshBakeReport, bake_projected_mesh, encode_projected_mesh_glb,
+    glb::{UNSIGNED_INT, append_indices, append_positions, append_vectors, write_glb},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    CoreError, CoreResult, RemeshRequest, RetopologyOptions, glb::extract_retopology_geometry,
-    job_execution::JobExecution, validate_remesh_request,
+    CoreError, CoreResult, RemeshRequest, RetopologyOptions,
+    glb::extract_retopology_geometry,
+    job_execution::JobExecution,
+    topology::{EdgeUses, vertices_are_manifold},
+    validate_remesh_request,
 };
 
 const MAX_OBJ_BYTES: usize = 64 * 1024 * 1024;
@@ -182,111 +186,33 @@ pub fn parse_quad_obj_output(
 pub fn quad_mesh_preview_glb(mesh: &QuadMesh) -> CoreResult<Vec<u8>> {
     let QuadPreviewGeometry {
         positions,
-        normals: packed_normals,
-        indices: triangle_indices,
+        normals,
+        indices,
     } = quad_mesh_preview_geometry(mesh)?;
-
-    let mut minimum = [f32::INFINITY; 3];
-    let mut maximum = [f32::NEG_INFINITY; 3];
-    for position in &positions {
-        for (axis, component) in position.iter().enumerate() {
-            minimum[axis] = minimum[axis].min(*component);
-            maximum[axis] = maximum[axis].max(*component);
-        }
-    }
-
-    let position_byte_length = positions.len() * 12;
-    let normal_byte_offset = position_byte_length;
-    let normal_byte_length = packed_normals.len() * 12;
-    let index_byte_offset = normal_byte_offset + normal_byte_length;
-    let index_byte_length = triangle_indices.len() * 4;
-    let mut binary = Vec::with_capacity(index_byte_offset + index_byte_length);
-
-    for position in &positions {
-        for component in position {
-            binary.extend_from_slice(&component.to_le_bytes());
-        }
-    }
-    for normal in &packed_normals {
-        for component in normal {
-            binary.extend_from_slice(&component.to_le_bytes());
-        }
-    }
-    for index in &triangle_indices {
-        binary.extend_from_slice(&index.to_le_bytes());
-    }
-
-    let document = json!({
+    let mut document = json!({
         "asset": { "version": "2.0", "generator": "MeshHarbor QuadriFlow preview" },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
         "nodes": [{ "mesh": 0 }],
-        "meshes": [{
-            "primitives": [{
-                "attributes": { "POSITION": 0, "NORMAL": 1 },
-                "indices": 2,
-                "mode": 4
-            }]
-        }],
-        "buffers": [{ "byteLength": binary.len() }],
-        "bufferViews": [
-            { "buffer": 0, "byteOffset": 0, "byteLength": position_byte_length, "target": 34962 },
-            { "buffer": 0, "byteOffset": normal_byte_offset, "byteLength": normal_byte_length, "target": 34962 },
-            { "buffer": 0, "byteOffset": index_byte_offset, "byteLength": index_byte_length, "target": 34963 }
-        ],
-        "accessors": [
-            {
-                "bufferView": 0,
-                "byteOffset": 0,
-                "componentType": 5126,
-                "count": positions.len(),
-                "type": "VEC3",
-                "min": minimum,
-                "max": maximum
-            },
-            {
-                "bufferView": 1,
-                "byteOffset": 0,
-                "componentType": 5126,
-                "count": packed_normals.len(),
-                "type": "VEC3"
-            },
-            {
-                "bufferView": 2,
-                "byteOffset": 0,
-                "componentType": 5125,
-                "count": triangle_indices.len(),
-                "type": "SCALAR",
-                "min": [0],
-                "max": [positions.len() - 1]
-            }
-        ]
+        "bufferViews": [],
+        "accessors": [],
     });
-    let mut json_chunk = serde_json::to_vec(&document)
-        .map_err(|error| output_error(format!("Could not encode quad preview GLB: {error}")))?;
-    while !json_chunk.len().is_multiple_of(4) {
-        json_chunk.push(b' ');
-    }
-    while !binary.len().is_multiple_of(4) {
-        binary.push(0);
-    }
-
-    let total_length = 12usize + 8 + json_chunk.len() + 8 + binary.len();
-    if total_length > MAX_PREVIEW_BYTES {
+    let mut binary = Vec::new();
+    let position_accessor = append_positions(&mut document, &mut binary, &positions)?;
+    let normal_accessor = append_vectors(&mut document, &mut binary, &normals)?;
+    let index_accessor = append_indices(&mut document, &mut binary, &indices, UNSIGNED_INT)?;
+    document["accessors"][index_accessor]["min"] = json!([0]);
+    document["accessors"][index_accessor]["max"] = json!([positions.len() - 1]);
+    document["meshes"] = json!([{ "primitives": [{
+        "attributes": { "POSITION": position_accessor, "NORMAL": normal_accessor },
+        "indices": index_accessor,
+        "mode": 4
+    }] }]);
+    document["buffers"] = json!([{ "byteLength": binary.len() }]);
+    let glb = write_glb(&document, Some(&binary), &[])?;
+    if glb.len() > MAX_PREVIEW_BYTES {
         return Err(output_error("Quad preview GLB exceeds 128 MiB."));
     }
-    let total_length =
-        u32::try_from(total_length).map_err(|_| output_error("Quad preview GLB is too large."))?;
-    let mut glb = Vec::with_capacity(total_length as usize);
-    glb.extend_from_slice(b"glTF");
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&total_length.to_le_bytes());
-    glb.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    glb.extend_from_slice(&json_chunk);
-    glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    glb.extend_from_slice(&binary);
     Ok(glb)
 }
 
@@ -368,7 +294,7 @@ fn validate_quad_mesh(mesh: &QuadMesh, source_bounds: Bounds) -> CoreResult<()> 
 
     let mesh_bounds = bounds(&mesh.positions)
         .map_err(|_| output_error("QuadriFlow returned degenerate output bounds."))?;
-    let mut edge_faces = HashMap::<(u32, u32), (u8, i8)>::new();
+    let mut edges = EdgeUses::default();
     let mut unique_faces = HashSet::<[u32; 4]>::new();
     for quad in &mesh.quads {
         if quad
@@ -389,95 +315,27 @@ fn validate_quad_mesh(mesh: &QuadMesh, source_bounds: Bounds) -> CoreResult<()> 
         }
         triangulate_quad(quad, &mesh.positions, mesh_bounds.diagonal)?;
 
-        for edge in 0..4 {
-            let u = quad[edge];
-            let v = quad[(edge + 1) % 4];
-            let key = if u < v { (u, v) } else { (v, u) };
-            let (count, winding) = edge_faces.entry(key).or_default();
-            *count = count.saturating_add(1);
-            *winding += if u < v { 1 } else { -1 };
-            if *count > 2 {
-                return Err(output_error("QuadriFlow returned a non-manifold edge."));
-            }
+        if !edges.add_face(quad) {
+            return Err(output_error("QuadriFlow returned a non-manifold edge."));
         }
     }
 
-    if edge_faces.values().any(|(count, _)| *count != 2) {
+    if !edges.is_closed() {
         return Err(output_error(
             "QuadriFlow returned an open or non-watertight quad mesh.",
         ));
     }
-    if edge_faces.values().any(|(_, winding)| *winding != 0) {
+    if !edges.is_oriented() {
         return Err(output_error(
             "QuadriFlow returned inconsistently oriented quad faces.",
         ));
     }
-    if !closed_quad_vertex_links_are_manifold(&mesh.quads, mesh.positions.len()) {
+    if !vertices_are_manifold(&mesh.quads, mesh.positions.len()) {
         return Err(output_error(
             "QuadriFlow returned a vertex-non-manifold quad mesh.",
         ));
     }
     Ok(())
-}
-
-fn closed_quad_vertex_links_are_manifold(quads: &[[u32; 4]], vertex_count: usize) -> bool {
-    let mut links = vec![Vec::<(u32, u32)>::new(); vertex_count];
-    for [a, b, c, d] in quads {
-        links[*a as usize].extend([(*d, *b), (*b, *d)]);
-        links[*b as usize].extend([(*a, *c), (*c, *a)]);
-        links[*c as usize].extend([(*b, *d), (*d, *b)]);
-        links[*d as usize].extend([(*c, *a), (*a, *c)]);
-    }
-
-    for link in &mut links {
-        if link.len() < 6 || !link.len().is_multiple_of(2) {
-            return false;
-        }
-        link.sort_unstable();
-
-        let mut unique_neighbors = 0usize;
-        let mut position = 0usize;
-        while position < link.len() {
-            let neighbor = link[position].0;
-            let start = position;
-            while position < link.len() && link[position].0 == neighbor {
-                position += 1;
-            }
-            if position - start != 2 {
-                return false;
-            }
-            unique_neighbors += 1;
-        }
-
-        let start = link[0].0;
-        let mut previous = u32::MAX;
-        let mut current = start;
-        let mut visited = 0usize;
-        loop {
-            if visited >= unique_neighbors {
-                return false;
-            }
-            let offset = link.partition_point(|(neighbor, _)| *neighbor < current);
-            if offset + 1 >= link.len() || link[offset].0 != current {
-                return false;
-            }
-            let next = if link[offset].1 != previous {
-                link[offset].1
-            } else {
-                link[offset + 1].1
-            };
-            previous = current;
-            current = next;
-            visited += 1;
-            if current == start {
-                break;
-            }
-        }
-        if visited != unique_neighbors {
-            return false;
-        }
-    }
-    true
 }
 
 fn triangulate_quad(
@@ -782,23 +640,20 @@ fn rejoin_coincident_boundary_vertices(request: &mut RemeshRequest) -> bool {
     {
         return false;
     }
-    let mut edge_counts = HashMap::<(u32, u32), u8>::new();
-    for triangle in request.indices.chunks_exact(3) {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
-        for (a, b) in [(a, b), (b, c), (c, a)] {
-            let count = edge_counts.entry((a.min(b), a.max(b))).or_default();
-            *count += 1;
-            if *count > 2 {
-                return false;
-            }
-        }
+    let mut edges = EdgeUses::default();
+    if !request
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .all(|triangle| edges.add_face(triangle))
+    {
+        return false;
     }
     let mut boundary_vertices = vec![false; request.positions.len()];
-    for ((a, b), count) in edge_counts {
-        if count == 1 {
-            boundary_vertices[a as usize] = true;
-            boundary_vertices[b as usize] = true;
-        }
+    for (a, b) in edges.boundary() {
+        boundary_vertices[a as usize] = true;
+        boundary_vertices[b as usize] = true;
     }
     let mut representatives = HashMap::<[u32; 3], u32>::new();
     let mut positions = Vec::with_capacity(request.positions.len());
@@ -1341,25 +1196,7 @@ f 4 1 5 8\n";
             "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"mode":4}]}],
             "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
         });
-        let mut json_bytes = serde_json::to_vec(&document).unwrap();
-        while !json_bytes.len().is_multiple_of(4) {
-            json_bytes.push(b' ');
-        }
-        while !binary.len().is_multiple_of(4) {
-            binary.push(0);
-        }
-        let total_length = 12 + 8 + json_bytes.len() + 8 + binary.len();
-        let mut glb = Vec::with_capacity(total_length);
-        glb.extend_from_slice(b"glTF");
-        glb.extend_from_slice(&2u32.to_le_bytes());
-        glb.extend_from_slice(&(total_length as u32).to_le_bytes());
-        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-        glb.extend_from_slice(&json_bytes);
-        glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-        glb.extend_from_slice(&binary);
-        glb
+        write_glb(&document, Some(&binary), &[]).unwrap()
     }
 
     pub(super) fn closed_textured_cube_glb(split_uv_seam: bool) -> Vec<u8> {
@@ -1443,25 +1280,7 @@ f 4 1 5 8\n";
             "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],
             "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
         });
-        let mut json_bytes = serde_json::to_vec(&document).unwrap();
-        while !json_bytes.len().is_multiple_of(4) {
-            json_bytes.push(b' ');
-        }
-        while !binary.len().is_multiple_of(4) {
-            binary.push(0);
-        }
-        let total_length = 12 + 8 + json_bytes.len() + 8 + binary.len();
-        let mut glb = Vec::with_capacity(total_length);
-        glb.extend_from_slice(b"glTF");
-        glb.extend_from_slice(&2u32.to_le_bytes());
-        glb.extend_from_slice(&(total_length as u32).to_le_bytes());
-        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-        glb.extend_from_slice(&json_bytes);
-        glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-        glb.extend_from_slice(&binary);
-        glb
+        write_glb(&document, Some(&binary), &[]).unwrap()
     }
 
     const BASE_PNG: &[u8] = &[
@@ -1539,25 +1358,7 @@ f 4 1 5 8\n";
             "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],
             "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
         });
-        let mut json_bytes = serde_json::to_vec(&document).unwrap();
-        while !json_bytes.len().is_multiple_of(4) {
-            json_bytes.push(b' ');
-        }
-        while !binary.len().is_multiple_of(4) {
-            binary.push(0);
-        }
-        let total_length = 12 + 8 + json_bytes.len() + 8 + binary.len();
-        let mut glb = Vec::with_capacity(total_length);
-        glb.extend_from_slice(b"glTF");
-        glb.extend_from_slice(&2u32.to_le_bytes());
-        glb.extend_from_slice(&(total_length as u32).to_le_bytes());
-        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-        glb.extend_from_slice(&json_bytes);
-        glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-        glb.extend_from_slice(&binary);
-        glb
+        write_glb(&document, Some(&binary), &[]).unwrap()
     }
 
     fn preview_json(bytes: &[u8]) -> serde_json::Value {
