@@ -433,7 +433,7 @@ impl Store {
             let source = self.stored_path(&hash)?;
             let target = destination.join("artifacts").join(&hash[..2]).join(&hash);
             let bytes = read_bounded_artifact_path(&source, size, "Backup file")?;
-            if digest(&bytes) != hash {
+            if sha256_hex(&bytes) != hash {
                 return Err(CoreError::Conflict(
                     "Backup file failed SHA-256 verification.".into(),
                 ));
@@ -621,9 +621,9 @@ mod tests {
         // Completed unlink before a crash, plus a re-import before retry.
         fs::remove_file(&paths[1]).unwrap();
         let reused = store.import_asset("keep.png", &png(3)).unwrap();
-        let orphan = digest(&png(5));
+        let orphan = sha256_hex(&png(5));
         let untracked = store.stored_path(&orphan).unwrap();
-        store.write_content_addressed(&untracked, &png(5)).unwrap();
+        store.restore_content(&orphan, &png(5)).unwrap();
         let preview = store.library_overview().unwrap();
         assert_eq!(preview.pending_deletions, 2);
         assert_eq!(preview.untracked_artifacts, [orphan]);
@@ -810,7 +810,7 @@ mod tests {
             Err(CoreError::Conflict(_))
         ));
         for bytes in [output.as_slice(), extra.as_slice()] {
-            let path = store.artifact_path_for_hash(&digest(bytes));
+            let path = store.artifact_path_for_hash(&sha256_hex(bytes));
             assert!(!path.exists());
             assert!(fs::read_dir(path.parent().unwrap()).unwrap().all(|entry| {
                 !entry

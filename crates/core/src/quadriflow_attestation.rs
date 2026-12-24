@@ -11,7 +11,6 @@ use serde::{
     de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 use sigstore_verify::{
     VerificationPolicy, VerificationResult, Verifier,
     trust_root::{SigstoreInstance, TrustedRoot},
@@ -19,7 +18,7 @@ use sigstore_verify::{
 };
 use thiserror::Error;
 
-use crate::{QuadriFlowReleaseArtifact, QuadriFlowWorkflowEvidence};
+use crate::{QuadriFlowReleaseArtifact, QuadriFlowWorkflowEvidence, hash::sha256_hex};
 
 const MESH_HARBOR_REPOSITORY_URI: &str = "https://github.com/syi0808/meshharbor";
 const MESH_HARBOR_REPOSITORY_NAME: &str = "syi0808/meshharbor";
@@ -457,10 +456,6 @@ fn require_exact_keys(object: &Map<String, Value>, expected: &[&str]) -> VerifyR
 
 fn object(value: &Value) -> VerifyResult<&Map<String, Value>> {
     value.as_object().ok_or(AttestationVerificationError)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// A serde_json::Value visitor that rejects duplicate object keys. The same

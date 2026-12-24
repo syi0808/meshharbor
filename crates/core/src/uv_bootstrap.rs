@@ -12,12 +12,12 @@ use std::{
     process::Command,
 };
 
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
     command_env::{inherited, isolated_command, network_variables},
+    hash::sha256_hex,
 };
 
 const UV_VERSION: &str = "0.13.8";
@@ -423,7 +423,7 @@ impl Drop for RemoveOnDrop {
 }
 
 fn archive_hash_matches(bytes: &[u8], expected: &str) -> bool {
-    format!("{:x}", Sha256::digest(bytes)) == expected
+    sha256_hex(bytes) == expected
 }
 
 #[cfg(test)]
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn pinned_archive_hash_accepts_only_matching_content() {
         const BLOB: &[u8] = b"verified release fixture";
-        let expected = format!("{:x}", Sha256::digest(BLOB));
+        let expected = sha256_hex(BLOB);
         assert!(verify_archive_bytes(BLOB, &expected));
         assert!(!verify_archive_bytes(BLOB, &"0".repeat(64)));
     }
