@@ -39,6 +39,7 @@ import { AssetGalleryCard } from './AssetGalleryCard';
 import { AssetFormatExport } from './AssetFormatExport';
 import { DetailLevels } from './DetailLevels';
 import { Disclosure } from './Disclosure';
+import { EngineEvents } from './engine-events';
 import { createPreviewLoader } from './preview-requests';
 import { InventorySearch } from './InventorySearch';
 import { OperationReport } from './OperationReport';
@@ -119,6 +120,8 @@ export function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [tokenExpired, setTokenExpired] = useState(false);
   const [connections, setConnections] = useState(0);
+  const [events] = useState(() => new EngineEvents());
+  useEffect(() => connection === 'connected' ? events.connect(signal => api.events(signal)) : undefined, [api, connection, events]);
   // Called when a poll fails. One endpoint may be unavailable while the engine
   // is fine, so only an unanswered health check counts as a lost connection.
   const checkEngineLost = useCallback(async () => {
@@ -185,7 +188,7 @@ export function App() {
     localGenerationActive, markJobResult, selectPending, rememberJob, trackGeneration, recordStop,
     invalidateFeed, refreshRecentJobs,
   } = useJobFeed({
-    api, connected: connection === 'connected', job, jobRef, assetFiltersRef: library.filtersRef,
+    api, events, connected: connection === 'connected', job, jobRef, assetFiltersRef: library.filtersRef,
     onAsset: receiveJobAsset, onFailure: checkEngineLost, operationLabel: studioOperationLabel,
   });
   const setJob = useCallback((next: Job | null) => {
@@ -542,7 +545,7 @@ export function App() {
   }, [api, job, markJobResult, receiveJobAsset, selectAssetId]);
 
   useTrackedJob({
-    api, connected: connection === 'connected', job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations,
+    api, events, connected: connection === 'connected', job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations,
     operationLabel: studioOperationLabel,
   });
 
@@ -1141,7 +1144,7 @@ export function App() {
           <input ref={inventoryInputRef} className="sr-only" aria-label="Choose image files" tabIndex={-1} type="file" multiple accept=".png,.jpg,.jpeg,image/png,image/jpeg" onChange={(event) => { if (event.currentTarget.files) void importFiles(event.currentTarget.files); event.currentTarget.value = ''; }} />
             <WorkbenchLayout state={settingsSection && sidebar.narrow ? { ...sidebar, open: false } : sidebar} inspector={toolInspector} tools={toolRail}
               content={sidebar.panel === 'jobs' ?
-                <JobsPanel api={api} jobs={historyJobs} historyPage={historyPage} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
+                <JobsPanel api={api} events={events} jobs={historyJobs} historyPage={historyPage} localActivities={localActivities} focusedJobId={focusedJobId} selectedGeneration={selectedPendingJob}
                   connection={connection} loaded={jobFeedLoaded} unavailable={jobFeedFailed} resultBlocked={isRunning} retryBlocked={busy || isRunning}
                   operationLabel={studioOperationLabel} onRefresh={refreshJobHistory} onReconnect={() => void connect({ announce: true })}
                   onStop={requestStop} onDetails={showJobDetails}
@@ -1321,7 +1324,7 @@ export function App() {
       </div>}
 
       </div>
-      {currentDetails && <JobDetails key={currentDetails.id} api={api} job={currentDetails} title={studioOperationLabel(currentDetails.operation)}
+      {currentDetails && <JobDetails key={currentDetails.id} api={api} events={events} job={currentDetails} title={studioOperationLabel(currentDetails.operation)}
         onClose={() => setDetailsTarget(null)} returnFocus={() => {
           const trigger = detailsTrigger.current;
           if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus();

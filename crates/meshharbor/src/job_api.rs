@@ -1,11 +1,14 @@
 //! Submits, lists, retries and cancels jobs, and runs their workers.
-use std::{sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use meshharbor_core::{
     CoreError, GenerationInput, GenerationOptions, MODEL_GENERATION_OPERATION, MeshOperation,
@@ -17,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::{
     sync::watch,
     task,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::{
@@ -223,6 +226,9 @@ pub(crate) async fn api_get_job(
 /// The longest a job request may wait. Shorter than common HTTP read timeouts.
 pub(crate) const MAX_WAIT_SECONDS: u64 = 30;
 
+/// Command output can arrive in many small pieces. Report them together.
+const CHANGE_INTERVAL: Duration = Duration::from_millis(200);
+
 struct JobChanges {
     state: AppState,
     jobs: watch::Receiver<()>,
@@ -250,6 +256,27 @@ impl JobChanges {
         }
         !self.state.scheduler.is_closed()
     }
+}
+
+/// Tells a client when to read jobs, their logs, or the generation queue again.
+/// The first event arrives at once, so a client that reconnects catches up.
+pub(crate) async fn api_events(State(state): State<AppState>) -> impl IntoResponse {
+    let changes = JobChanges::follow(&state);
+    let events = futures_util::stream::unfold((changes, true), |(mut changes, first)| async move {
+        if !first {
+            if !changes.next().await {
+                return None;
+            }
+            sleep(CHANGE_INTERVAL).await;
+            changes.jobs.mark_unchanged();
+            changes.queue.mark_unchanged();
+        }
+        Some((
+            Ok::<_, Infallible>(Event::default().event("jobs").data("{}")),
+            (changes, false),
+        ))
+    });
+    Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 pub(crate) async fn api_job_steps(

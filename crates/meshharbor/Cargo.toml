@@ -24,6 +24,7 @@ experimental-retopology-worker = ["dep:remesh"]
 axum.workspace = true
 base64 = "0.23"
 clap.workspace = true
+futures-util = { version = "0.3.31", default-features = false }
 http-body-util.workspace = true
 meshharbor-core = { path = "../core" }
 meshharbor-quadriflow-sys = { path = "../quadriflow-sys", optional = true }

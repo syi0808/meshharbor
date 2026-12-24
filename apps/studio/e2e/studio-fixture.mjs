@@ -5,6 +5,9 @@ import { withEmbeddedStudio } from '../../../scripts/embedded-studio-test-server
 const executable = process.platform === 'win32' ? 'meshharbor.exe' : 'meshharbor';
 const binary = process.env.MESHHARBOR_BINARY ?? fileURLToPath(new URL(`../../../target/debug/${executable}`, import.meta.url));
 
+/** For tests that fake job responses, which the engine cannot announce. */
+export const withoutEngineEvents = page => page.route('**/api/v1/events', route => route.abort());
+
 export const test = base.extend({
   studioOrigin: async ({}, use) => withEmbeddedStudio(binary, use),
   // Studio must work within the policy the engine sends with its page.

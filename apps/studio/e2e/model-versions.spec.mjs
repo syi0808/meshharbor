@@ -1,7 +1,7 @@
 import { expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { PNG } from 'pngjs';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { disconnectedPartsGlb } from './textured-glb.mjs';
 
 function canvasPixel(image, { x, y }) {
@@ -380,6 +380,7 @@ test('a slow or failed runtime does not block the local inventory, edits or expo
 });
 
 test('operation and job outages recover independently without resetting the selected model', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   let offline = true;
   const unavailable = { status: 503, json: { error: 'Temporarily unavailable' } };
   const old = {

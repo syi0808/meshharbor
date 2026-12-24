@@ -2611,7 +2611,7 @@ fn mcp_export_is_confined_to_the_configured_directory() {
 }
 
 #[tokio::test]
-async fn waiting_requests_follow_jobs_until_shutdown() {
+async fn waiting_requests_and_event_streams_follow_jobs_until_shutdown() {
     use std::time::{Duration, Instant};
 
     let root = tempfile::tempdir().unwrap();
@@ -2645,8 +2645,24 @@ async fn waiting_requests_follow_jobs_until_shutdown() {
         serde_json::from_slice::<Value>(&bytes).unwrap()["state"].clone()
     };
 
+    let mut events = get("/api/v1/events".into()).await.unwrap();
+    assert_eq!(
+        events.headers()[header::CONTENT_TYPE],
+        "text/event-stream",
+        "{events:?}"
+    );
+    let mut next_event = async || {
+        let frame = tokio::time::timeout(Duration::from_secs(10), events.body_mut().frame())
+            .await
+            .expect("an event or the end of the stream")?;
+        Some(String::from_utf8(frame.unwrap().into_data().unwrap().to_vec()).unwrap())
+    };
+    let changed = "event: jobs\ndata: {}\n\n";
+    assert_eq!(next_event().await.unwrap(), changed);
+
     // Without a wait the current record comes back at once.
     let job = start_job();
+    assert_eq!(next_event().await.unwrap(), changed);
     let response = get(format!("/api/v1/jobs/{job}")).await.unwrap();
     assert_eq!(state(response).await, "running");
 
@@ -2664,6 +2680,7 @@ async fn waiting_requests_follow_jobs_until_shutdown() {
     });
     assert_eq!(state(response.unwrap()).await, "succeeded");
     assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(next_event().await.unwrap(), changed);
 
     // Shutdown must not wait for a client that is still following a job.
     let job = start_job();
@@ -2673,4 +2690,5 @@ async fn waiting_requests_follow_jobs_until_shutdown() {
     });
     assert_eq!(state(response.unwrap()).await, "running");
     assert!(started.elapsed() < Duration::from_secs(20));
+    while next_event().await.is_some() {}
 }

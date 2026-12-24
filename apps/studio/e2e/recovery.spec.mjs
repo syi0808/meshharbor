@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 import { PNG } from 'pngjs';
-import { test } from './studio-fixture.mjs';
+import { test, withoutEngineEvents } from './studio-fixture.mjs';
 import { texturedGlb } from './textured-glb.mjs';
 
 function png(size) {
@@ -136,6 +136,7 @@ test('a followed job that no longer exists unlocks the workspace', async ({ page
 });
 
 test('losing the engine is shown, and Studio resumes the same selection when it returns', async ({ page, studioOrigin }) => {
+  await withoutEngineEvents(page);
   const glb = texturedGlb();
   const model = asset('model', 'model.glb', 'mesh', glb);
   const photo = asset('photo', 'photo.png', 'image', png(2));

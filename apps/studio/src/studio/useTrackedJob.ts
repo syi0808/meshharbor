@@ -1,11 +1,13 @@
 import { useCallback, useEffect, type RefObject } from 'react';
 import { cancelJobNotice, isActiveJob, isMissingResponse, isUnauthorizedResponse, jobPollRetryDelay, type MeshHarborApi } from './api';
+import { pollEngine, type EngineEvents } from './engine-events';
 import { formatSize } from './inventory';
 import { notify } from './notify';
 import type { Job } from './types';
 
 type TrackedJobOptions = {
   api: MeshHarborApi;
+  events: EngineEvents;
   connected: boolean;
   job: Job | null;
   jobRef: RefObject<Job | null>;
@@ -21,7 +23,7 @@ type TrackedJobOptions = {
 // setJob advances jobRef synchronously, so only the first terminal update
 // can notify, unlock tools and trigger the result-selection effect.
 export function useTrackedJob({
-  api, connected, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations, operationLabel,
+  api, events, connected, job, jobRef, recentJobs, setJob, setReportJob, refreshRuntime, refreshOperations, operationLabel,
 }: TrackedJobOptions) {
   const applyUpdate = useCallback((latest: Job) => {
     const current = jobRef.current;
@@ -53,41 +55,38 @@ export function useTrackedJob({
   useEffect(() => {
     if (!activeId || !connected) return;
     let stopped = false;
-    let timer = 0;
     let consecutiveFailures = 0;
     const current = () => !stopped && isActiveJob(jobRef.current) && jobRef.current.id === activeId;
-    const poll = async () => {
-      if (!current()) return;
-      let delay = 700;
+    const polling = pollEngine(events, 700, async () => {
+      if (!current()) return false;
       try {
         const latest = await api.job(activeId);
-        if (!current()) return;
+        if (!current()) return false;
         consecutiveFailures = 0;
         applyUpdate(latest);
       } catch (cause) {
-        if (!current()) return;
+        if (!current()) return false;
         if (isMissingResponse(cause)) {
           // The engine answered and has no such job, for example after a restart
           // on another data directory. Retrying would lock the workspace.
           setJob(null);
           notify('warning', 'This job is no longer on the engine.', 'Editing is available again. Check Inventory for a saved result.');
-          return;
+          return false;
         }
         // Studio is about to ask for a token. Signing in resumes this poll.
-        if (isUnauthorizedResponse(cause)) return;
-        delay = jobPollRetryDelay(++consecutiveFailures);
+        if (isUnauthorizedResponse(cause)) return false;
+        const delay = jobPollRetryDelay(++consecutiveFailures);
         if (consecutiveFailures === 1) {
           notify('warning', 'Job status unavailable. Retrying…', cause instanceof Error ? cause.message : undefined);
         }
+        return delay;
       }
-      if (current()) timer = window.setTimeout(poll, delay);
-    };
-    timer = window.setTimeout(poll, 300);
+    });
     return () => {
       stopped = true;
-      window.clearTimeout(timer);
+      polling.stop();
     };
-  }, [activeId, api, applyUpdate, connected, jobRef, setJob]);
+  }, [activeId, api, applyUpdate, connected, events, jobRef, setJob]);
 }
 
 function announceCompletion(latest: Job, operationLabel: (operation: string) => string) {

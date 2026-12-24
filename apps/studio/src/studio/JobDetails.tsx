@@ -4,6 +4,7 @@ import { notify } from './notify';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { isActiveJob, type MeshHarborApi } from './api';
+import { pollEngine, type EngineEvents } from './engine-events';
 import { jobStage, jobStateLabel, jobStepLabel } from './job-activity';
 import type { Job, JobCommand, JobStep } from './types';
 
@@ -46,8 +47,9 @@ function CommandDetails({ command, active }: { command: JobCommand; active: bool
   </div>;
 }
 
-export function JobDetails({ api, job, title, onClose, returnFocus }: {
+export function JobDetails({ api, events, job, title, onClose, returnFocus }: {
   api: MeshHarborApi;
+  events: EngineEvents;
   job: Job;
   title: string;
   onClose: () => void;
@@ -61,8 +63,7 @@ export function JobDetails({ api, job, title, onClose, returnFocus }: {
   const jobId = job.id;
   useEffect(() => {
     const request = new AbortController();
-    let timer = 0;
-    async function poll() {
+    const polling = pollEngine(events, 1500, async () => {
       try {
         const saved = await api.jobSteps(jobId, request.signal);
         if (!request.signal.aborted) {
@@ -71,13 +72,11 @@ export function JobDetails({ api, job, title, onClose, returnFocus }: {
         }
       } catch {
         if (!request.signal.aborted) setLogError(true);
-      } finally {
-        if (active && !request.signal.aborted) timer = window.setTimeout(poll, 1500);
       }
-    }
-    void poll();
-    return () => { request.abort(); window.clearTimeout(timer); };
-  }, [active, api, jobId, refresh]);
+      return active ? undefined : false;
+    });
+    return () => { request.abort(); polling.stop(); };
+  }, [active, api, events, jobId, refresh]);
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
     <DialogContent className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)] sm:max-w-2xl"
       onOpenAutoFocus={event => { event.preventDefault(); heading.current?.focus(); }}
