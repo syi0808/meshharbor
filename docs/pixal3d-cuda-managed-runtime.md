@@ -29,7 +29,9 @@ The upstream CUDA repository has dependency ranges but no committed `uv.lock`.
 On first explicit setup, uv resolves the pinned profile and upstream ranges and
 stores an app-private per-install lock under the local data directory. That
 provides repeatable installs for that data directory, but is **not** a
-repository-committed, cross-machine dependency lock. The optional `preprocess`
+repository-committed, cross-machine dependency lock. When a MeshHarbor update
+changes the ranges, the next setup updates that lock and keeps the versions that
+still fit. The optional `preprocess`
 and `camera` extras are omitted: inference uses `--no-rembg` and either a fixed
 single-view camera or explicit cameras for posed inputs. MoGe is not installed.
 
@@ -39,7 +41,10 @@ published atomically only after dependency sync, the PyTorch/CUDA doctor check,
 and package-version verification succeed. If any later setup step fails or is
 interrupted before successful publication, readiness stays false until a
 successful retry; model files in the isolated Hugging Face cache are not
-removed. Readiness accepts only a bounded JSON marker matching the reviewed
+removed. Readiness also becomes false when a MeshHarbor update changes the
+bundled dependency files, until the backend is installed again; downloaded
+weights are kept. Other changes to the bundled source are applied before the
+next generation. Readiness accepts only a bounded JSON marker matching the reviewed
 CUDA profile. It does not re-run the doctor or re-check the current driver.
 
 Connect a Hugging Face token through the local Studio setup panel, or use the

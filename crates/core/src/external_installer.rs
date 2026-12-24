@@ -29,14 +29,29 @@ const CHECKOUT_RECORD: &str = ".git/meshharbor-checkout";
 const IMAGE_REPO: &str = "microsoft/TRELLIS-image-large";
 const IMAGE_REVISION: &str = "25e0d31ffbebe4b5a97464dd851910efc3002d96";
 const TRIPOSG_PORT: &str = "src/mlx_agent/resources/ports/mlx-3d";
-const UTILS3D: &str =
-    "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8";
 const FLEXICUBES: &str = "815e075a2a400d06c48d94c347674344ed6ae5c5";
 const LATO_DINO_REVISION: &str = "7764ea0f912e53c92e82eb78a2a1631e92725fc8";
 const LATO_DINO_SHA256: &str = "36e4deffbaef061a2576705b0c36f93621e2ae20bf6274694821b0b492551b51";
 const LATO_DINO_URL: &str =
     "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_reg4_pretrain.pth";
 const LATO_OVOXEL_REVISION: &str = "75fbf0183001ed9876c8dbb35de6b68552ee08bd";
+
+/// The resolved packages of a backend. The `.in` file beside each list names
+/// what the backend needs directly; the command that resolves it again is at the
+/// top of the list. Versions are pinned, file hashes are not.
+fn requirements(id: &str) -> &'static str {
+    match id {
+        lato2::LATO2_IMAGE_BACKEND => include_str!("external_requirements/lato2-cuda.txt"),
+        lato2::LATO2_MLX_BACKEND => include_str!("external_requirements/lato2-mlx.txt"),
+        TRELLIS_TEXT_CUDA_ID => include_str!("external_requirements/trellis-text-cuda.txt"),
+        TRELLIS_TEXT_MLX_ID => include_str!("external_requirements/trellis-text-mlx.txt"),
+        "trellis2-cuda" => include_str!("external_requirements/trellis2-cuda.txt"),
+        "trellis2-mlx" => include_str!("external_requirements/trellis2-mlx.txt"),
+        "triposg-cuda" => include_str!("external_requirements/triposg-cuda.txt"),
+        "triposg-mlx" => include_str!("external_requirements/triposg-mlx.txt"),
+        _ => unreachable!("only catalog profiles have installers"),
+    }
+}
 
 struct Snapshot {
     repo: &'static str,
@@ -647,8 +662,18 @@ impl<'a> Installer<'a> {
         result
     }
 
+    /// Install the PyPI packages of a backend, including indirect ones, at the
+    /// versions they were resolved with.
+    fn install_requirements(&self, python: &Path, id: &str) -> CoreResult<()> {
+        let file = self.runtime.join("requirements.txt");
+        write_atomically(&file, requirements(id).as_bytes())?;
+        self.pip(python, &["-r", &file.to_string_lossy()])
+    }
+
     fn install_dependencies(&self, id: &str) -> CoreResult<()> {
         let python = self.runtime.join(".venv/bin/python");
+        // CUDA builds come from indexes that have no other versions of the
+        // packages in the requirement files, so they are installed separately.
         if id.ends_with("-cuda") {
             let torch = if id == TRELLIS_TEXT_CUDA_ID {
                 &[
@@ -668,178 +693,43 @@ impl<'a> Installer<'a> {
             };
             self.pip(&python, torch)?;
         }
+        self.install_requirements(&python, id)?;
         match id {
-            lato2::LATO2_MLX_BACKEND | lato2::LATO2_IMAGE_BACKEND => {
+            lato2::LATO2_IMAGE_BACKEND => {
                 self.pip(
                     &python,
                     &[
-                        "numpy<2",
-                        "scipy",
-                        "pillow",
-                        "trimesh==4.9.0",
-                        "tqdm",
-                        "einops",
-                        "timm",
-                        "transformers==4.57.6",
-                        "safetensors",
-                        "kornia",
-                        "huggingface-hub<1",
-                    ],
-                )?;
-                if id == lato2::LATO2_MLX_BACKEND {
-                    self.pip(
-                        &python,
-                        &["mlx==0.31.2", "torch==2.11.0", "torchvision==0.26.0"],
-                    )
-                } else {
-                    self.pip(
-                        &python,
-                        &[
-                            "spconv-cu124==2.3.8",
-                            "open3d==0.19.0",
-                            "setuptools",
-                            "wheel",
-                            "ninja",
-                        ],
-                    )?;
-                    self.pip(
-                        &python,
-                        &[
-                            "xformers==0.0.29.post2",
-                            "--index-url",
-                            "https://download.pytorch.org/whl/cu124",
-                        ],
-                    )?;
-                    self.pip(
-                        &python,
-                        &[
-                            "torch-scatter==2.1.2",
-                            "--only-binary=:all:",
-                            "--find-links",
-                            "https://data.pyg.org/whl/torch-2.6.0+cu124.html",
-                        ],
-                    )?;
-                    let voxels = self.runtime.join("voxel-source/o-voxel");
-                    self.pip(
-                        &python,
-                        &["--no-build-isolation", &voxels.to_string_lossy()],
-                    )
-                }
-            }
-            TRELLIS_TEXT_MLX_ID => self.pip(
-                &python,
-                &[
-                    "mlx==0.31.2",
-                    "numpy==2.5.5",
-                    "pillow==13.0.0",
-                    "tokenizers==0.21.4",
-                    "trimesh==5.2.1",
-                    "fast-simplification==0.1.13",
-                ],
-            ),
-            TRELLIS_TEXT_CUDA_ID => {
-                self.pip(
-                    &python,
-                    &[
-                        "numpy<2",
-                        "scipy",
-                        "pillow",
-                        "opencv-python-headless==4.11.0.86",
-                        "easydict",
-                        "tqdm",
-                        "plyfile",
-                        "open3d==0.19.0",
-                        "rembg[cpu]==2.0.65",
-                        "trimesh==4.9.0",
-                        "fast-simplification==0.1.13",
-                        "transformers==4.48.3",
-                        "safetensors",
-                        "spconv-cu120==2.3.6",
-                        UTILS3D,
+                        "xformers==0.0.29.post2",
+                        "--index-url",
+                        "https://download.pytorch.org/whl/cu124",
                     ],
                 )?;
                 self.pip(
                     &python,
                     &[
-                        "kaolin==0.16.0",
+                        "torch-scatter==2.1.2",
+                        "--only-binary=:all:",
                         "--find-links",
-                        "https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.4.0_cu121.html",
+                        "https://data.pyg.org/whl/torch-2.6.0+cu124.html",
                     ],
+                )?;
+                let voxels = self.runtime.join("voxel-source/o-voxel");
+                self.pip(
+                    &python,
+                    &["--no-build-isolation", &voxels.to_string_lossy()],
                 )
             }
-            "triposg-mlx" => self.pip(
+            TRELLIS_TEXT_CUDA_ID => self.pip(
                 &python,
                 &[
-                    "mlx==0.31.1",
-                    "numpy",
-                    "pillow",
-                    "scikit-image",
-                    "trimesh",
-                    "fast-simplification",
+                    "kaolin==0.16.0",
+                    "--find-links",
+                    "https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.4.0_cu121.html",
                 ],
             ),
-            "triposg-cuda" => {
-                self.pip(
-                    &python,
-                    &[
-                        "diffusers==0.32.2",
-                        "transformers==4.48.3",
-                        "einops",
-                        "huggingface-hub<1",
-                        "safetensors",
-                        "opencv-python-headless<4.12",
-                        "trimesh",
-                        "omegaconf",
-                        "scikit-image",
-                        "numpy<2",
-                        "peft==0.14.0",
-                        "jaxtyping",
-                        "typeguard",
-                        "pillow",
-                        "fast-simplification",
-                        "setuptools",
-                        "wheel",
-                        "ninja",
-                    ],
-                )?;
-                self.pip(&python, &["--no-build-isolation", "diso==0.1.4"])
-            }
+            "triposg-cuda" => self.pip(&python, &["--no-build-isolation", "diso==0.1.4"]),
             "trellis2-mlx" | "trellis2-cuda" => {
-                self.pip(
-                    &python,
-                    &[
-                        "numpy<2",
-                        "opencv-python-headless<4.12",
-                        "transformers>=4.40,<5",
-                        "huggingface-hub<1",
-                        "safetensors",
-                        "pillow",
-                        "easydict",
-                        "plyfile",
-                        "zstandard",
-                        "kornia",
-                        "timm",
-                        "trimesh",
-                        "xatlas",
-                        "fast-simplification",
-                        "pygltflib",
-                        "tqdm",
-                        "imageio",
-                        "imageio-ffmpeg",
-                        "scipy",
-                        "scikit-image",
-                        "einops",
-                        "setuptools",
-                        "wheel",
-                        "ninja",
-                        UTILS3D,
-                    ],
-                )?;
                 let native = if id == "trellis2-mlx" {
-                    self.pip(
-                        &python,
-                        &["torch==2.11.0", "torchvision==0.26.0", "mlx==0.31.2"],
-                    )?;
                     &[
                         "git+https://github.com/pedronaugusto/mtldiffrast.git@db3186be168a495f43ea095f7311a18a4de0a74c",
                         "git+https://github.com/pedronaugusto/mtlmesh.git@4a46faae8ab6def6f308c499e22a23020cdacd5b",
@@ -858,7 +748,7 @@ impl<'a> Installer<'a> {
                 let local = self.runtime.join("source/o-voxel");
                 self.pip(&python, &["--no-build-isolation", &local.to_string_lossy()])
             }
-            _ => unreachable!("only catalog profiles have installers"),
+            _ => Ok(()),
         }
     }
 
@@ -1135,6 +1025,70 @@ mkdir -p "$port" && echo pinned > "$port/pipeline.py"
         write_script(&runtime.join(".venv/bin/git"), "#!/bin/sh\nexit 128\n");
         assert!(prepare().is_err());
         assert!(ready());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn is_pinned(requirement: &str) -> bool {
+        let commit = |url: &str| {
+            url.rsplit_once('@').is_some_and(|(_, revision)| {
+                revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        };
+        requirement.contains("==") || (requirement.contains("git+https://") && commit(requirement))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_backend_installs_only_pinned_packages() {
+        let root = std::env::temp_dir().join(format!("meshharbor-pins-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("home")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        write_script(
+            &root.join("uv"),
+            r#"#!/bin/sh
+shift 4
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -r) command cat "$2" >> "$HOME/packages"; shift ;;
+        --index-url | --find-links) shift ;;
+        -* | "$PWD"/*) ;;
+        *) echo "$1" >> "$HOME/packages" ;;
+    esac
+    shift
+done
+"#,
+        );
+        let environment = ModelEnvironment::fixture(&root);
+        let installer = Installer::new(&root, &environment, JobExecution::default());
+        for profile in PROFILES {
+            installer.install_dependencies(profile.id).unwrap();
+            let packages = fs::read_to_string(root.join("home/packages")).unwrap();
+            fs::remove_file(root.join("home/packages")).unwrap();
+            let packages = packages
+                .lines()
+                .map(|line| line.split(" #").next().unwrap().trim())
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>();
+            assert!(packages.len() > 10, "{}", profile.id);
+            for package in &packages {
+                assert!(is_pinned(package), "{}: {package}", profile.id);
+            }
+            let names = packages
+                .iter()
+                .map(|package| package.split(['=', ' ', '@']).next().unwrap())
+                .collect::<BTreeSet<_>>();
+            let direct = fs::read_to_string(format!(
+                "{}/src/external_requirements/{}.in",
+                env!("CARGO_MANIFEST_DIR"),
+                profile.id
+            ))
+            .unwrap();
+            for requirement in direct.lines().filter(|line| !line.starts_with('#')) {
+                let name = requirement.split(['=', '<', '>', '[', ' ']).next().unwrap();
+                assert!(names.contains(name), "{}: {name}", profile.id);
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
