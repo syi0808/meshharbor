@@ -321,14 +321,19 @@ impl Lato2Runtime {
         if self.id == LATO2_MLX_BACKEND {
             let worker = work.join("lato2_mlx_worker.py");
             fs::write(&worker, include_bytes!("lato2_mlx/worker.py"))?;
-            fs::write(
-                work.join("mlx_kernels.py"),
-                include_bytes!("lato2_mlx/mlx_kernels.py"),
-            )?;
-            fs::write(
-                work.join("mesh_conditioning.py"),
-                include_bytes!("lato2_mlx/mesh_conditioning.py"),
-            )?;
+            // Modules the worker imports from its own directory.
+            for (name, source) in [
+                ("mlx_fallback.py", include_str!("mlx_fallback.py")),
+                ("mlx_kernels.py", include_str!("lato2_mlx/mlx_kernels.py")),
+                ("mlx_probes.py", include_str!("lato2_mlx/mlx_probes.py")),
+                ("mlx_patches.py", include_str!("lato2_mlx/mlx_patches.py")),
+                (
+                    "mesh_conditioning.py",
+                    include_str!("lato2_mlx/mesh_conditioning.py"),
+                ),
+            ] {
+                fs::write(work.join(name), source)?;
+            }
             inference.arg(worker);
         } else {
             inference.args(["-c", INFERENCE_ENTRY]);

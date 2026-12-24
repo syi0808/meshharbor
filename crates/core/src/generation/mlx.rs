@@ -32,7 +32,8 @@ pub(super) fn patch_flows(mut source: String) -> CoreResult<String> {
         &mut source,
         "def _generate(args, runtime):",
         &format!(
-            "{}\n{}\n{}\ndef _generate(args, runtime):",
+            "{}\n{}\n{}\n{}\ndef _generate(args, runtime):",
+            include_str!("../mlx_fallback.py"),
             include_str!("../pixal3d_mlx_flow.py"),
             include_str!("../pixal3d_mlx_structure.py"),
             include_str!("../pixal3d_mlx_transformer.py")
@@ -210,6 +211,7 @@ mod tests {
     fn transformer_overlay_is_scoped_to_the_four_sampler_calls() {
         let source = patch_flows(SOURCE.to_owned()).unwrap();
         assert_eq!(source.matches(", args, runtime.job_metadata, '").count(), 4);
+        assert!(source.contains("def _meshharbor_probe("));
         assert!(source.contains("        _meshharbor_accelerate(ss_flow, args, runtime.job_metadata, 'ss')\n        z_s = flow_euler_sample("));
         assert!(source.contains("        _meshharbor_accelerate(tex_flow, args, runtime.job_metadata, 'texture')\n        tex_slat = flow_euler_sample("));
         let site = "    hr_slat = flow_euler_sample(";
