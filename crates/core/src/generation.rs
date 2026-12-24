@@ -19,7 +19,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -29,6 +28,7 @@ use crate::{
     external_generation::{ExternalInput, ExternalProfile},
     generation_tuning,
     generation_views::PosedGenerationInput,
+    hash::sha256_hex,
     huggingface_access::DINO_REVISION,
     huggingface_download::{DINO_REPOSITORY, PIXAL_CHECKPOINTS, PIXAL_REPOSITORY, PIXAL_REVISION},
     inspect_asset,
@@ -561,10 +561,6 @@ fn has_only_pinned_snapshot(directory: &Path, revision: &str) -> bool {
 
 struct GenerationCommandReport {
     elapsed_ms: u128,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn validate_stored_source_image(

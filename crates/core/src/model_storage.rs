@@ -7,7 +7,7 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{CoreError, CoreResult, job_execution::JobExecution};
+use crate::{CoreError, CoreResult, hash::hex, job_execution::JobExecution};
 
 #[derive(Clone, Copy)]
 pub enum Pixal3dProfile {
@@ -210,7 +210,7 @@ pub(crate) fn weight_matches_sha(
         }
         sha.update(&buffer[..length]);
     }
-    Ok(format!("{:x}", sha.finalize()) == expected)
+    Ok(hex(&sha.finalize()) == expected)
 }
 
 pub(crate) fn model_path(path: PathBuf) -> PathBuf {

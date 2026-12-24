@@ -23,6 +23,7 @@ use crate::{
     QuadriFlowArchiveFormat, QuadriFlowManifestError, QuadriFlowPlatform,
     QuadriFlowReleaseArtifact, QuadriFlowReleaseManifest, bundled_quadriflow_release_manifest,
     command_env::{isolated_command, network_variables},
+    hash::hex,
     validate_quadriflow_release_manifest,
 };
 
@@ -727,7 +728,7 @@ fn extract_ustar(
             remaining -= amount as u64;
         }
         output.sync_all()?;
-        let digest = format!("{:x}", hasher.finalize());
+        let digest = hex(&hasher.finalize());
         if digest != expected_file.sha256 {
             return Err(archive_error("A payload SHA-256 digest did not match."));
         }
@@ -1265,7 +1266,7 @@ fn verify_file(
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(read == expected_size && format!("{:x}", hasher.finalize()) == expected_digest)
+    Ok(read == expected_size && hex(&hasher.finalize()) == expected_digest)
 }
 
 fn sync_directory(directory: &Path) {
@@ -1306,7 +1307,7 @@ mod tests {
     use super::*;
     use crate::{
         QuadriFlowArchive, QuadriFlowPayload, QuadriFlowPayloadFile, QuadriFlowSource,
-        QuadriFlowWorkflowEvidence,
+        QuadriFlowWorkflowEvidence, hash::sha256_hex,
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
@@ -1335,7 +1336,7 @@ mod tests {
     ) -> QuadriFlowReleaseManifest {
         let payload = |path: &str, bytes: &[u8]| QuadriFlowPayloadFile {
             path: path.into(),
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: sha256_hex(bytes),
             size_bytes: bytes.len() as u64,
         };
         let artifact = QuadriFlowReleaseArtifact {
@@ -1347,7 +1348,7 @@ mod tests {
                     "https://github.com/syi0808/meshharbor/releases/download/{tag}/{}",
                     platform.archive_filename_for_test()
                 ),
-                sha256: format!("{:x}", Sha256::digest(archive)),
+                sha256: sha256_hex(archive),
                 size_bytes: archive.len() as u64,
             },
             workflow: QuadriFlowWorkflowEvidence {
@@ -1640,7 +1641,7 @@ mod tests {
         assert_eq!(artifact.archive.sha256, expected_archive_sha256);
         let verified = verified_release_manifest(&manifest)
             .expect("the original candidate did not pass the product's signature policy");
-        assert_eq!(format!("{:x}", Sha256::digest(CUBE)), EXPECTED_CUBE_SHA256);
+        assert_eq!(sha256_hex(CUBE), EXPECTED_CUBE_SHA256);
 
         let temp = std::env::temp_dir()
             .canonicalize()
@@ -1758,11 +1759,11 @@ mod tests {
             "the test executable must still match its pin after running",
         );
         println!(
-            "local signed archive rehearsal for {:?}: {} quads, {} preview triangles, OBJ SHA-256 {:x}; no production install",
+            "local signed archive rehearsal for {:?}: {} quads, {} preview triangles, OBJ SHA-256 {}; no production install",
             platform,
             report.output_quads,
             report.preview_triangles,
-            Sha256::digest(obj),
+            sha256_hex(&obj),
         );
     }
 
@@ -2013,7 +2014,7 @@ mod tests {
             schema_version: ACTIVE_MARKER_SCHEMA,
             release_tag: "quadriflow-v1.0.0".into(),
             platform,
-            executable_sha256: format!("{:x}", Sha256::digest(b"unapproved")),
+            executable_sha256: sha256_hex(b"unapproved"),
         };
         append_active_marker(&root.0.join("backends/quadriflow/active"), &forged_marker).unwrap();
 

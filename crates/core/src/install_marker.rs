@@ -13,7 +13,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{CoreError, CoreResult, job_execution::JobExecution, model_storage::write_atomically};
+use crate::{
+    CoreError, CoreResult, hash::hex, job_execution::JobExecution, model_storage::write_atomically,
+};
 
 const FILE_NAME: &str = ".meshharbor-environment.json";
 const MAX_BYTES: u64 = 4096;
@@ -107,7 +109,7 @@ pub(crate) fn digest(inputs: &[&[u8]]) -> String {
         hash.update((input.len() as u64).to_le_bytes());
         hash.update(input);
     }
-    format!("{:x}", hash.finalize())
+    hex(&hash.finalize())
 }
 
 #[cfg(test)]

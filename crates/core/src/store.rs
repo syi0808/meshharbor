@@ -9,11 +9,10 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{AssetDescriptor, inspect_asset, job_execution::AssetJob};
+use crate::{AssetDescriptor, hash::sha256_hex, inspect_asset, job_execution::AssetJob};
 
 mod library;
 mod schema;
@@ -522,38 +521,20 @@ impl Store {
                 base.insert(key.clone(), value.clone());
             }
         }
-        let asset_digest = digest(bytes);
-        let artifact_path = self.artifact_path_for_hash(&asset_digest);
         // Stage large writes outside the SQLite lock, but don't expose any new
         // content-addressed file until the library transaction accepts this version.
-        let mut staged = vec![StagedArtifact::prepare(&artifact_path, bytes)?];
-
-        let mut additional_rows = Vec::with_capacity(additional_artifacts.len());
+        let primary = self.stage(bytes)?;
+        let mut additional = Vec::with_capacity(additional_artifacts.len());
         for (kind, mime_type, extra_bytes) in additional_artifacts {
             if kind.trim().is_empty() || mime_type.trim().is_empty() || extra_bytes.is_empty() {
                 return Err(CoreError::InvalidInput(
                     "Secondary artifacts require nonempty kind, MIME type, and bytes.".into(),
                 ));
             }
-            let extra_digest = digest(extra_bytes);
-            let extra_path = self.artifact_path_for_hash(&extra_digest);
-            staged.push(StagedArtifact::prepare(&extra_path, extra_bytes)?);
-            additional_rows.push((
-                format!("artifact_{}", Uuid::new_v4().simple()),
-                (*kind).to_string(),
-                (*mime_type).to_string(),
-                extra_digest,
-                extra_bytes.len() as i64,
-                extra_path
-                    .strip_prefix(&self.root)
-                    .expect("artifact below store")
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
+            additional.push((*kind, *mime_type, self.stage(extra_bytes)?));
         }
 
         let asset_id = format!("asset_{}", Uuid::new_v4().simple());
-        let artifact_id = format!("artifact_{}", Uuid::new_v4().simple());
         let created_at = timestamp()?;
         let metadata_json = serde_json::to_string(&metadata)?;
         let mut conn = lock(&self.connection);
@@ -644,7 +625,7 @@ impl Store {
                 safe_name,
                 descriptor.kind.as_str(),
                 descriptor.mime_type,
-                asset_digest,
+                primary.sha256,
                 bytes.len() as i64,
                 source_asset_id,
                 metadata_json,
@@ -653,35 +634,10 @@ impl Store {
                 model_version,
             ],
         )?;
-        transaction.execute(
-            "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                artifact_id,
-                asset_id,
-                artifact_kind,
-                asset_digest,
-                bytes.len() as i64,
-                descriptor.mime_type,
-                artifact_path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(),
-                created_at
-            ],
-        )?;
-        for (id, kind, mime_type, extra_digest, byte_size, storage_path) in additional_rows {
-            transaction.execute(
-                "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
-                    id,
-                    asset_id,
-                    kind,
-                    extra_digest,
-                    byte_size,
-                    mime_type,
-                    storage_path,
-                    created_at
-                ],
-            )?;
+        let primary = (artifact_kind, descriptor.mime_type, primary);
+        let files: Vec<_> = std::iter::once(primary).chain(additional).collect();
+        for (kind, mime_type, file) in &files {
+            self.insert_artifact(&transaction, &asset_id, kind, mime_type, file, &created_at)?;
         }
         if let Some(views) = views {
             for view in &views.references {
@@ -719,7 +675,7 @@ impl Store {
                 ));
             }
         }
-        for file in staged {
+        for (_, _, file) in files {
             file.publish()?;
         }
         transaction.commit()?;
@@ -744,9 +700,7 @@ impl Store {
         mime: &str,
         bytes: &[u8],
     ) -> CoreResult<()> {
-        let hash = digest(bytes);
-        let path = self.artifact_path_for_hash(&hash);
-        let staged = StagedArtifact::prepare(&path, bytes)?;
+        let staged = self.stage(bytes)?;
         let mut conn = lock(&self.connection);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if job_state_from_transaction(&tx, job)? != JobState::Running {
@@ -755,8 +709,7 @@ impl Store {
         let asset = Self::read_asset(&tx, asset_id)?
             .ok_or_else(|| CoreError::NotFound("The original model is missing.".into()))?;
         if !asset.artifacts.iter().any(|a| a.kind == "cloud_export") {
-            tx.execute("INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
-              VALUES (?1,?2,'cloud_export',?3,?4,?5,?6,?7)", params![format!("artifact_{}",Uuid::new_v4().simple()),asset_id,hash,bytes.len() as i64,mime,path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(),timestamp()?])?;
+            self.insert_artifact(&tx, asset_id, "cloud_export", mime, &staged, &timestamp()?)?;
             tx.execute("UPDATE assets SET metadata_json=json_set(metadata_json,'$.cloud_conversion_task_id',
                 (SELECT json_extract(parameters_json,'$.cloud_conversion_task_id') FROM jobs WHERE id=?2)) WHERE id=?1",params![asset_id,job])?;
             staged.publish()?;
@@ -777,24 +730,60 @@ impl Store {
                 "Asset '{asset_id}' was not found."
             )));
         }
-        let digest = digest(bytes);
-        let path = self.artifact_path_for_hash(&digest);
-        self.write_content_addressed(&path, bytes)?;
-        let id = format!("artifact_{}", Uuid::new_v4().simple());
+        let staged = self.stage(bytes)?;
+        let sha256 = staged.sha256.clone();
+        let mut conn = lock(&self.connection);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created_at = timestamp()?;
-        let conn = lock(&self.connection);
-        conn.execute(
-            "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![id, asset_id, kind, digest, bytes.len() as i64, mime_type, path.strip_prefix(&self.root).expect("artifact below store").to_string_lossy(), created_at],
+        let id = self.insert_artifact(
+            &transaction,
+            asset_id,
+            kind,
+            mime_type,
+            &staged,
+            &created_at,
         )?;
+        staged.publish()?;
+        transaction.commit()?;
         Ok(Artifact {
             id,
             kind: kind.to_string(),
-            sha256: digest,
+            sha256,
             byte_size: bytes.len() as u64,
             mime_type: mime_type.to_string(),
         })
+    }
+
+    fn insert_artifact(
+        &self,
+        transaction: &Transaction<'_>,
+        asset_id: &str,
+        kind: &str,
+        mime_type: &str,
+        file: &StagedArtifact<'_>,
+        created_at: &str,
+    ) -> CoreResult<String> {
+        let id = format!("artifact_{}", Uuid::new_v4().simple());
+        let storage_path = file
+            .destination
+            .strip_prefix(&self.root)
+            .expect("artifact below store")
+            .to_string_lossy();
+        transaction.execute(
+            "INSERT INTO artifacts (id,asset_id,kind,sha256,byte_size,mime_type,storage_path,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                asset_id,
+                kind,
+                file.sha256,
+                file.bytes.len() as i64,
+                mime_type,
+                storage_path,
+                created_at
+            ],
+        )?;
+        Ok(id)
     }
 
     pub fn get_asset(&self, id: &str) -> CoreResult<Option<Asset>> {
@@ -1231,9 +1220,7 @@ impl Store {
         if self.verify_stored_artifact(artifact)? {
             return Ok(());
         }
-        // The writer checks the payload SHA-256 against the original content
-        // key before staging, and cannot overwrite a concurrent writer.
-        self.write_content_addressed(&self.stored_path(&artifact.sha256)?, bytes)
+        self.restore_content(&artifact.sha256, bytes)
     }
 
     // A missing file is already gone. Never follow a symlink, including a
@@ -1644,8 +1631,22 @@ impl Store {
         self.artifact_root.join(&hash[..2]).join(hash)
     }
 
-    fn write_content_addressed(&self, path: &Path, bytes: &[u8]) -> CoreResult<()> {
-        StagedArtifact::prepare(path, bytes)?.publish()
+    /// Write bytes that must hash to an already recorded content key. Never
+    /// overwrites a concurrent writer.
+    fn restore_content(&self, sha256: &str, bytes: &[u8]) -> CoreResult<()> {
+        let staged = self.stage(bytes)?;
+        if staged.sha256 != sha256 {
+            return Err(CoreError::InvalidInput(
+                "The file content does not match its recorded SHA-256.".into(),
+            ));
+        }
+        staged.publish()
+    }
+
+    /// Hash the payload once and write it next to its content-addressed path.
+    fn stage<'a>(&self, bytes: &'a [u8]) -> CoreResult<StagedArtifact<'a>> {
+        let sha256 = sha256_hex(bytes);
+        StagedArtifact::prepare(self.artifact_path_for_hash(&sha256), sha256, bytes)
     }
 }
 
@@ -1665,13 +1666,7 @@ impl Drop for StagedArtifact<'_> {
 }
 
 impl<'a> StagedArtifact<'a> {
-    fn prepare(path: &Path, bytes: &'a [u8]) -> CoreResult<Self> {
-        let expected_sha256 = digest(bytes);
-        if path.file_name().and_then(|name| name.to_str()) != Some(expected_sha256.as_str()) {
-            return Err(CoreError::InvalidInput(
-                "Content-addressed artifact path must match the payload SHA-256.".into(),
-            ));
-        }
+    fn prepare(destination: PathBuf, sha256: String, bytes: &'a [u8]) -> CoreResult<Self> {
         if bytes.len() as u64 > MAX_STORED_ARTIFACT_BYTES {
             return Err(CoreError::InvalidInput(format!(
                 "Artifact exceeds the {} MiB storage limit.",
@@ -1679,20 +1674,20 @@ impl<'a> StagedArtifact<'a> {
             )));
         }
 
-        let parent = path.parent().expect("artifact has parent directory");
+        let parent = destination.parent().expect("artifact has parent directory");
         fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
         let mut staged = Self {
             temporary: None,
-            destination: path.to_owned(),
+            destination,
             bytes,
-            sha256: expected_sha256,
+            sha256,
         };
-        if path.exists() {
-            verify_existing_content_addressed(path, bytes, &staged.sha256)?;
+        if staged.destination.exists() {
+            verify_existing_content_addressed(&staged.destination, bytes, &staged.sha256)?;
             return Ok(staged);
         }
 
-        let temporary = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1766,7 +1761,7 @@ fn read_bounded_artifact_path(
 fn read_verified_artifact(path: &Path, artifact: &Artifact) -> CoreResult<Vec<u8>> {
     let description = format!("Artifact '{}'", artifact.id);
     let bytes = read_bounded_artifact_path(path, artifact.byte_size, &description)?;
-    if digest(&bytes) != artifact.sha256 {
+    if sha256_hex(&bytes) != artifact.sha256 {
         return Err(CoreError::Conflict(format!(
             "{description} failed SHA-256 verification; stored data may be corrupt."
         )));
@@ -1820,10 +1815,6 @@ fn valid_transition(current: &JobState, next: &JobState) -> bool {
             JobState::Succeeded | JobState::Failed | JobState::Cancelling | JobState::Cancelled
         ) | (JobState::Cancelling, JobState::Cancelled | JobState::Failed)
     )
-}
-
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn timestamp() -> CoreResult<String> {
@@ -2094,9 +2085,21 @@ mod tests {
         attach(b"duplicate").unwrap();
         store.request_job_cancellation(&job.id, false).unwrap();
         assert!(matches!(attach(b"cancelled"), Err(CoreError::Cancelled)));
-        assert!(store.artifact_path_for_hash(&digest(b"wanted")).exists());
-        assert!(!store.artifact_path_for_hash(&digest(b"duplicate")).exists());
-        assert!(!store.artifact_path_for_hash(&digest(b"cancelled")).exists());
+        assert!(
+            store
+                .artifact_path_for_hash(&sha256_hex(b"wanted"))
+                .exists()
+        );
+        assert!(
+            !store
+                .artifact_path_for_hash(&sha256_hex(b"duplicate"))
+                .exists()
+        );
+        assert!(
+            !store
+                .artifact_path_for_hash(&sha256_hex(b"cancelled"))
+                .exists()
+        );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2138,7 +2141,7 @@ mod tests {
             .unwrap();
         assert!(save(execution.begin_asset_commit(json!({})).unwrap().unwrap()).is_err());
         assert!(store.list_assets(10).unwrap().is_empty());
-        assert!(!store.artifact_path_for_hash(&digest(&mesh)).exists());
+        assert!(!store.artifact_path_for_hash(&sha256_hex(&mesh)).exists());
         store
             .connection
             .lock()

@@ -13,6 +13,7 @@ mod generation_tuning;
 mod generation_views;
 mod geosam2_install;
 mod glb;
+mod hash;
 mod huggingface_access;
 mod huggingface_browser;
 mod huggingface_download;
@@ -96,15 +97,8 @@ mod runtime_bundle_build_tests;
 
 #[cfg(test)]
 mod runtime_bundle_integrity_tests {
-    use sha2::{Digest, Sha256};
+    use crate::hash::sha256_hex;
     use std::collections::BTreeMap;
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
 
     #[test]
     fn compiled_runtime_assets_match_the_pinned_allowlist() {

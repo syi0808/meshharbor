@@ -8,8 +8,9 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::hash::sha256_hex;
 
 pub(crate) const PINNED_SOURCE_REPOSITORY: &str = "https://github.com/hjwdzh/QuadriFlow";
 pub(crate) const PINNED_SOURCE_COMMIT: &str = "810b7a0967c35b0dc85b4464e3835e26a756c967";
@@ -237,7 +238,7 @@ pub fn verify_quadriflow_payload_file(
     {
         return Err(QuadriFlowManifestError::PayloadDigest);
     }
-    let actual = format!("{:x}", Sha256::digest(bytes));
+    let actual = sha256_hex(bytes);
     if actual != expected_sha256 {
         return Err(QuadriFlowManifestError::PayloadDigest);
     }
@@ -313,7 +314,7 @@ fn validate_attestation_bundle_pin(
         || BASE64.encode(&bytes) != artifact.attestation_bundle_base64
         || bytes.len() as u64 != artifact.payload.provenance_signature.size_bytes
         || !valid_digest(&artifact.payload.provenance_signature.sha256)
-        || format!("{:x}", Sha256::digest(&bytes)) != artifact.payload.provenance_signature.sha256
+        || sha256_hex(&bytes) != artifact.payload.provenance_signature.sha256
     {
         return Err(QuadriFlowManifestError::AttestationBundle);
     }
@@ -411,7 +412,7 @@ mod tests {
                 provenance: payload_file("provenance.json"),
                 provenance_signature: QuadriFlowPayloadFile {
                     path: "provenance.sigstore.json".into(),
-                    sha256: format!("{:x}", Sha256::digest(attestation_bytes)),
+                    sha256: sha256_hex(attestation_bytes),
                     size_bytes: attestation_bytes.len() as u64,
                 },
             },
@@ -603,14 +604,14 @@ mod tests {
     #[test]
     fn verifies_exact_payload_size_and_digest() {
         let bytes = b"trusted-bytes";
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let digest = sha256_hex(bytes);
         assert!(verify_quadriflow_payload_file(bytes, bytes.len() as u64, &digest).is_ok());
         assert_eq!(
             verify_quadriflow_payload_file(bytes, bytes.len() as u64 + 1, &digest),
             Err(QuadriFlowManifestError::PayloadDigest)
         );
         assert_eq!(
-            verify_quadriflow_payload_file(b"", 0, &format!("{:x}", Sha256::digest(b""))),
+            verify_quadriflow_payload_file(b"", 0, &sha256_hex(b"")),
             Err(QuadriFlowManifestError::PayloadDigest)
         );
         assert_eq!(
