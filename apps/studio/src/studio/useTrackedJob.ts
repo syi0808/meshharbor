@@ -1,5 +1,5 @@
 import { useCallback, useEffect, type RefObject } from 'react';
-import { cancelJobNotice, isActiveJob, isMissingResponse, jobPollRetryDelay, type MeshHarborApi } from './api';
+import { cancelJobNotice, isActiveJob, isMissingResponse, isUnauthorizedResponse, jobPollRetryDelay, type MeshHarborApi } from './api';
 import { formatSize } from './inventory';
 import { notify } from './notify';
 import type { Job } from './types';
@@ -73,6 +73,8 @@ export function useTrackedJob({
           notify('warning', 'This job is no longer on the engine.', 'Editing is available again. Check Inventory for a saved result.');
           return;
         }
+        // Studio is about to ask for a token. Signing in resumes this poll.
+        if (isUnauthorizedResponse(cause)) return;
         delay = jobPollRetryDelay(++consecutiveFailures);
         if (consecutiveFailures === 1) {
           notify('warning', 'Job status unavailable. Retrying…', cause instanceof Error ? cause.message : undefined);

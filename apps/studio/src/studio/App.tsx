@@ -14,6 +14,7 @@ import {
   isActiveJob,
   isGenerationOperation,
   isMissingResponse,
+  isUnauthorizedResponse,
   jobReportMatchesAsset,
   jobResultCardModel,
   LatestRequestGuard,
@@ -46,6 +47,7 @@ import { Toaster } from '@/components/ui/sonner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { ActionButton } from './ActionButton';
+import { API_TOKEN_KEY, forgetApiToken, loadApiToken } from './api-token';
 import { BlenderExport } from './BlenderExport';
 import { ModelVersionHistory } from './ModelVersionHistory';
 import { AssetGalleryCard } from './AssetGalleryCard';
@@ -69,6 +71,7 @@ import { JobDetails } from './JobDetails';
 import { NotificationHistory } from './NotificationHistory';
 import { notify } from './notify';
 import { SettingsPage, settingsSectionFromPath, type RuntimeAction, type SettingsSection } from './SettingsPage';
+import { SignIn } from './SignIn';
 import { REPEAT_SUBMISSION_MS } from './submission-keys';
 import { applyStudioTheme, loadStudioTheme } from './theme';
 import { useWorkbenchSidebar, WorkbenchLayout } from './WorkbenchSidebar';
@@ -81,7 +84,7 @@ import { useRetopologyPreflight } from './useRetopologyPreflight';
 import { formatVersionSizes, shouldHighlightExport, type Inspector } from './workbench-state';
 import type { Artifact, Asset, GenerationInput, GenerationInputMode, GenerationViewMode, Job, MeshOperationId, ModelFormat, PosedViewMode, RuntimeBackendId } from './types';
 
-type Connection = 'disconnected' | 'connecting' | 'connected';
+type Connection = 'disconnected' | 'connecting' | 'connected' | 'signed-out';
 type AssetImportPurpose = 'library' | 'reference' | { mode: PosedViewMode; maxViews: number; index?: number };
 const viewLabels: Record<GenerationViewMode, string> = { single: '1 view', four: '4 views', six: '6 views', custom: 'Custom views' };
 const inputModeLabels: Record<GenerationInputMode, string> = { image: 'Image', text: 'Text' };
@@ -192,6 +195,8 @@ export function App() {
   }, []);
   // Set from the first failure until the engine answers again, including while reconnecting.
   const [engineAway, setEngineAway] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenExpired, setTokenExpired] = useState(false);
   const [connections, setConnections] = useState(0);
   // Called when a poll fails. One endpoint may be unavailable while the engine
   // is fine, so only an unanswered health check counts as a lost connection.
@@ -644,7 +649,7 @@ export function App() {
     }
   }, [api, installingBackend, quadriflowBackend?.install_available, refreshRuntime, refreshOperations]);
 
-  const connect = useCallback(async ({ announce = false, automatic = false } = {}) => {
+  const connect = useCallback(async ({ announce = false, automatic = false, tokenRefused = false } = {}) => {
     const request = connectionGuard.current.begin();
     historySelectionGuard.current.invalidate();
     invalidateFeed();
@@ -652,9 +657,18 @@ export function App() {
     setAssetPageLoading(true);
     setComparisonLoadingSide(null);
     updateConnection('connecting');
+    const hadToken = loadApiToken() !== null;
+    const signOut = (refused: boolean) => {
+      setAssetPageLoading(false);
+      setEngineAway(false);
+      setTokenExpired(refused);
+      updateConnection('signed-out');
+    };
     try {
-      await api.health();
+      const health = await api.health();
       if (!connectionGuard.current.isCurrent(request)) return;
+      setAuthRequired(health.auth_required === true);
+      if (health.auth_required && !hadToken) return signOut(tokenRefused);
       const assetPage = await api.assetPage(ASSET_PAGE_SIZE, null, toAssetPageFilters(assetFiltersRef.current));
       if (!connectionGuard.current.isCurrent(request)) return;
       setInventoryAssets(assetPage.items);
@@ -685,6 +699,7 @@ export function App() {
       if (announce) notify('success', 'Connected to the local engine.');
     } catch (cause) {
       if (!connectionGuard.current.isCurrent(request)) return;
+      if (isUnauthorizedResponse(cause) && hadToken) return signOut(true);
       setAssetPageLoading(false);
       updateConnection('disconnected');
       setEngineAway(true);
@@ -698,6 +713,34 @@ export function App() {
     void connect();
     return () => requests.invalidate();
   }, [connect]);
+  useEffect(() => {
+    let checking = false;
+    // The token expired or was refused, or the engine restarted and now needs one.
+    api.onUnauthorized = tokenRefused => {
+      if (checking || connectionRef.current !== 'connected') return;
+      checking = true;
+      void api.health().then(health => {
+        if (health.auth_required && connectionRef.current === 'connected') void connect({ tokenRefused });
+      }, () => undefined).finally(() => { checking = false; });
+    };
+    // Follow signing in or out in another tab.
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== API_TOKEN_KEY && event.key !== null) return;
+      const token = loadApiToken();
+      if (authRequired && (connectionRef.current === 'signed-out' ? token : connectionRef.current === 'connected' && !token)) void connect();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      api.onUnauthorized = null;
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [api, authRequired, connect]);
+  function forgetToken() {
+    forgetApiToken();
+    notify('info', 'API token forgotten.');
+    void connect();
+  }
+
   useEngineReconnect({
     connected: connection === 'connected',
     waiting: connection === 'disconnected' && engineAway,
@@ -1629,18 +1672,26 @@ export function App() {
     </aside>
   );
 
+  const toaster = <Toaster theme={theme} closeButton visibleToasts={3} containerAriaLabel="Notifications"
+        offset={{ right: 12, bottom: sidebar.narrow ? 80 : 12 }}
+        mobileOffset={{ left: 12, right: 12, bottom: 80 }} />;
+  if (connection === 'signed-out') {
+    return <EngineConnections value={connections}>
+      {toaster}
+      <SignIn api={api} expired={tokenExpired} onSignedIn={() => void connect()} />
+    </EngineConnections>;
+  }
+
   return (
     <EngineConnections value={connections}>
-      <Toaster theme={theme} closeButton visibleToasts={3} containerAriaLabel="Notifications"
-        offset={{ right: 12, bottom: sidebar.narrow ? 80 : 12 }}
-        mobileOffset={{ left: 12, right: 12, bottom: 80 }} />
+      {toaster}
       <SettingsPage api={api} section={settingsSection} backendId={settingsBackend} runtime={runtime} runtimeFailed={runtimeStatus.failed}
         connection={connection} busy={busy || isRunning || installingBackend}
         jobs={recentJobs} operationLabel={studioOperationLabel} onJobDetails={showJobDetails}
         theme={theme} onThemeChange={setTheme}
         onVisit={openSettings} onClose={closeSettings}
         onOpenJobs={() => openJobs()} onActivityChange={setSettingsActivity}
-        onReconnect={() => void connect({ announce: true })} onRefreshJobs={refreshRecentJobs} onRuntimeChange={runtimeStatus.update}
+        onReconnect={() => void connect({ announce: true })} onForgetToken={authRequired ? forgetToken : null} onRefreshJobs={refreshRecentJobs} onRuntimeChange={runtimeStatus.update}
         onRuntimeAction={runRuntimeAction} onSetupEnvironment={() => void startRuntimeAction(() => api.setupModelEnvironment())} />
       <div className={`${settingsSection ? 'hidden' : 'flex'} h-dvh min-w-0 flex-col overflow-hidden bg-background`} onDragOver={(event) => {
       if (!event.dataTransfer.types.includes('Files')) return;
