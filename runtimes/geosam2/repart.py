@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import sys
 import tempfile
 
@@ -48,6 +49,9 @@ def configure_upstream():
             kwargs["extra_cflags"] = [flag for flag in kwargs.get("extra_cflags", []) if flag != "-fopenmp"]
         return load_extension(name, *args, **kwargs)
 
+    # PyTorch leaves this directory unquoted in the linker command, and the default
+    # MeshHarbor data directory on macOS has a space in its name.
+    cpp_extension.TORCH_LIB_PATH = shlex.quote(cpp_extension.TORCH_LIB_PATH)
     cv2.imread = read_image
     cpp_extension.load = load_serial_voting
 
