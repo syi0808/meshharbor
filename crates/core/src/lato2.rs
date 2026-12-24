@@ -19,7 +19,7 @@ use crate::{
     command_env::{inherited, isolated_command, path_with},
     external_generation::ExternalProfile,
     glb::encode_triangle_geometry_glb,
-    job_execution::JobExecution,
+    job_execution::{JobExecution, redact},
     operation::map_atlas_bake_error,
     retopology::{RemeshRequest, RemeshResponse, validate_remesh_response},
 };
@@ -392,16 +392,16 @@ impl Lato2Runtime {
             .arg(seed.to_string())
             .arg("--vert_num")
             .arg(target_vertices.to_string());
-        execution
+        let log = execution
             .with_timeout(Duration::from_secs(if self.id == LATO2_MLX_BACKEND {
                 1200
             } else {
                 600
             }))
-            .visible(inference, "LATO.2 image inference failed")?;
+            .visible_output(inference, "LATO.2 image inference failed")?;
 
         execution.stage("validate_lato2_topology")?;
-        let mut geometry = load_prediction(&predictions)?;
+        let mut geometry = load_prediction(&predictions, &log, execution)?;
         orient_closed_mesh(&mut geometry)?;
         let request = RemeshRequest {
             protocol_version: 1,
@@ -458,16 +458,16 @@ impl Lato2Runtime {
             .arg(options.seed.to_string())
             .arg("--vert_num")
             .arg(conditioning_vertices.to_string());
-        execution
+        let log = execution
             .with_timeout(Duration::from_secs(if self.id == LATO2_MLX_BACKEND {
                 900
             } else {
                 300
             }))
-            .visible(inference, "LATO.2 inference failed")?;
+            .visible_output(inference, "LATO.2 inference failed")?;
 
         execution.stage("validate_lato2_topology")?;
-        let mut geometry = load_prediction(&predictions)?;
+        let mut geometry = load_prediction(&predictions, &log, execution)?;
         let output_triangles = geometry.indices.len() / 3;
         orient_closed_mesh(&mut geometry)?;
         let request = RemeshRequest {
@@ -717,9 +717,73 @@ fn bad_prediction(reason: impl std::fmt::Display) -> CoreError {
     CoreError::OperationUnavailable(format!("LATO.2 output rejected: {reason}."))
 }
 
-fn load_prediction(predictions: &Path) -> CoreResult<RemeshResponse> {
-    let obj = read_bounded(&predictions.join("source_pred.obj"), MAX_OBJ_BYTES)?;
+/// The upstream scripts log a failed sample and still exit successfully, so a
+/// missing mesh is explained by the last problem in their output.
+fn load_prediction(
+    predictions: &Path,
+    log: &[u8],
+    execution: JobExecution<'_>,
+) -> CoreResult<RemeshResponse> {
+    let path = predictions.join("source_pred.obj");
+    if let Err(error) = fs::symlink_metadata(&path)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(match reported_problem(&String::from_utf8_lossy(log)) {
+            Some(problem) => CoreError::OperationUnavailable(format!(
+                "LATO.2 finished without a mesh. The worker reported: {problem}"
+            )),
+            None => CoreError::OperationUnavailable(format!(
+                "LATO.2 finished without a mesh. {}",
+                execution.output_hint()
+            )),
+        });
+    }
+    let obj = read_bounded(&path, MAX_OBJ_BYTES)?;
     parse_prediction(std::str::from_utf8(&obj).map_err(|_| bad_prediction("invalid OBJ text"))?)
+}
+
+/// The last error, or without one the last warning, of the upstream logger. Its
+/// lines look like `[E|12:30:00|scripts.e2e_inference:245] message`, with
+/// terminal colours around the level.
+fn reported_problem(log: &str) -> Option<String> {
+    const MAX_CHARS: usize = 400;
+    let mut warning = None;
+    for line in log.lines().rev() {
+        let line = without_terminal_colours(line);
+        let Some((level, rest)) = line
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|line| line.split_once('|'))
+        else {
+            continue;
+        };
+        let Some((_, message)) = rest.split_once("] ") else {
+            continue;
+        };
+        let message = || {
+            let message = redact(message.trim());
+            match message.char_indices().nth(MAX_CHARS) {
+                Some((end, _)) => format!("{}…", &message[..end]),
+                None => message,
+            }
+        };
+        match level {
+            "E" | "F" => return Some(message()),
+            "W" => warning = warning.or_else(|| Some(message())),
+            _ => {}
+        }
+    }
+    warning
+}
+
+fn without_terminal_colours(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, sequence)) = rest.split_once("\u{1b}[") {
+        plain.push_str(before);
+        rest = sequence.split_once('m').map_or("", |(_, after)| after);
+    }
+    plain + rest
 }
 
 fn parse_prediction(obj: &str) -> CoreResult<RemeshResponse> {
@@ -970,5 +1034,71 @@ mod tests {
             parse_prediction(&large_obj).unwrap().indices.len() / 3,
             20_004
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_exits_cleanly_without_a_mesh_reports_its_last_problem() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("meshharbor-lato2-log-{}", Uuid::new_v4()));
+        let store = crate::Store::open(&root).unwrap();
+        let python = root.join("python");
+        fs::write(
+            &python,
+            r#"#!/bin/sh
+printf '[\033[1m\033[35mE\033[0m|12:00:00|scripts.image_e2e_inference:100] source: FAILED: bad token hf_abcdefghijklmnopqrst\n'
+printf '[\033[1m\033[33mW\033[0m|12:00:01|scripts.image_e2e_inference:200] source: a later warning\n'
+printf '[\033[1m\033[32mI\033[0m|12:00:02|scripts.image_e2e_inference:300] done: 0 ok, 0 without topology, 1 failed\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        let image = root.join("input.png");
+        fs::write(&image, "png").unwrap();
+        let runtime = Lato2Runtime {
+            id: LATO2_IMAGE_BACKEND,
+            checkout: root.clone(),
+            python,
+            weights: root.join("weights"),
+            home: Some(root.join("home")),
+        };
+        let generate = |execution| {
+            runtime
+                .generate_image(&image, &root.join("result.glb"), 2000, 1, execution)
+                .unwrap_err()
+                .to_string()
+        };
+        let job = store
+            .create_running_job("model.generate", None, &serde_json::json!({}))
+            .unwrap();
+        let error = generate(JobExecution::for_job(&store, &job.id));
+        assert!(
+            error.ends_with(
+                "LATO.2 finished without a mesh. The worker reported: source: FAILED: bad token [redacted]"
+            ),
+            "{error}"
+        );
+        // Without a job, the worker wrote to the terminal instead.
+        let error = generate(JobExecution::default());
+        assert!(error.ends_with("See the command output above."), "{error}");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reported_problem_prefers_errors_and_falls_back_to_warnings() {
+        let warning = "[\u{1b}[1m\u{1b}[33mW\u{1b}[0m|1|m:2] source: only 2 generated vertices; skipping topology.";
+        assert_eq!(
+            reported_problem(&format!("{warning}\n[I|1|m:3] done")).unwrap(),
+            "source: only 2 generated vertices; skipping topology."
+        );
+        assert_eq!(
+            reported_problem(&format!("[E|1|m:1] first\n[E|1|m:1] last\n{warning}")).unwrap(),
+            "last"
+        );
+        assert_eq!(reported_problem("LATO.2 MLX loaded vflow.pt\n"), None);
+        let long = format!("[E|1|m:1] {}", "가".repeat(500));
+        assert_eq!(reported_problem(&long).unwrap().chars().count(), 401);
     }
 }

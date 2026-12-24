@@ -113,27 +113,45 @@ impl<'a> JobExecution<'a> {
     }
 
     pub(crate) fn status(self, command: &mut Command) -> CoreResult<ExitStatus> {
+        self.show(command).map(|output| output.status)
+    }
+
+    /// Run a command whose output goes to the job log, or else to the terminal.
+    fn show(self, command: &mut Command) -> CoreResult<CommandOutput> {
         if self.is_tracked() || self.1.is_some() {
             command.stdin(Stdio::null());
             finished(self.run(command, self.is_tracked(), None, &mut |_| Ok(()))?)
-                .map(|output| output.status)
         } else {
-            Ok(command.status()?)
+            Ok(CommandOutput {
+                status: command.status()?,
+                stdout: Vec::new(),
+            })
         }
     }
 
-    pub(crate) fn visible(self, mut command: Command, failure_prefix: &str) -> CoreResult<()> {
-        let status = self.status(&mut command).map_err(|error| match error {
-            CoreError::Cancelled => error,
-            _ => CoreError::OperationUnavailable(format!("{failure_prefix}: {error}")),
-        })?;
+    pub(crate) fn visible(self, command: Command, failure_prefix: &str) -> CoreResult<()> {
+        self.visible_output(command, failure_prefix).map(drop)
+    }
+
+    /// Like [`Self::visible`], and returns the end of standard output if it was
+    /// captured for the job log.
+    pub(crate) fn visible_output(
+        self,
+        mut command: Command,
+        failure_prefix: &str,
+    ) -> CoreResult<Vec<u8>> {
+        let CommandOutput { status, stdout } =
+            self.show(&mut command).map_err(|error| match error {
+                CoreError::Cancelled => error,
+                _ => CoreError::OperationUnavailable(format!("{failure_prefix}: {error}")),
+            })?;
         if !status.success() {
             return Err(CoreError::OperationUnavailable(format!(
                 "{failure_prefix} ({status}). {}",
                 self.output_hint()
             )));
         }
-        Ok(())
+        Ok(stdout)
     }
 
     pub(crate) fn capture(self, command: &mut Command, failure_prefix: &str) -> CoreResult<String> {
@@ -527,7 +545,7 @@ impl CommandTrace<'_> {
     }
 }
 
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let mut sanitized = String::new();
     for line in text.split_inclusive(['\n', '\r']) {
         let lower = line.to_ascii_lowercase();
