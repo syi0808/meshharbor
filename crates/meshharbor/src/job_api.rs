@@ -8,8 +8,8 @@ use axum::{
     response::IntoResponse,
 };
 use meshharbor_core::{
-    CoreError, GenerationInput, GenerationOptions, MODEL_GENERATION_OPERATION, OperationCore,
-    RuntimeJobKind,
+    CoreError, GenerationInput, GenerationOptions, MODEL_GENERATION_OPERATION, MeshOperation,
+    OperationCore, RuntimeJobKind,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -22,73 +22,6 @@ use crate::{
     runtime_api::{acquire_generation_runtime_lock, acquire_runtime_write_lock},
     server::{ApiError, AppState, RuntimeDiscovery, blocking},
 };
-
-pub(crate) async fn api_simplify(
-    State(state): State<AppState>,
-    Path(asset_id): Path<String>,
-    Json(body): Json<actions::SimplifyMesh>,
-) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
-    let job = blocking(move || {
-        start_simplify_job(
-            state.core,
-            state.scheduler,
-            &asset_id,
-            body.target_triangles,
-            body.max_error,
-        )
-    })
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
-}
-
-macro_rules! mesh_endpoint {
-    ($name:ident, $options:ty, $operation:expr) => {
-        pub(crate) async fn $name(
-            State(state): State<AppState>,
-            Path(asset_id): Path<String>,
-            Json(body): Json<$options>,
-        ) -> Result<(StatusCode, Json<meshharbor_core::Job>), ApiError> {
-            let parameters = serde_json::to_value(body).map_err(CoreError::from)?;
-            let job = blocking(move || {
-                start_mesh_operation_job(
-                    state.core,
-                    state.scheduler,
-                    &asset_id,
-                    $operation,
-                    parameters,
-                )
-            })
-            .await?;
-            Ok((StatusCode::ACCEPTED, Json(job)))
-        }
-    };
-}
-
-mesh_endpoint!(api_cleanup, actions::CleanupMesh, "mesh.cleanup");
-
-mesh_endpoint!(api_voxel_remesh, actions::VoxelRemesh, "mesh.voxel_remesh");
-
-mesh_endpoint!(api_unwrap_uv, actions::UnwrapUv, "uv.unwrap");
-
-mesh_endpoint!(
-    api_optimize_rendering,
-    actions::OptimizeRendering,
-    "render.optimize"
-);
-
-mesh_endpoint!(api_compress, actions::CompressMesh, "mesh.compress");
-
-mesh_endpoint!(
-    api_retopology,
-    meshharbor_core::QuadRetopologyOptions,
-    "mesh.retopology"
-);
-
-mesh_endpoint!(
-    api_lato2_retopology,
-    actions::RetopologizeLato2,
-    meshharbor_core::LATO2_OPERATION
-);
 
 pub(crate) async fn api_generate_model(
     State(state): State<AppState>,
@@ -141,7 +74,8 @@ pub(crate) async fn api_retry_job(
     }
     if saved.operation.starts_with("runtime.")
         || meshharbor_core::is_generation_operation(&saved.operation)
-        || saved.operation == meshharbor_core::LATO2_OPERATION
+        || MeshOperation::from_id(&saved.operation)
+            .is_some_and(MeshOperation::uses_generation_runtime)
     {
         discovery.wait().await;
     }
@@ -191,46 +125,27 @@ fn retry_job(
         if let Some(parameters) = parameters.as_object_mut() {
             parameters.remove("input_mode");
         }
-        match saved.operation.as_str() {
-            MODEL_GENERATION_OPERATION => {
-                let options = serde_json::from_value(parameters).map_err(CoreError::from)?;
-                start_generation_job(
-                    state.core,
-                    state.scheduler,
-                    GenerationInput::Image { asset_id },
-                    options,
-                    None,
-                )?
-            }
-            "mesh.simplify" => {
-                let options: actions::SimplifyMesh =
-                    serde_json::from_value(parameters).map_err(CoreError::from)?;
-                start_simplify_job(
-                    state.core,
-                    state.scheduler,
-                    &asset_id,
-                    options.target_triangles,
-                    options.max_error,
-                )?
-            }
-            operation @ ("mesh.cleanup"
-            | "mesh.voxel_remesh"
-            | "uv.unwrap"
-            | "render.optimize"
-            | "mesh.compress"
-            | "mesh.retopology"
-            | meshharbor_core::LATO2_OPERATION) => start_mesh_operation_job(
+        if saved.operation == MODEL_GENERATION_OPERATION {
+            let options = serde_json::from_value(parameters).map_err(CoreError::from)?;
+            start_generation_job(
+                state.core,
+                state.scheduler,
+                GenerationInput::Image { asset_id },
+                options,
+                None,
+            )?
+        } else if let Some(operation) = MeshOperation::from_id(&saved.operation) {
+            start_mesh_operation_job(
                 state.core,
                 state.scheduler,
                 &asset_id,
                 operation,
                 parameters,
-            )?,
-            _ => {
-                return Err(CoreError::OperationUnavailable(
-                    "This recorded operation is no longer available for retry.".into(),
-                ));
-            }
+            )?
+        } else {
+            return Err(CoreError::OperationUnavailable(
+                "This recorded operation is no longer available for retry.".into(),
+            ));
         }
     };
     Ok(job)
@@ -379,72 +294,32 @@ fn finish_asset_worker(
     }
 }
 
-pub(crate) fn start_simplify_job(
-    core: OperationCore,
-    scheduler: Arc<JobScheduler>,
-    asset_id: &str,
-    target_triangles: u64,
-    max_error: f32,
-) -> Result<meshharbor_core::Job, CoreError> {
-    let source = core.check_simplify_asset(asset_id, target_triangles, max_error)?;
-    let (job, reserved) = scheduler.submit_mesh(
-        core.store(),
-        "mesh.simplify",
-        &source,
-        &json!({"target_triangles":target_triangles,"max_error":max_error}),
-    )?;
-    let job_id = job.id.clone();
-    let worker_asset_id = asset_id.to_owned();
-    tokio::spawn(async move {
-        let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
-            return;
-        };
-        let worker_core = core.clone();
-        let worker_job_id = job_id.clone();
-        let result = task::spawn_blocking(move || {
-            worker_core.simplify_asset_for_job(
-                &worker_asset_id,
-                target_triangles,
-                max_error,
-                &worker_job_id,
-            )?;
-            Ok(())
-        })
-        .await;
-        finish_asset_worker(&core, &job_id, result);
-        drop(permit);
-    });
-    Ok(job)
-}
-
 pub(crate) fn start_mesh_operation_job(
     core: OperationCore,
     scheduler: Arc<JobScheduler>,
     asset_id: &str,
-    operation: &str,
+    operation: MeshOperation,
     parameters: Value,
 ) -> Result<meshharbor_core::Job, CoreError> {
-    core.check_mesh_operation(operation, &parameters)?;
-    let source = core.mesh_processing_source(asset_id, operation)?;
+    let source = core.check_mesh_operation(asset_id, operation, &parameters)?;
     let (job, reserved) = scheduler.submit_mesh(core.store(), operation, &source, &parameters)?;
     let job_id = job.id.clone();
-    let worker_operation = operation.to_string();
     let worker_asset_id = asset_id.to_owned();
     tokio::spawn(async move {
         let Some(permit) = scheduler.start(core.store(), &job_id, reserved).await else {
             return;
         };
         let worker_core = core.clone();
-        let worker_parameters = parameters;
         let worker_job_id = job_id.clone();
         let result = task::spawn_blocking(move || {
-            let _runtime_lock = (worker_operation == meshharbor_core::LATO2_OPERATION)
+            let _runtime_lock = operation
+                .uses_generation_runtime()
                 .then(|| acquire_generation_runtime_lock(worker_core.store().root()))
                 .transpose()?;
             worker_core.process_mesh_asset_for_job(
                 &worker_asset_id,
-                &worker_operation,
-                worker_parameters,
+                operation,
+                parameters,
                 &worker_job_id,
             )?;
             Ok(())

@@ -9,9 +9,9 @@ use axum::{
     routing::get,
 };
 use meshharbor_core::{
-    Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, ModelVersionPage,
-    OperationDescriptor, QuadRetopologyOptions, QuadRetopologyPreflight, QuadriFlowBackendStatus,
-    QuadriFlowInstallResult,
+    Asset, AssetPage, HuggingFaceAccess, HuggingFaceConnection, Job, JobStep, MeshOperation,
+    ModelVersionPage, OperationDescriptor, QuadRetopologyOptions, QuadRetopologyPreflight,
+    QuadriFlowBackendStatus, QuadriFlowInstallResult,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use utoipa_swagger_ui::Config;
 use crate::{
     actions, asset_export, blender_bridge, browser_login, cloud_generation,
     job_api::{CancelJobQuery, GenerationQueueSwap, JobHistoryQuery},
-    library,
+    library, mesh_api,
     runtime_api::{
         EnvironmentSetupConfirmation, HuggingFaceConnectionRequest, RuntimeRemovalConfirmation,
     },
@@ -239,42 +239,7 @@ fn document() -> Value {
         ]),
     )
     .body::<asset_export::ExportRequest>();
-    api.post::<Job>(
-        "/assets/{asset_id}/simplify",
-        "Queue mesh simplification",
-        202,
-    )
-    .body::<actions::SimplifyMesh>();
-    api.post::<Job>("/assets/{asset_id}/cleanup", "Queue mesh cleanup", 202)
-        .body::<actions::CleanupMesh>();
-    api.post::<Job>(
-        "/assets/{asset_id}/voxel-remesh",
-        "Queue voxel remeshing",
-        202,
-    )
-    .body::<actions::VoxelRemesh>();
-    api.post::<Job>("/assets/{asset_id}/unwrap-uv", "Queue UV atlas rebake", 202)
-        .body::<actions::UnwrapUv>();
-    api.post::<Job>(
-        "/assets/{asset_id}/optimize-rendering",
-        "Queue render-order optimization",
-        202,
-    )
-    .body::<actions::OptimizeRendering>();
-    api.post::<Job>("/assets/{asset_id}/compress", "Queue mesh compression", 202)
-        .body::<actions::CompressMesh>();
-    api.post::<Job>(
-        "/assets/{asset_id}/retopology",
-        "Queue QuadriFlow retopology",
-        202,
-    )
-    .body::<QuadRetopologyOptions>();
-    api.post::<Job>(
-        "/assets/{asset_id}/retopology-lato2",
-        "Queue LATO.2 retopology",
-        202,
-    )
-    .body::<actions::RetopologizeLato2>();
+    mesh_api::visit(&mut api);
     api.post::<QuadRetopologyPreflight>(
         "/assets/{asset_id}/retopology-preflight",
         "Check mesh eligibility for QuadriFlow",
@@ -517,6 +482,13 @@ impl ApiDocument {
 struct Operation<'a> {
     operation: &'a mut Value,
     schemas: &'a mut SchemaGenerator,
+}
+
+impl mesh_api::Visitor for ApiDocument {
+    fn route<Options: JsonSchema>(&mut self, operation: MeshOperation, summary: &str) {
+        let path = format!("/assets/{{asset_id}}/{}", mesh_api::segment(operation));
+        self.post::<Job>(&path, summary, 202).body::<Options>();
+    }
 }
 
 impl Operation<'_> {

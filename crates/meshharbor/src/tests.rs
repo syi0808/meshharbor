@@ -10,7 +10,8 @@ use crate::{
     output_files::*, runtime_api::*, server::*, studio::*,
 };
 use meshharbor_core::{
-    CoreError, MODEL_GENERATION_OPERATION, OperationCore, RuntimeDoctor, RuntimeJobKind,
+    CoreError, MODEL_GENERATION_OPERATION, MeshOperation, OperationCore, RuntimeDoctor,
+    RuntimeJobKind,
 };
 
 pub(super) fn minimal_png() -> Vec<u8> {
@@ -748,12 +749,20 @@ fn process_mesh_cli_parses_uv_and_render_settings_with_bounds() {
 #[test]
 fn process_mesh_cli_settings_are_operation_scoped_and_forwarded() {
     assert!(
-        validate_process_mesh_cli_options("mesh.cleanup", Some(100), false, None, None, None, None)
-            .is_err()
+        validate_process_mesh_cli_options(
+            MeshOperation::Cleanup,
+            Some(100),
+            false,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err()
     );
     assert!(
         validate_process_mesh_cli_options(
-            "mesh.cleanup",
+            MeshOperation::Cleanup,
             None,
             false,
             Some(2048),
@@ -764,12 +773,20 @@ fn process_mesh_cli_settings_are_operation_scoped_and_forwarded() {
         .is_err()
     );
     assert!(
-        validate_process_mesh_cli_options("mesh.cleanup", None, false, None, None, None, Some(1.2))
-            .is_err()
+        validate_process_mesh_cli_options(
+            MeshOperation::Cleanup,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(1.2)
+        )
+        .is_err()
     );
     assert!(
         validate_process_mesh_cli_options(
-            "uv.unwrap",
+            MeshOperation::UnwrapUv,
             None,
             false,
             Some(2048),
@@ -780,12 +797,20 @@ fn process_mesh_cli_settings_are_operation_scoped_and_forwarded() {
         .is_ok()
     );
     assert!(
-        validate_process_mesh_cli_options("uv.unwrap", None, false, None, Some(80), None, None)
-            .is_err()
+        validate_process_mesh_cli_options(
+            MeshOperation::UnwrapUv,
+            None,
+            false,
+            None,
+            Some(80),
+            None,
+            None
+        )
+        .is_err()
     );
     assert!(
         validate_process_mesh_cli_options(
-            "mesh.voxel_remesh",
+            MeshOperation::VoxelRemesh,
             None,
             false,
             None,
@@ -797,7 +822,7 @@ fn process_mesh_cli_settings_are_operation_scoped_and_forwarded() {
     );
     assert!(
         validate_process_mesh_cli_options(
-            "render.optimize",
+            MeshOperation::OptimizeRendering,
             None,
             false,
             None,
@@ -808,20 +833,37 @@ fn process_mesh_cli_settings_are_operation_scoped_and_forwarded() {
         .is_ok()
     );
 
-    let automatic = process_mesh_cli_parameters("mesh.retopology", None, None, None, None, None);
+    let automatic =
+        process_mesh_cli_parameters(MeshOperation::Retopology, None, None, None, None, None);
     assert_eq!(automatic, json!({}));
-    let targeted = process_mesh_cli_parameters("mesh.retopology", Some(12), None, None, None, None);
+    let targeted =
+        process_mesh_cli_parameters(MeshOperation::Retopology, Some(12), None, None, None, None);
     assert_eq!(targeted, json!({"target_quads": 12}));
-    let uv_defaults = process_mesh_cli_parameters("uv.unwrap", None, None, None, None, None);
+    let uv_defaults =
+        process_mesh_cli_parameters(MeshOperation::UnwrapUv, None, None, None, None, None);
     assert_eq!(uv_defaults["resolution"], 1024);
     assert_eq!(uv_defaults["padding"], 8);
-    let uv_custom =
-        process_mesh_cli_parameters("uv.unwrap", None, Some(2048), None, Some(12), None);
+    let uv_custom = process_mesh_cli_parameters(
+        MeshOperation::UnwrapUv,
+        None,
+        Some(2048),
+        None,
+        Some(12),
+        None,
+    );
     assert_eq!(uv_custom["resolution"], 2048);
     assert_eq!(uv_custom["padding"], 12);
-    let voxel = process_mesh_cli_parameters("mesh.voxel_remesh", None, None, Some(80), None, None);
+    let voxel =
+        process_mesh_cli_parameters(MeshOperation::VoxelRemesh, None, None, Some(80), None, None);
     assert_eq!(voxel, json!({"resolution": 80}));
-    let render = process_mesh_cli_parameters("render.optimize", None, None, None, None, Some(1.2));
+    let render = process_mesh_cli_parameters(
+        MeshOperation::OptimizeRendering,
+        None,
+        None,
+        None,
+        None,
+        Some(1.2),
+    );
     let forwarded_threshold = render["overdraw_threshold"].as_f64().unwrap();
     assert!((forwarded_threshold - 1.2).abs() < 0.000001);
 }
@@ -1941,12 +1983,12 @@ async fn unreachable_simplification_limit_fails_the_job_without_creating_an_asse
     let source = core
         .import_asset("square.glb", &minimal_triangle_glb())
         .unwrap();
-    let submitted = start_simplify_job(
+    let submitted = start_mesh_operation_job(
         core.clone(),
         Arc::new(JobScheduler::default()),
         &source.id,
-        1,
-        1.0,
+        MeshOperation::Simplify,
+        json!({"target_triangles": 1, "max_error": 1.0}),
     )
     .unwrap();
     let mut job = submitted;

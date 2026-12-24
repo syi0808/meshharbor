@@ -5,7 +5,8 @@ use std::{
 
 use axum::http::HeaderMap;
 use meshharbor_core::{
-    CoreError, Job, JobState, MODEL_GENERATION_OPERATION, Store, is_generation_operation,
+    CoreError, Job, JobState, MODEL_GENERATION_OPERATION, MeshOperation, Store,
+    is_generation_operation,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -41,11 +42,9 @@ impl Work {
         )
     }
 
-    fn edit(operation: &str, source: &meshharbor_core::Asset) -> Self {
-        if matches!(
-            operation,
-            "mesh.cleanup" | "mesh.simplify" | "render.optimize" | "mesh.compress"
-        ) && source.byte_size <= SMALL_EDIT_BYTES
+    fn edit(operation: MeshOperation, source: &meshharbor_core::Asset) -> Self {
+        if operation.is_light()
+            && source.byte_size <= SMALL_EDIT_BYTES
             && matches!(
                 source.metadata["triangles"].as_u64(),
                 Some(1..=SMALL_EDIT_TRIANGLES)
@@ -203,13 +202,13 @@ impl JobScheduler {
     pub(crate) fn submit_mesh(
         &self,
         store: &Store,
-        operation: &str,
+        operation: MeshOperation,
         source: &meshharbor_core::Asset,
         parameters: &Value,
     ) -> Result<(Job, Option<Permit>), CoreError> {
         self.submit_work(
             store,
-            operation,
+            operation.id(),
             Some(&source.id),
             parameters,
             Work::edit(operation, source),
@@ -484,12 +483,12 @@ mod tests {
         let mut asset = store
             .import_asset("tiny.glb", &crate::tests::minimal_triangle_glb())
             .unwrap();
-        assert!(Work::edit("mesh.cleanup", &asset) == Work::SmallEdit);
+        assert!(Work::edit(MeshOperation::Cleanup, &asset) == Work::SmallEdit);
         for operation in [
-            "mesh.voxel_remesh",
-            "uv.unwrap",
-            "mesh.retopology",
-            meshharbor_core::LATO2_OPERATION,
+            MeshOperation::VoxelRemesh,
+            MeshOperation::UnwrapUv,
+            MeshOperation::Retopology,
+            MeshOperation::RetopologyLato2,
         ] {
             assert!(Work::edit(operation, &asset) == Work::Exclusive);
         }
@@ -502,7 +501,7 @@ mod tests {
         assert!(gpu.is_some() && waiting.is_none());
         let edit = || {
             scheduler
-                .submit_mesh(&store, "mesh.cleanup", &asset, &params)
+                .submit_mesh(&store, MeshOperation::Cleanup, &asset, &params)
                 .unwrap()
         };
         let (running, small) = edit();
@@ -532,10 +531,10 @@ mod tests {
         assert!(scheduler.acquire(&blocked.id).await.is_none());
         drop(setup);
         asset.metadata["triangles"] = serde_json::json!(SMALL_EDIT_TRIANGLES + 1);
-        assert!(Work::edit("mesh.cleanup", &asset) == Work::Exclusive);
+        assert!(Work::edit(MeshOperation::Cleanup, &asset) == Work::Exclusive);
         asset.metadata["triangles"] = serde_json::json!(2);
         asset.byte_size = SMALL_EDIT_BYTES + 1;
-        assert!(Work::edit("mesh.cleanup", &asset) == Work::Exclusive);
+        assert!(Work::edit(MeshOperation::Cleanup, &asset) == Work::Exclusive);
     }
 
     #[test]

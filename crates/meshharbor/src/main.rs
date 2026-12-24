@@ -18,6 +18,7 @@ mod job_api;
 mod job_scheduler;
 mod library;
 mod mcp;
+mod mesh_api;
 mod model_format;
 mod openapi;
 mod output_files;

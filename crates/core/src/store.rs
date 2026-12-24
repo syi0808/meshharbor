@@ -1989,7 +1989,11 @@ mod tests {
         let mut current = first.clone();
         for version in 2..=31 {
             current = core
-                .process_mesh_asset(&current.id, "render.optimize", json!({}))
+                .process_mesh_asset(
+                    &current.id,
+                    crate::MeshOperation::OptimizeRendering,
+                    json!({}),
+                )
                 .unwrap()
                 .asset;
             assert!(current.name.len() <= MAX_FILENAME_BYTES);

@@ -1,9 +1,13 @@
 //! Command-line arguments and the offline commands that open the data directory directly.
 use std::{net::SocketAddr, path::PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{
+    Parser, Subcommand,
+    builder::{PossibleValuesParser, TypedValueParser},
+};
 use meshharbor_core::{
-    CoreError, GenerationInput, GenerationOptions, MAX_ASSET_BYTES, OperationCore,
+    CoreError, DEFAULT_SIMPLIFY_MAX_ERROR, GenerationInput, GenerationOptions, MAX_ASSET_BYTES,
+    MeshOperation, OperationCore,
 };
 use serde_json::{Value, json};
 use tokio::{fs, io::AsyncReadExt};
@@ -105,7 +109,7 @@ pub(crate) enum LocalCommand {
         asset_id: String,
         #[arg(long)]
         target_triangles: u64,
-        #[arg(long, default_value_t = 0.02)]
+        #[arg(long, default_value_t = default_max_error())]
         max_error: f32,
         /// Write a new output file; existing files are never overwritten.
         #[arg(short, long)]
@@ -121,8 +125,8 @@ pub(crate) enum LocalCommand {
     /// Run a supported local mesh operation. For retopology, --output writes the triangle GLB preview and --quad-output preserves the editable OBJ quads.
     ProcessMesh {
         asset_id: String,
-        #[arg(long, value_parser = ["mesh.cleanup", "mesh.voxel_remesh", "uv.unwrap", "render.optimize", "mesh.compress", "mesh.retopology"])]
-        operation: String,
+        #[arg(long, value_parser = local_mesh_operation())]
+        operation: MeshOperation,
         /// Approximate quad count for mesh.retopology (4 to 50,000); omit for automatic density.
         #[arg(long)]
         target_quads: Option<u32>,
@@ -227,7 +231,11 @@ impl LocalCommand {
             } => {
                 preflight_cli_output_paths(output.as_deref(), None)?;
                 let core = OperationCore::open(root)?;
-                let result = core.simplify_asset(&asset_id, target_triangles, max_error)?;
+                let result = core.process_mesh_asset(
+                    &asset_id,
+                    MeshOperation::Simplify,
+                    json!({"target_triangles": target_triangles, "max_error": max_error}),
+                )?;
                 if let Some(path) = output {
                     let artifact = result
                         .asset
@@ -262,7 +270,7 @@ impl LocalCommand {
                 quad_output,
             } => {
                 validate_process_mesh_cli_options(
-                    &operation,
+                    operation,
                     target_quads,
                     quad_output.is_some(),
                     resolution,
@@ -270,13 +278,13 @@ impl LocalCommand {
                     padding,
                     overdraw_threshold,
                 )?;
-                if for_retopology && operation != "mesh.cleanup" {
+                if for_retopology && operation != MeshOperation::Cleanup {
                     return Err("--for-retopology requires mesh.cleanup.".into());
                 }
                 preflight_cli_output_paths(output.as_deref(), quad_output.as_deref())?;
                 let core = open_operation_core(root)?;
                 let mut parameters = process_mesh_cli_parameters(
-                    &operation,
+                    operation,
                     target_quads,
                     resolution,
                     voxel_resolution,
@@ -286,7 +294,7 @@ impl LocalCommand {
                 if for_retopology {
                     parameters["for_retopology"] = json!(true);
                 }
-                let result = core.process_mesh_asset(&asset_id, &operation, parameters)?;
+                let result = core.process_mesh_asset(&asset_id, operation, parameters)?;
                 if let Some(path) = output {
                     let artifact = result
                         .asset
@@ -448,6 +456,21 @@ pub(crate) fn default_data_dir_for(
     }
 }
 
+/// Simplify has its own command, and LATO.2 needs the running engine.
+fn local_mesh_operation() -> impl clap::builder::TypedValueParser<Value = MeshOperation> {
+    let ids = MeshOperation::ALL
+        .into_iter()
+        .filter(|operation| {
+            !matches!(
+                operation,
+                MeshOperation::Simplify | MeshOperation::RetopologyLato2
+            )
+        })
+        .map(MeshOperation::id);
+    PossibleValuesParser::new(ids)
+        .map(|id| MeshOperation::from_id(&id).expect("listed mesh operation"))
+}
+
 fn parse_overdraw_threshold(value: &str) -> Result<f32, String> {
     let threshold = value
         .parse::<f32>()
@@ -463,7 +486,7 @@ fn parse_cli_json<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Stri
 }
 
 pub(crate) fn validate_process_mesh_cli_options(
-    operation: &str,
+    operation: MeshOperation,
     target_quads: Option<u32>,
     has_quad_output: bool,
     resolution: Option<u32>,
@@ -471,23 +494,23 @@ pub(crate) fn validate_process_mesh_cli_options(
     padding: Option<u32>,
     overdraw_threshold: Option<f32>,
 ) -> Result<(), &'static str> {
-    if operation != "mesh.retopology" && (target_quads.is_some() || has_quad_output) {
+    if operation != MeshOperation::Retopology && (target_quads.is_some() || has_quad_output) {
         return Err("--target-quads and --quad-output require mesh.retopology.");
     }
-    if operation != "uv.unwrap" && (resolution.is_some() || padding.is_some()) {
+    if operation != MeshOperation::UnwrapUv && (resolution.is_some() || padding.is_some()) {
         return Err("--resolution and --padding require uv.unwrap.");
     }
-    if operation != "mesh.voxel_remesh" && voxel_resolution.is_some() {
+    if operation != MeshOperation::VoxelRemesh && voxel_resolution.is_some() {
         return Err("--voxel-resolution requires mesh.voxel_remesh.");
     }
-    if operation != "render.optimize" && overdraw_threshold.is_some() {
+    if operation != MeshOperation::OptimizeRendering && overdraw_threshold.is_some() {
         return Err("--overdraw-threshold requires render.optimize.");
     }
     Ok(())
 }
 
 pub(crate) fn process_mesh_cli_parameters(
-    operation: &str,
+    operation: MeshOperation,
     target_quads: Option<u32>,
     resolution: Option<u32>,
     voxel_resolution: Option<u32>,
@@ -496,22 +519,22 @@ pub(crate) fn process_mesh_cli_parameters(
 ) -> Value {
     let mut parameters = json!({});
     match operation {
-        "mesh.retopology" => {
+        MeshOperation::Retopology => {
             if let Some(target_quads) = target_quads {
                 parameters["target_quads"] = json!(target_quads);
             }
         }
-        "uv.unwrap" => {
+        MeshOperation::UnwrapUv => {
             let defaults = meshharbor_core::AtlasBakeOptions::default();
             parameters["resolution"] = json!(resolution.unwrap_or(defaults.resolution));
             parameters["padding"] = json!(padding.unwrap_or(defaults.padding));
         }
-        "mesh.voxel_remesh" => {
+        MeshOperation::VoxelRemesh => {
             if let Some(voxel_resolution) = voxel_resolution {
                 parameters["resolution"] = json!(voxel_resolution);
             }
         }
-        "render.optimize" => {
+        MeshOperation::OptimizeRendering => {
             if let Some(threshold) = overdraw_threshold {
                 parameters["overdraw_threshold"] = json!(threshold);
             }
@@ -522,5 +545,5 @@ pub(crate) fn process_mesh_cli_parameters(
 }
 
 pub(crate) fn default_max_error() -> f32 {
-    0.02
+    DEFAULT_SIMPLIFY_MAX_ERROR
 }
